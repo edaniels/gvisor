@@ -71,6 +71,13 @@ func (c *Context64) RecordPageFault(at hostarch.AccessType, addr hostarch.Addr, 
 	c.faultTrapno, c.faultErr, c.faultAddr = linux.X86_TRAP_PF, err, uint64(addr)
 }
 
+// RecordUserWriteFault records a page fault at addr with error code
+// X86_PF_USER | X86_PF_WRITE, which Linux's write_ok_or_segv() records for a
+// vsyscall output pointer that is not a user address.
+func (c *Context64) RecordUserWriteFault(addr hostarch.Addr) {
+	c.faultTrapno, c.faultErr, c.faultAddr = linux.X86_TRAP_PF, linux.X86_PF_USER|linux.X86_PF_WRITE, uint64(addr)
+}
+
 // RecordTrap records the exception that raised the synchronous signal
 // described by info, other than a page fault that the sentry handled, for the
 // frames of every signal until the next exception. It records the trap number

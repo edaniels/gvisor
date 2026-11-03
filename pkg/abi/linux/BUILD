@@ -14,6 +14,7 @@ go_library(
     srcs = [
         "aio.go",
         "arch_amd64.go",
+        "arch_arm64.go",
         "audit.go",
         "bpf.go",
         "capability.go",

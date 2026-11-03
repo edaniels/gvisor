@@ -327,6 +327,9 @@ func (app *runApp) execute(t *Task) taskRunState {
 				if sysno, ok := t.image.st.LookupEmulate(addr); ok {
 					return t.doVsyscall(addr, sysno)
 				}
+				if linux.IsVSyscallAddr(uint64(addr)) {
+					return t.rejectVsyscall(addr)
+				}
 			}
 
 			// present is true if the page at addr is present in the

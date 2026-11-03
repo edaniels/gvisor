@@ -393,6 +393,9 @@ func (t *Task) doVsyscall(addr hostarch.Addr, sysno uintptr) taskRunState {
 	// to syscall ABI because they both use RDI, RSI, and RDX for the first three
 	// arguments and none of the vsyscalls uses more than two arguments.
 	args := t.Arch().SyscallArgs()
+	if out, ok := vsyscallKernelOutput(addr, args); ok {
+		return t.faultVsyscallOutput(out)
+	}
 	if t.seccomp.Load() != nil && !t.consumeSeccompRestartSyscallBypass(sysno) {
 		switch r := t.checkSeccompSyscall(int32(sysno), args, addr); r {
 		case linux.SECCOMP_RET_ERRNO, linux.SECCOMP_RET_TRAP:
@@ -417,6 +420,33 @@ func (t *Task) doVsyscall(addr hostarch.Addr, sysno uintptr) taskRunState {
 	}
 
 	return t.doVsyscallInvoke(sysno, args, caller)
+}
+
+// faultVsyscallOutput raises SIGSEGV with si_code SEGV_MAPERR at out, a
+// vsyscall output pointer that is not a user address, and records a write
+// page fault at out for the signal frame, as Linux's write_ok_or_segv() does.
+func (t *Task) faultVsyscallOutput(out hostarch.Addr) taskRunState {
+	t.Debugf("vsyscall output pointer %#x is not a user address", out)
+	t.Arch().RecordUserWriteFault(out)
+	info := &linux.SignalInfo{
+		Signo: int32(linux.SIGSEGV),
+		Code:  1, // SEGV_MAPERR
+	}
+	info.SetAddr(uint64(out))
+	t.forceSignal(linux.SIGSEGV, false /* unconditional */)
+	t.SendSignal(info)
+	return (*runApp)(nil)
+}
+
+// rejectVsyscall raises SIGSEGV with si_code SI_KERNEL for a call to addr in
+// the vsyscall page that is not the start of a vsyscall, as Linux's
+// emulate_vsyscall() does. Like Linux, it records no exception for the frames
+// of later signals.
+func (t *Task) rejectVsyscall(addr hostarch.Addr) taskRunState {
+	t.Debugf("vsyscall at %#x is not the start of a vsyscall", addr)
+	t.forceSignal(linux.SIGSEGV, false /* unconditional */)
+	t.SendSignal(SignalInfoPriv(linux.SIGSEGV))
+	return (*runApp)(nil)
 }
 
 type runVsyscallAfterPtraceEventSeccomp struct {

@@ -979,6 +979,9 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
 	}
 
+	if maybePatchVsyscallFault(regs, &c.signalInfo) {
+		return false, false, hostarch.Execute, nil
+	}
 	at = hostarch.NoAccess
 	if c.signalInfo.Signo == int32(linux.SIGSEGV) {
 		at = faultAccessType(c.hostTrap)

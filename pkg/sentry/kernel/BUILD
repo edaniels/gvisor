@@ -335,6 +335,8 @@ go_library(
         "user_counters_mutex.go",
         "uts_namespace.go",
         "vdso.go",
+        "vsyscall_amd64.go",
+        "vsyscall_arm64.go",
     ],
     imports = [
         "gvisor.dev/gvisor/pkg/bpf",

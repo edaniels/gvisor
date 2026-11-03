@@ -258,6 +258,19 @@ func reportHostTrap(ac *arch.Context64, trap hostTrap) {
 	ac.SetPlatformTrap(trap.trapno, trap.err)
 }
 
+// maybePatchVsyscallFault patches a SIGSEGV with RIP in the vsyscall page to
+// appear as an instruction fetch fault at RIP, so that the sentry handles it
+// as a call into its own vsyscall page. The host raises it for a call that its
+// vsyscall emulation rejects, or for any call if it does not emulate the
+// vsyscall page. Returns true if the signal info was patched.
+func maybePatchVsyscallFault(regs *arch.Registers, signalInfo *linux.SignalInfo) bool {
+	if signalInfo.Signo != int32(linux.SIGSEGV) || !linux.IsVSyscallAddr(regs.Rip) {
+		return false
+	}
+	signalInfo.SetAddr(regs.Rip)
+	return true
+}
+
 // faultAccessType returns the access type of the page fault that raised the
 // context's SIGSEGV, given the host's report of it, or NoAccess if another
 // exception raised it.

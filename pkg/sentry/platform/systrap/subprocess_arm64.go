@@ -174,6 +174,11 @@ func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *ar
 	}
 }
 
+// maybePatchVsyscallFault returns false, since arm64 has no vsyscall page.
+func maybePatchVsyscallFault(*arch.Registers, *linux.SignalInfo) bool {
+	return false
+}
+
 // readHostTrap copies the exception syndrome that the host reported for the
 // context's signal from ctx, once, since the application can write ctx.
 func readHostTrap(ctx *sysmsg.ThreadContext, _ *arch.Registers, _ *linux.SignalInfo) hostTrap {

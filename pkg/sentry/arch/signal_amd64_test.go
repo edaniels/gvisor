@@ -267,6 +267,18 @@ func TestRecordPageFaultErrorCode(t *testing.T) {
 	}
 }
 
+// TestRecordUserWriteFault checks that RecordUserWriteFault records a page
+// fault with only the user and write bits, also for a kernel address.
+func TestRecordUserWriteFault(t *testing.T) {
+	c := New(AMD64)
+	addr := hostarch.Addr(linux.TaskSize)
+	c.RecordUserWriteFault(addr)
+	want := fault{trapno: linux.X86_TRAP_PF, err: linux.X86_PF_USER | linux.X86_PF_WRITE, addr: uint64(addr)}
+	if got := recordedFault(c); got != want {
+		t.Errorf("RecordUserWriteFault(%#x) recorded %+v, want %+v", addr, got, want)
+	}
+}
+
 // TestFPECode checks the si_code that X87FPECode and SIMDFPECode return for the
 // pending unmasked floating point exceptions.
 func TestFPECode(t *testing.T) {

@@ -30,6 +30,9 @@ import (
 // trap number or error code.
 func (c *Context64) RecordPageFault(hostarch.AccessType, hostarch.Addr, bool) {}
 
+// RecordUserWriteFault does nothing on arm64.
+func (c *Context64) RecordUserWriteFault(hostarch.Addr) {}
+
 // RecordTrap does nothing on arm64.
 func (c *Context64) RecordTrap(*linux.SignalInfo) {}
 

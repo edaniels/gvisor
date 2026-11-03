@@ -376,6 +376,48 @@ TEST(SeccompTest, RetKillVsyscallCausesDeathBySIGSYS) {
       << "status " << status;
 }
 
+// kKernelAddress is a canonical address in the kernel half of the address
+// space.
+time_t* const kKernelAddress = reinterpret_cast<time_t*>(0xffff800000000000);
+
+TEST(SeccompTest, VsyscallKernelOutputFaultsBeforeSeccomp) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled()));
+  SKIP_IF(PlatformSupportVsyscall() == PlatformSupport::NotSupported);
+
+  // emulate_vsyscall() raises SIGSEGV for an output pointer that is not a user
+  // address from write_ok_or_segv(), before seccomp sees the call, so a filter
+  // that would raise SIGSYS or kill the process never runs.
+  for (uint32_t const filtered_result :
+       {uint32_t{SECCOMP_RET_TRAP}, uint32_t{SECCOMP_RET_KILL}}) {
+    SCOPED_TRACE(filtered_result);
+    pid_t const pid = fork();
+    if (pid == 0) {
+      RegisterSignalHandler(SIGSYS, +[](int, siginfo_t*, void*) { _exit(1); });
+      RegisterSignalHandler(
+          SIGSEGV, +[](int, siginfo_t* info, void* ucv) {
+            ucontext_t* uc = static_cast<ucontext_t*>(ucv);
+            // This is a signal handler, so we must stay async-signal-safe.
+            TEST_CHECK(info->si_code == SEGV_MAPERR);
+            TEST_CHECK(info->si_addr == kKernelAddress);
+            // A page fault (14) with X86_PF_USER | X86_PF_WRITE (6).
+            TEST_CHECK(uc->uc_mcontext.gregs[REG_TRAPNO] == 14);
+            TEST_CHECK(uc->uc_mcontext.gregs[REG_ERR] == 6);
+            TEST_CHECK(uc->uc_mcontext.gregs[REG_CR2] ==
+                       reinterpret_cast<greg_t>(kKernelAddress));
+            _exit(0);
+          });
+      ApplySeccompFilter(SYS_time, filtered_result);
+      vsyscall_time(kKernelAddress);
+      TEST_CHECK_MSG(false, "Survived invocation of test syscall");
+    }
+    ASSERT_THAT(pid, SyscallSucceeds());
+    int status;
+    ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status " << status;
+  }
+}
+
 #endif  // defined(__x86_64__)
 
 TEST(SeccompTest, RetTraceWithoutPtracerReturnsENOSYS) {

@@ -41,6 +41,7 @@
 #include "test/util/memory_util.h"
 #include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/proc_util.h"
 #include "test/util/save_util.h"
 #include "test/util/signal_util.h"
 #include "test/util/temp_path.h"
@@ -410,6 +411,11 @@ char* const kKernelAddress = reinterpret_cast<char*>(0xffff800000000000);
 // kNonCanonicalAddress is an address outside both halves of the address
 // space.
 constexpr uint64_t kNonCanonicalAddress = 0x8000000000001000;
+
+// kMisalignedVsyscallAddress is an address in the vsyscall page that is not
+// the start of a vsyscall.
+char* const kMisalignedVsyscallAddress =
+    reinterpret_cast<char*>(0xffffffffff600100);
 
 // kSynchronousSignals are the signals that exceptions raise.
 constexpr int kSynchronousSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE,
@@ -1236,6 +1242,137 @@ TEST(ExceptionTest, OverflowTrapnoAndErr) {
             std::make_pair(kTrapOverflow, greg_t{0}));
   EXPECT_EQ(fault_code, SI_KERNEL);
   EXPECT_EQ(fault_addr, uintptr_t{0});
+}
+
+TEST(ExceptionTest, MisalignedVsyscallTrapnoAndErr) {
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  TrapFrame const fault = ASSERT_NO_ERRNO_AND_VALUE(
+      FaultFrame(ReadByte, static_cast<char*>(none.ptr()), SIGSEGV));
+
+  TrapFrame const frame = ASSERT_NO_ERRNO_AND_VALUE(
+      FaultFrame(CallAddress, kMisalignedVsyscallAddress, SIGSEGV));
+  if (ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled())) {
+    // Linux kernels that emulate the vsyscall page, and gVisor, raise SIGSEGV
+    // with SI_KERNEL from emulate_vsyscall() and keep the last trap.
+    EXPECT_EQ(fault_code, SI_KERNEL);
+    EXPECT_EQ(fault_addr, uintptr_t{0});
+    EXPECT_EQ(frame, fault);
+    return;
+  }
+  // Without the vsyscall page, the call is an instruction fetch page fault on a
+  // kernel address.
+  EXPECT_EQ(fault_code, SEGV_MAPERR);
+  EXPECT_EQ(frame,
+            TrapFrame(kTrapPageFault,
+                      kPageFaultUser | kPageFaultInstructionFetch |
+                          kPageFaultProtection,
+                      reinterpret_cast<greg_t>(kMisalignedVsyscallAddress)));
+}
+
+// kVsyscallGettimeofday, kVsyscallTime and kVsyscallGetcpu are the vsyscalls.
+constexpr uintptr_t kVsyscallGettimeofday = 0xffffffffff600000;
+constexpr uintptr_t kVsyscallTime = 0xffffffffff600400;
+constexpr uintptr_t kVsyscallGetcpu = 0xffffffffff600800;
+
+void VsyscallGettimeofdayTv(char* p) {
+  reinterpret_cast<long (*)(char*, char*)>(kVsyscallGettimeofday)(p, nullptr);
+}
+
+void VsyscallGettimeofdayTz(char* p) {
+  reinterpret_cast<long (*)(char*, char*)>(kVsyscallGettimeofday)(nullptr, p);
+}
+
+void VsyscallTime(char* p) {
+  reinterpret_cast<long (*)(char*)>(kVsyscallTime)(p);
+}
+
+void VsyscallGetcpuCpu(char* p) {
+  reinterpret_cast<long (*)(char*, char*, char*)>(kVsyscallGetcpu)(p, nullptr,
+                                                                   nullptr);
+}
+
+void VsyscallGetcpuNode(char* p) {
+  reinterpret_cast<long (*)(char*, char*, char*)>(kVsyscallGetcpu)(nullptr, p,
+                                                                   nullptr);
+}
+
+TEST(ExceptionTest, VsyscallKernelOutputTrapnoAndErr) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsVsyscallEnabled()));
+
+  struct Case {
+    const char* name;
+    void (*fn)(char*);
+  };
+  const Case cases[] = {
+      {"gettimeofday tv", VsyscallGettimeofdayTv},
+      {"gettimeofday tz", VsyscallGettimeofdayTz},
+      {"time", VsyscallTime},
+      {"getcpu cpu", VsyscallGetcpuCpu},
+      {"getcpu node", VsyscallGetcpuNode},
+  };
+  // emulate_vsyscall() raises SIGSEGV for an output pointer that is not a user
+  // address from write_ok_or_segv(), which records a write page fault there.
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_NO_ERRNO(FaultFrame(Ud2IgnoringArg, nullptr, SIGILL));
+    EXPECT_EQ(
+        ASSERT_NO_ERRNO_AND_VALUE(FaultFrame(c.fn, kKernelAddress, SIGSEGV)),
+        TrapFrame(kTrapPageFault, kPageFaultUser | kPageFaultWrite,
+                  reinterpret_cast<greg_t>(kKernelAddress)));
+    EXPECT_EQ(fault_code, SEGV_MAPERR);
+    EXPECT_EQ(fault_addr, reinterpret_cast<uintptr_t>(kKernelAddress));
+  }
+}
+
+// kTaskSizeMaxes are Linux's TASK_SIZE_MAX with 4-level and 5-level paging.
+constexpr uintptr_t kTaskSizeMaxes[] = {0x7ffffffff000, 0xfffffffffff000};
+
+// Calls the time vsyscall with output pointer p, which must raise SIGSEGV, and
+// returns the signal's si_code.
+PosixErrorOr<int> VsyscallTimeSigsegvCode(uintptr_t p) {
+  PosixErrorOr<TrapFrame> const frame =
+      FaultFrame(VsyscallTime, reinterpret_cast<char*>(p), SIGSEGV);
+  if (!frame.ok()) {
+    return frame.error();
+  }
+  int const code = fault_code;
+  return code;
+}
+
+TEST(ExceptionTest, VsyscallOutputAboveTaskSizeMax) {
+  // gVisor rejects a vsyscall output pointer above the host's TASK_SIZE_MAX,
+  // as Linux 7.0 does. Linux 6.6 and 6.8 accept any pointer below 1 << 63, and
+  // 6.1 also rejects a pointer whose output would end past TASK_SIZE_MAX.
+  SKIP_IF(!IsRunningOnGvisor());
+
+  // 1 << 56 is above TASK_SIZE_MAX with both 4-level and 5-level paging.
+  char* const above = reinterpret_cast<char*>(uintptr_t{1} << 56);
+  ASSERT_NO_ERRNO(FaultFrame(Ud2IgnoringArg, nullptr, SIGILL));
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(FaultFrame(VsyscallTime, above, SIGSEGV)),
+            TrapFrame(kTrapPageFault, kPageFaultUser | kPageFaultWrite,
+                      reinterpret_cast<greg_t>(above)));
+  EXPECT_EQ(fault_code, SEGV_MAPERR);
+  EXPECT_EQ(fault_addr, reinterpret_cast<uintptr_t>(above));
+
+  // The time vsyscall accepts a pointer at the host's TASK_SIZE_MAX, and the
+  // write to it fails with EFAULT, for which emulate_vsyscall() raises SIGSEGV
+  // with SI_KERNEL. It rejects a pointer one byte above with SEGV_MAPERR. The
+  // other entry of kTaskSizeMaxes gives the same si_code for both pointers.
+  int boundaries = 0;
+  for (uintptr_t const task_size_max : kTaskSizeMaxes) {
+    SCOPED_TRACE(absl::StrCat("TASK_SIZE_MAX ", absl::Hex(task_size_max)));
+    int const at =
+        ASSERT_NO_ERRNO_AND_VALUE(VsyscallTimeSigsegvCode(task_size_max));
+    int const above_by_one =
+        ASSERT_NO_ERRNO_AND_VALUE(VsyscallTimeSigsegvCode(task_size_max + 1));
+    if (at == SI_KERNEL && above_by_one == SEGV_MAPERR) {
+      boundaries++;
+    } else {
+      EXPECT_EQ(at, above_by_one);
+    }
+  }
+  EXPECT_EQ(boundaries, 1);
 }
 
 TEST(ExceptionTest, Int3Normal) {
