@@ -73,6 +73,16 @@ void MprotectProtNoneHandler(int sig, siginfo_t* info, void* ctx) {
   siglongjmp(jmpbuf, 1);
 }
 
+static volatile uintptr_t si_addr_received;
+
+// RecordCodeAndAddrHandler records the si_code and si_addr of the signal and
+// jumps back to jmpbuf.
+void RecordCodeAndAddrHandler(int sig, siginfo_t* info, void* ctx) {
+  si_code_received = info->si_code;
+  si_addr_received = reinterpret_cast<uintptr_t>(info->si_addr);
+  siglongjmp(jmpbuf, 1);
+}
+
 PosixErrorOr<int64_t> VirtualMemorySize() {
   ASSIGN_OR_RETURN_ERRNO(auto contents, GetContents("/proc/self/statm"));
   std::vector<std::string> parts = absl::StrSplit(contents, ' ');
@@ -683,6 +693,33 @@ TEST_F(MMapTest, MprotectProtNone) {
     }
 
     TEST_CHECK(si_code_received == SEGV_ACCERR);
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// Verify that a read past the end of a shared file mapping raises SIGBUS with
+// si_code BUS_ADRERR at the address read.
+TEST_F(MMapTest, ReadPastEndOfFileSIGBUSCodeAndAddr) {
+  const auto rest = [&] {
+    // The file is empty, so every page of the mapping is past its end.
+    int const memfd = memfd_create("sigbus", 0);
+    TEST_PCHECK(memfd >= 0);
+    void* p = mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, memfd, 0);
+    TEST_PCHECK(p != MAP_FAILED);
+
+    struct sigaction sa = {};
+    sa.sa_sigaction = RecordCodeAndAddrHandler;
+    sa.sa_flags = SA_SIGINFO;
+    TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
+
+    volatile char* const addr = static_cast<char*>(p) + 16;
+    if (sigsetjmp(jmpbuf, 1) == 0) {
+      (void)*addr;
+      TEST_CHECK_MSG(false, "Read past the end of the file succeeded");
+    }
+
+    TEST_CHECK(si_code_received == BUS_ADRERR);
+    TEST_CHECK(si_addr_received == reinterpret_cast<uintptr_t>(addr));
   };
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }

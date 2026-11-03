@@ -369,11 +369,14 @@ func (app *runApp) execute(t *Task) taskRunState {
 
 			// Continue to signal handling.
 			//
-			// Convert a BusError error to a SIGBUS from a SIGSEGV. All
-			// other info bits stay the same (address, etc.).
+			// Convert a BusError error to a SIGBUS with si_code BUS_ADRERR,
+			// which is what Linux raises for a fault it cannot back, from
+			// do_sigbus() on x86 and do_page_fault() on arm64. The address
+			// stays the same.
 			if _, ok := err.(*memmap.BusError); ok {
 				sig = linux.SIGBUS
 				info.Signo = int32(linux.SIGBUS)
+				info.Code = linux.BUS_ADRERR
 			}
 			t.Arch().RecordPageFault(at, addr, present)
 		}

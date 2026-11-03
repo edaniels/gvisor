@@ -1001,6 +1001,9 @@ TEST(ExceptionTest, PageFaultTrapnoAndErr) {
     EXPECT_EQ(
         ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(c.fn, c.addr, c.signo)),
         std::make_pair(kTrapPageFault, c.want_err));
+    if (c.signo == SIGBUS) {
+      EXPECT_EQ(fault_code, BUS_ADRERR);
+    }
   }
 }
 
@@ -1103,6 +1106,9 @@ TEST(ExceptionTest, FetchPastEndOfFileTrapnoAndErr) {
     EXPECT_EQ(
         ASSERT_NO_ERRNO_AND_VALUE(FaultFrame(CallAddress, addr, c.want_signo)),
         TrapFrame(kTrapPageFault, c.want_err, reinterpret_cast<greg_t>(addr)));
+    if (c.want_signo == SIGBUS) {
+      EXPECT_EQ(fault_code, BUS_ADRERR);
+    }
   }
 }
 
