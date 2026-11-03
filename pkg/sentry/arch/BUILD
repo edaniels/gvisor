@@ -53,6 +53,7 @@ go_test(
         "//pkg/abi/linux",
         "//pkg/cpuid",
         "//pkg/hostarch",
+        "//pkg/sentry/arch/fpu",
     ],
 )
 

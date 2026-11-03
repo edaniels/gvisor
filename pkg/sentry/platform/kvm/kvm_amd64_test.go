@@ -304,8 +304,8 @@ func TestSigbusInMovSSShadow(t *testing.T) {
 					if err == platform.ErrContextInterrupt {
 						continue // Retry.
 					}
-					if err != platform.ErrContextSignal || si.Signo != int32(unix.SIGBUS) {
-						t.Fatalf("SwitchToUser got (%v, signo=%d), want (%v, SIGBUS)", err, si.Signo, platform.ErrContextSignal)
+					if !isUnbackedAccessSigbus(err, &si) {
+						t.Fatalf("SwitchToUser got (%v, %+v), want (%v, SIGBUS with SI_KERNEL and address 0)", err, si, platform.ErrContextSignal)
 					}
 					break
 				}
@@ -398,6 +398,13 @@ func TestDeferredDBOnInt3(t *testing.T) {
 	deferredWatchpointTest(t, testutil.AddrOfLoadSSInt3(), ring0.Breakpoint)
 }
 
+// isUnbackedAccessSigbus returns true if SwitchToUser returned err and si for
+// an access that the host cannot back, which raises SIGBUS with si_code
+// SI_KERNEL and no address.
+func isUnbackedAccessSigbus(err error, si *linux.SignalInfo) bool {
+	return err == platform.ErrContextSignal && si.Signo == int32(unix.SIGBUS) && si.Code == linux.SI_KERNEL && si.Addr() == 0
+}
+
 // TestApplicationSigbus verifies that handling a user-mode NMI (SIGBUS on an
 // unbacked file page) clears the CPU's architectural NMI-blocking state, so
 // subsequent NMIs in ring 0 (safecopy) and in user mode after SYSRET are not
@@ -442,8 +449,8 @@ func TestApplicationSigbus(t *testing.T) {
 			if err == platform.ErrContextInterrupt {
 				continue
 			}
-			if err != platform.ErrContextSignal || si.Signo != int32(unix.SIGBUS) {
-				t.Fatalf("first SwitchToUser got (%v, %+v), want (%v, SIGBUS)", err, si, platform.ErrContextSignal)
+			if !isUnbackedAccessSigbus(err, &si) {
+				t.Fatalf("first SwitchToUser got (%v, %+v), want (%v, SIGBUS with SI_KERNEL and address 0)", err, si, platform.ErrContextSignal)
 			}
 			break
 		}
@@ -478,8 +485,8 @@ func TestApplicationSigbus(t *testing.T) {
 				if err == platform.ErrContextInterrupt {
 					continue
 				}
-				if err != platform.ErrContextSignal || si.Signo != int32(unix.SIGBUS) {
-					t.Fatalf("SYSRET SwitchToUser #%d got (%v, %+v), want (%v, SIGBUS)", i, err, si, platform.ErrContextSignal)
+				if !isUnbackedAccessSigbus(err, &si) {
+					t.Fatalf("SYSRET SwitchToUser #%d got (%v, %+v), want (%v, SIGBUS with SI_KERNEL and address 0)", i, err, si, platform.ErrContextSignal)
 				}
 				break
 			}

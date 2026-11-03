@@ -189,22 +189,41 @@ func (c *vCPU) initArchState() error {
 	return c.setSystemTime()
 }
 
-// nonCanonical generates a canonical address return.
+// nonCanonical generates the signal return for a switch to user mode with a
+// non-canonical address in a register. The signal has no address, as from
+// Linux's force_sig().
 //
 //go:nosplit
-func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func nonCanonical(signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
 	*info = linux.SignalInfo{
 		Signo: signal,
 		Code:  linux.SI_KERNEL,
 	}
-	info.SetAddr(addr) // Include address.
 	return hostarch.NoAccess, platform.ErrContextSignal
 }
 
-// fault generates an appropriate fault return.
+// fpuFault generates the SIGFPE return for a floating point exception at rip
+// with si_code code. Like Linux's math_error(), it raises no signal if code is
+// 0, which means that no unmasked exception is pending.
+func (c *vCPU) fpuFault(trap userTrap, code int32, rip uint64, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	if code == 0 {
+		return hostarch.NoAccess, platform.ErrContextInterrupt
+	}
+	c.FullRestore = true
+	c.userTrap = trap
+	*info = linux.SignalInfo{
+		Signo: int32(syscall.SIGFPE),
+		Code:  code,
+	}
+	info.SetAddr(rip) // Include address.
+	return hostarch.AccessType{}, platform.ErrContextSignal
+}
+
+// fault generates the SIGSEGV return for a user page fault, with the faulting
+// address from CR2 and the access type from the error code.
 //
 //go:nosplit
-func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+func (c *vCPU) fault(info *linux.SignalInfo) (hostarch.AccessType, error) {
 	bluepill(c) // Probably no-op, but may not be.
 	faultAddr := ring0.ReadCR2()
 	code, user := c.ErrorCode()
@@ -215,15 +234,12 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 		return hostarch.NoAccess, platform.ErrContextInterrupt
 	}
 	// Reset the pointed SignalInfo.
-	*info = linux.SignalInfo{Signo: signal}
+	*info = linux.SignalInfo{Signo: int32(unix.SIGSEGV)}
 	info.SetAddr(uint64(faultAddr))
-	accessType := hostarch.AccessType{}
-	if signal == int32(unix.SIGSEGV) {
-		accessType = hostarch.AccessType{
-			Read:    code&(1<<1) == 0,
-			Write:   code&(1<<1) != 0,
-			Execute: code&(1<<4) != 0,
-		}
+	accessType := hostarch.AccessType{
+		Read:    code&(1<<1) == 0,
+		Write:   code&(1<<1) != 0,
+		Execute: code&(1<<4) != 0,
 	}
 	if !accessType.Write && !accessType.Execute {
 		info.Code = 1 // SEGV_MAPERR.
@@ -239,13 +255,13 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	// Check for canonical addresses.
 	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Rip) {
-		return nonCanonical(regs.Rip, int32(syscall.SIGSEGV), info)
+		return nonCanonical(int32(syscall.SIGSEGV), info)
 	} else if !ring0.IsCanonical(regs.Rsp) {
-		return nonCanonical(regs.Rsp, int32(syscall.SIGBUS), info)
+		return nonCanonical(int32(syscall.SIGBUS), info)
 	} else if !ring0.IsCanonical(regs.Fs_base) {
-		return nonCanonical(regs.Fs_base, int32(syscall.SIGBUS), info)
+		return nonCanonical(int32(syscall.SIGBUS), info)
 	} else if !ring0.IsCanonical(regs.Gs_base) {
-		return nonCanonical(regs.Gs_base, int32(syscall.SIGBUS), info)
+		return nonCanonical(int32(syscall.SIGBUS), info)
 	}
 
 	localAS := c.active.get()
@@ -308,7 +324,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	case ring0.PageFault:
 		c.userTrap = trap
-		return c.fault(int32(syscall.SIGSEGV), info)
+		return c.fault(info)
 
 	case ring0.Debug:
 		// Vector #DB. SlimVM does not currently expose DR6 to the sentry, so
@@ -331,21 +347,21 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 			Signo: int32(syscall.SIGTRAP),
 			Code:  linux.SI_KERNEL,
 		}
-		info.SetAddr(switchOpts.Registers.Rip) // Include address.
 		return hostarch.AccessType{}, platform.ErrContextSignal
 
 	case ring0.GeneralProtectionFault,
-		ring0.SegmentNotPresent,
+		ring0.Overflow,
 		ring0.BoundRangeExceeded,
-		ring0.InvalidTSS,
-		ring0.StackSegmentFault:
+		ring0.InvalidTSS:
+		// Linux raises SIGSEGV for these from gp_user_force_sig_segv(),
+		// do_error_trap() and do_trap(), with force_sig(), which gives
+		// it no address.
 		c.FullRestore = true
 		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGSEGV),
 			Code:  linux.SI_KERNEL,
 		}
-		info.SetAddr(switchOpts.Registers.Rip) // Include address.
 		if vector == ring0.GeneralProtectionFault {
 			// When CPUID faulting is enabled, we will generate a #GP(0) when
 			// userspace executes a CPUID instruction. This is handled above,
@@ -354,12 +370,24 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		}
 		return hostarch.AccessType{}, platform.ErrContextSignal
 
+	case ring0.SegmentNotPresent,
+		ring0.StackSegmentFault:
+		// Linux raises SIGBUS for these from do_error_trap(), with
+		// force_sig(), which gives it no address.
+		c.FullRestore = true
+		c.userTrap = trap
+		*info = linux.SignalInfo{
+			Signo: int32(syscall.SIGBUS),
+			Code:  linux.SI_KERNEL,
+		}
+		return hostarch.AccessType{}, platform.ErrContextSignal
+
 	case ring0.InvalidOpcode:
 		c.FullRestore = true
 		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGILL),
-			Code:  1, // ILL_ILLOPC (illegal opcode).
+			Code:  linux.ILL_ILLOPN, // As from Linux's exc_invalid_op().
 		}
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
 		return hostarch.AccessType{}, platform.ErrContextSignal
@@ -374,26 +402,11 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		info.SetAddr(switchOpts.Registers.Rip) // Include address.
 		return hostarch.AccessType{}, platform.ErrContextSignal
 
-	case ring0.Overflow:
-		c.FullRestore = true
-		c.userTrap = trap
-		*info = linux.SignalInfo{
-			Signo: int32(syscall.SIGFPE),
-			Code:  1, // FPE_INTOVF (integer overflow).
-		}
-		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+	case ring0.X87FloatingPointException:
+		return c.fpuFault(trap, arch.X87FPECode(*switchOpts.FloatingPointState), switchOpts.Registers.Rip, info)
 
-	case ring0.X87FloatingPointException,
-		ring0.SIMDFloatingPointException:
-		c.FullRestore = true
-		c.userTrap = trap
-		*info = linux.SignalInfo{
-			Signo: int32(syscall.SIGFPE),
-			Code:  7, // FPE_FLTINV (invalid operation).
-		}
-		info.SetAddr(switchOpts.Registers.Rip) // Include address.
-		return hostarch.AccessType{}, platform.ErrContextSignal
+	case ring0.SIMDFloatingPointException:
+		return c.fpuFault(trap, arch.SIMDFPECode(*switchOpts.FloatingPointState), switchOpts.Registers.Rip, info)
 
 	case ring0.Vector(bounce): // ring0.VirtualizationException
 		return hostarch.NoAccess, platform.ErrContextInterrupt
@@ -403,7 +416,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGBUS),
-			Code:  2, // BUS_ADRERR (physical address does not exist).
+			Code:  linux.BUS_ADRALN,
 		}
 		return hostarch.NoAccess, platform.ErrContextSignal
 
@@ -412,11 +425,23 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		// SlimVM itself, so we think some mapping is writeable but it's
 		// really not. This could happen, e.g. if some file is
 		// truncated (and would generate a SIGBUS) and we map it
-		// directly into the instance. No exception that the application
-		// can see raised the SIGBUS, so it records none.
+		// directly into the instance.
+		//
+		// The NMI does not carry the faulting address, which Linux's
+		// do_sigbus() gives with BUS_ADRERR, and CR2 holds the address of
+		// the last page fault rather than of this access. So the SIGBUS
+		// has si_code SI_KERNEL and no address, as from Linux's
+		// force_sig(), since runtimes such as Go's take a BUS_ADRERR at
+		// address 0 for a NULL dereference that they can recover from. No
+		// exception that the application can see raised it, so it records
+		// none.
 		c.FullRestore = true
 		c.userTrap = userTrap{none: true}
-		return c.fault(int32(syscall.SIGBUS), info)
+		*info = linux.SignalInfo{
+			Signo: int32(syscall.SIGBUS),
+			Code:  linux.SI_KERNEL,
+		}
+		return hostarch.NoAccess, platform.ErrContextSignal
 
 	case ring0.DeviceNotAvailable,
 		ring0.DoubleFault,

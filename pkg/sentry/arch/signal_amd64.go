@@ -124,6 +124,44 @@ func (c *Context64) recordLinuxTrap(info *linux.SignalInfo) {
 	}
 }
 
+// X87FPECode returns the si_code of the SIGFPE that Linux's math_error()
+// raises for an x87 floating point exception, from the unmasked exceptions
+// pending in fp. It returns 0 if none is pending, for which Linux raises no
+// signal.
+func X87FPECode(fp fpu.State) int32 {
+	cwd := hostarch.ByteOrder.Uint16(fp[0:2])
+	swd := hostarch.ByteOrder.Uint16(fp[2:4])
+	return fpeCode(swd &^ cwd)
+}
+
+// SIMDFPECode returns the si_code of the SIGFPE that Linux's math_error()
+// raises for a SIMD floating point exception, from the unmasked exceptions
+// pending in fp. It returns 0 if none is pending, for which Linux raises no
+// signal.
+func SIMDFPECode(fp fpu.State) int32 {
+	mxcsr := hostarch.ByteOrder.Uint32(fp[24:28])
+	return fpeCode(uint16(^(mxcsr >> 7) & mxcsr))
+}
+
+// fpeCode returns the si_code for the pending unmasked floating point
+// exceptions in pending, as Linux's fpu__exception_code() does.
+func fpeCode(pending uint16) int32 {
+	switch {
+	case pending&0x001 != 0:
+		return linux.FPE_FLTINV
+	case pending&0x004 != 0:
+		return linux.FPE_FLTDIV
+	case pending&0x008 != 0:
+		return linux.FPE_FLTOVF
+	case pending&0x012 != 0:
+		return linux.FPE_FLTUND
+	case pending&0x020 != 0:
+		return linux.FPE_FLTRES
+	default:
+		return 0
+	}
+}
+
 // sigfpeTrap returns the trap for which Linux raises a SIGFPE with si_code
 // code. That is a divide error for FPE_INTDIV, and a SIMD floating point
 // exception otherwise.

@@ -292,6 +292,11 @@ const (
 	FPE_FLTINV = 7
 )
 
+// SIGILL si_codes
+const (
+	ILL_ILLOPN = 2
+)
+
 // SIGBUS si_codes
 const (
 	BUS_ADRALN = 1

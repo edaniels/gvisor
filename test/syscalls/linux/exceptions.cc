@@ -25,6 +25,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -389,6 +390,7 @@ TEST(ExceptionTest, AlignmentCheck) {
 constexpr greg_t kTrapDivideError = 0;
 constexpr greg_t kTrapDebug = 1;
 constexpr greg_t kTrapBreakpoint = 3;
+constexpr greg_t kTrapOverflow = 4;
 constexpr greg_t kTrapInvalidOpcode = 6;
 constexpr greg_t kTrapStackSegment = 12;
 constexpr greg_t kTrapGeneralProtection = 13;
@@ -415,6 +417,8 @@ constexpr int kSynchronousSignals[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE,
 
 sigjmp_buf fault_jmp;
 volatile int fault_signo;
+volatile int fault_code;
+volatile uintptr_t fault_addr;
 volatile greg_t fault_rip;
 volatile greg_t fault_trapno;
 volatile greg_t fault_err;
@@ -423,6 +427,8 @@ volatile greg_t fault_cr2;
 void RecordFault(int signo, siginfo_t* info, void* ucontext) {
   const ucontext_t* uc = static_cast<const ucontext_t*>(ucontext);
   fault_signo = signo;
+  fault_code = info->si_code;
+  fault_addr = reinterpret_cast<uintptr_t>(info->si_addr);
   fault_rip = uc->uc_mcontext.gregs[REG_RIP];
   fault_trapno = uc->uc_mcontext.gregs[REG_TRAPNO];
   fault_err = uc->uc_mcontext.gregs[REG_ERR];
@@ -448,8 +454,9 @@ PosixErrorOr<Cleanup> ScopedAlternateStack() {
 }
 
 // Calls fn(arg), which must raise signo, and returns the trap number, error
-// code and CR2 in the signal frame of the signo handler. The handler runs on
-// an alternate stack, so fn may leave RSP unusable.
+// code and CR2 in the signal frame of the signo handler. fault_code and
+// fault_addr are then the signal's si_code and si_addr. The handler runs on an
+// alternate stack, so fn may leave RSP unusable.
 PosixErrorOr<TrapFrame> FaultFrame(void (*fn)(char*), char* arg, int signo) {
   ASSIGN_OR_RETURN_ERRNO(Cleanup stack_cleanup, ScopedAlternateStack());
   struct sigaction sa = {};
@@ -537,6 +544,9 @@ __attribute__((noinline)) void Int1IgnoringArg(char*) {
       "exceptions_test_int_1: int $1\r\n");
 }
 
+// Int4IgnoringArg executes int $4, which raises an overflow exception.
+void Int4IgnoringArg(char*) { asm volatile("int $4"); }
+
 // IcebpIgnoringArg executes icebp, which raises a debug exception.
 void IcebpIgnoringArg(char*) { asm volatile(".byte 0xf1"); }
 
@@ -570,6 +580,17 @@ void ReadNonCanonicalIgnoringArg(char*) {
   (void)*reinterpret_cast<volatile char*>(kNonCanonicalAddress);
 }
 
+// PushToNonCanonicalStackIgnoringArg pushes with RSP at kNonCanonicalAddress,
+// which raises a stack segment fault.
+void PushToNonCanonicalStackIgnoringArg(char*) {
+  asm volatile(
+      "mov %%rsp, %%rbx\r\n"
+      "movabs $0x8000000000001000, %%rsp\r\n"
+      "push %%rax\r\n"
+      "mov %%rbx, %%rsp\r\n" ::
+          : "rbx", "memory");
+}
+
 // exceptions_test_push_rax is the address of a push instruction.
 extern "C" const char exceptions_test_push_rax[];
 asm(".pushsection .text, \"ax\"\r\n"
@@ -592,6 +613,19 @@ void ReturnToNonCanonicalStack(int, siginfo_t*, void* ucontext) {
 // user mode with RSP at kNonCanonicalAddress and the push raises a stack
 // segment fault.
 void SigreturnToNonCanonicalStackIgnoringArg(char*) { raise(SIGUSR1); }
+
+// ReturnToNonCanonicalRip makes its signal return with RIP at
+// kNonCanonicalAddress.
+void ReturnToNonCanonicalRip(int, siginfo_t*, void* ucontext) {
+  ucontext_t* uc = static_cast<ucontext_t*>(ucontext);
+  uc->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(kNonCanonicalAddress);
+}
+
+// SigreturnToNonCanonicalRipIgnoringArg raises SIGUSR2, whose handler must be
+// ReturnToNonCanonicalRip, so that the return from the handler enters user
+// mode with RIP at kNonCanonicalAddress, which raises a general protection
+// fault.
+void SigreturnToNonCanonicalRipIgnoringArg(char*) { raise(SIGUSR2); }
 
 void Ud2IgnoringArg(char*) { asm volatile("ud2"); }
 
@@ -660,20 +694,32 @@ TEST(ExceptionTest, TrapTrapnoAndErr) {
     int signo;
     greg_t want_trapno;
     bool needs_int3;
+    // want_code is the signal's si_code, if the case checks it.
+    std::optional<int> want_code;
+    // want_no_addr is true if the signal has si_addr 0, as from Linux's
+    // force_sig().
+    bool want_no_addr;
   };
   const Case cases[] = {
-      {"ud2", Ud2IgnoringArg, SIGILL, kTrapInvalidOpcode, false},
-      {"int3", Int3CompactIgnoringArg, SIGTRAP, kTrapBreakpoint, true},
-      {"int $3", Int3NormalIgnoringArg, SIGTRAP, kTrapBreakpoint, true},
-      {"icebp", IcebpIgnoringArg, SIGTRAP, kTrapDebug, false},
-      {"single step", SingleStepIgnoringArg, SIGTRAP, kTrapDebug, false},
-      {"divide by zero", DivideByZeroIgnoringArg, SIGFPE, kTrapDivideError,
+      {"ud2", Ud2IgnoringArg, SIGILL, kTrapInvalidOpcode, false, ILL_ILLOPN,
        false},
+      {"int3", Int3CompactIgnoringArg, SIGTRAP, kTrapBreakpoint, true,
+       SI_KERNEL, true},
+      {"int $3", Int3NormalIgnoringArg, SIGTRAP, kTrapBreakpoint, true,
+       SI_KERNEL, true},
+      {"icebp", IcebpIgnoringArg, SIGTRAP, kTrapDebug, false, std::nullopt,
+       false},
+      {"single step", SingleStepIgnoringArg, SIGTRAP, kTrapDebug, false,
+       std::nullopt, false},
+      {"divide by zero", DivideByZeroIgnoringArg, SIGFPE, kTrapDivideError,
+       false, std::nullopt, false},
       {"SSE divide by zero", SSEDivideByZeroIgnoringArg, SIGFPE,
-       kTrapSIMDFloatingPoint, false},
+       kTrapSIMDFloatingPoint, false, FPE_FLTDIV, false},
+      {"push to non-canonical stack", PushToNonCanonicalStackIgnoringArg,
+       SIGBUS, kTrapStackSegment, false, SI_KERNEL, true},
       {"sigreturn to non-canonical stack",
        SigreturnToNonCanonicalStackIgnoringArg, SIGBUS, kTrapStackSegment,
-       false},
+       false, SI_KERNEL, true},
   };
   struct sigaction usr1 = {};
   usr1.sa_sigaction = ReturnToNonCanonicalStack;
@@ -691,6 +737,12 @@ TEST(ExceptionTest, TrapTrapnoAndErr) {
     EXPECT_EQ(
         ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(c.fn, nullptr, c.signo)),
         std::make_pair(c.want_trapno, greg_t{0}));
+    if (c.want_code.has_value()) {
+      EXPECT_EQ(fault_code, *c.want_code);
+    }
+    if (c.want_no_addr) {
+      EXPECT_EQ(fault_addr, uintptr_t{0});
+    }
     ResetFloatingPoint();
   }
 }
@@ -703,15 +755,18 @@ TEST(ExceptionTest, X87FloatingPointTrapnoAndErr) {
   EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(
                 FaultTrapnoAndErr(X87DivideByZeroIgnoringArg, nullptr, SIGFPE)),
             std::make_pair(kTrapX87FloatingPoint, greg_t{0}));
+  EXPECT_EQ(fault_code, FPE_FLTDIV);
   ResetFloatingPoint();
 }
 
-// ExitWithAlignmentCheckFrame exits with status 0 if the signal frame reports
-// an alignment check with error code 0, and with status 1 otherwise. It runs
-// with EFLAGS.AC set, so it makes no unaligned accesses.
-void ExitWithAlignmentCheckFrame(int, siginfo_t*, void* ucontext) {
+// ExitWithAlignmentCheckFrame exits with status 0 if the signal has si_code
+// BUS_ADRALN and no address and its frame reports an alignment check with
+// error code 0, as from Linux's do_trap(), and with status 1 otherwise. It
+// runs with EFLAGS.AC set, so it makes no unaligned accesses.
+void ExitWithAlignmentCheckFrame(int, siginfo_t* info, void* ucontext) {
   const ucontext_t* uc = static_cast<const ucontext_t*>(ucontext);
-  bool const ok = uc->uc_mcontext.gregs[REG_TRAPNO] == kTrapAlignmentCheck &&
+  bool const ok = info->si_code == BUS_ADRALN && info->si_addr == nullptr &&
+                  uc->uc_mcontext.gregs[REG_TRAPNO] == kTrapAlignmentCheck &&
                   uc->uc_mcontext.gregs[REG_ERR] == 0;
   syscall(SYS_exit_group, ok ? 0 : 1);
 }
@@ -1130,6 +1185,8 @@ TEST(ExceptionTest, GeneralProtectionFaultTrapnoAndErr) {
   const Case cases[] = {
       {"hlt", HaltIgnoringArg, 0, nullptr},
       {"non-canonical read", ReadNonCanonicalIgnoringArg, 0, nullptr},
+      {"sigreturn to non-canonical rip", SigreturnToNonCanonicalRipIgnoringArg,
+       0, nullptr},
       {"mov to gs", LoadBadGsIgnoringArg, kBadSelector, nullptr},
       {"int $1", Int1IgnoringArg, (1 << 3) | 2, exceptions_test_int_1},
       {"int $0x29", Int0x29IgnoringArg, (0x29 << 3) | 2,
@@ -1137,6 +1194,11 @@ TEST(ExceptionTest, GeneralProtectionFaultTrapnoAndErr) {
       {"int $0x2c", Int0x2cIgnoringArg, (0x2c << 3) | 2,
        exceptions_test_int_0x2c},
   };
+  struct sigaction usr2 = {};
+  usr2.sa_sigaction = ReturnToNonCanonicalRip;
+  usr2.sa_flags = SA_SIGINFO;
+  auto const usr2_cleanup =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(SIGUSR2, usr2));
   for (const Case& c : cases) {
     SCOPED_TRACE(c.name);
     std::pair<greg_t, greg_t> const got =
@@ -1153,7 +1215,21 @@ TEST(ExceptionTest, GeneralProtectionFaultTrapnoAndErr) {
                       ::testing::Eq(std::make_tuple(kTrapGeneralProtection,
                                                     greg_t{0}, int_rip + 2))));
     }
+    // Linux raises it with force_sig(), which gives it no address.
+    EXPECT_EQ(fault_code, SI_KERNEL);
+    EXPECT_EQ(fault_addr, uintptr_t{0});
   }
+}
+
+TEST(ExceptionTest, OverflowTrapnoAndErr) {
+  // The ptrace platform handles every SIGSEGV as a page fault.
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+
+  EXPECT_EQ(ASSERT_NO_ERRNO_AND_VALUE(
+                FaultTrapnoAndErr(Int4IgnoringArg, nullptr, SIGSEGV)),
+            std::make_pair(kTrapOverflow, greg_t{0}));
+  EXPECT_EQ(fault_code, SI_KERNEL);
+  EXPECT_EQ(fault_addr, uintptr_t{0});
 }
 
 TEST(ExceptionTest, Int3Normal) {

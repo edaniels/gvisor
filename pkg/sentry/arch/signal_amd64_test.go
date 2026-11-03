@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cpuid"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
 )
 
 func TestMain(m *testing.M) {
@@ -261,6 +262,132 @@ func TestRecordPageFaultErrorCode(t *testing.T) {
 			want := fault{trapno: linux.X86_TRAP_PF, err: tc.want, addr: uint64(tc.addr)}
 			if got := recordedFault(c); got != want {
 				t.Errorf("RecordPageFault(%+v, %#x, %t) recorded %+v, want %+v", tc.at, tc.addr, tc.present, got, want)
+			}
+		})
+	}
+}
+
+// TestFPECode checks the si_code that X87FPECode and SIMDFPECode return for the
+// pending unmasked floating point exceptions.
+func TestFPECode(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cwd     uint16
+		swd     uint16
+		mxcsr   uint32
+		wantX87 int32
+		wantSSE int32
+	}{
+		{
+			name:  "none_pending",
+			cwd:   0x37f,
+			mxcsr: 0x1f80,
+		},
+		{
+			name:  "masked_divide_by_zero",
+			cwd:   0x37f,
+			swd:   0x4,
+			mxcsr: 0x1f80 | 0x4,
+		},
+		{
+			name:    "divide_by_zero",
+			cwd:     0x37f &^ 0x4,
+			swd:     0x4,
+			mxcsr:   (0x1f80 &^ (0x4 << 7)) | 0x4,
+			wantX87: linux.FPE_FLTDIV,
+			wantSSE: linux.FPE_FLTDIV,
+		},
+		{
+			name:    "invalid_operation_first",
+			cwd:     0x37f &^ 0x5,
+			swd:     0x5,
+			mxcsr:   (0x1f80 &^ (0x5 << 7)) | 0x5,
+			wantX87: linux.FPE_FLTINV,
+			wantSSE: linux.FPE_FLTINV,
+		},
+		{
+			name:    "overflow",
+			cwd:     0x37f &^ 0x8,
+			swd:     0x8,
+			mxcsr:   (0x1f80 &^ (0x8 << 7)) | 0x8,
+			wantX87: linux.FPE_FLTOVF,
+			wantSSE: linux.FPE_FLTOVF,
+		},
+		{
+			name:    "underflow",
+			cwd:     0x37f &^ 0x10,
+			swd:     0x10,
+			mxcsr:   (0x1f80 &^ (0x10 << 7)) | 0x10,
+			wantX87: linux.FPE_FLTUND,
+			wantSSE: linux.FPE_FLTUND,
+		},
+		{
+			name:    "denormal",
+			cwd:     0x37f &^ 0x2,
+			swd:     0x2,
+			mxcsr:   (0x1f80 &^ (0x2 << 7)) | 0x2,
+			wantX87: linux.FPE_FLTUND,
+			wantSSE: linux.FPE_FLTUND,
+		},
+		{
+			name:    "precision",
+			cwd:     0x37f &^ 0x20,
+			swd:     0x20,
+			mxcsr:   (0x1f80 &^ (0x20 << 7)) | 0x20,
+			wantX87: linux.FPE_FLTRES,
+			wantSSE: linux.FPE_FLTRES,
+		},
+		{
+			name:    "divide_by_zero_before_overflow",
+			cwd:     0x37f &^ 0xc,
+			swd:     0xc,
+			mxcsr:   (0x1f80 &^ (0xc << 7)) | 0xc,
+			wantX87: linux.FPE_FLTDIV,
+			wantSSE: linux.FPE_FLTDIV,
+		},
+		{
+			name:    "overflow_before_underflow",
+			cwd:     0x37f &^ 0x18,
+			swd:     0x18,
+			mxcsr:   (0x1f80 &^ (0x18 << 7)) | 0x18,
+			wantX87: linux.FPE_FLTOVF,
+			wantSSE: linux.FPE_FLTOVF,
+		},
+		{
+			name:    "overflow_before_denormal",
+			cwd:     0x37f &^ 0xa,
+			swd:     0xa,
+			mxcsr:   (0x1f80 &^ (0xa << 7)) | 0xa,
+			wantX87: linux.FPE_FLTOVF,
+			wantSSE: linux.FPE_FLTOVF,
+		},
+		{
+			name:    "underflow_before_precision",
+			cwd:     0x37f &^ 0x30,
+			swd:     0x30,
+			mxcsr:   (0x1f80 &^ (0x30 << 7)) | 0x30,
+			wantX87: linux.FPE_FLTUND,
+			wantSSE: linux.FPE_FLTUND,
+		},
+		{
+			name:    "denormal_before_precision",
+			cwd:     0x37f &^ 0x22,
+			swd:     0x22,
+			mxcsr:   (0x1f80 &^ (0x22 << 7)) | 0x22,
+			wantX87: linux.FPE_FLTUND,
+			wantSSE: linux.FPE_FLTUND,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fp := make(fpu.State, 512)
+			hostarch.ByteOrder.PutUint16(fp[0:2], tc.cwd)
+			hostarch.ByteOrder.PutUint16(fp[2:4], tc.swd)
+			hostarch.ByteOrder.PutUint32(fp[24:28], tc.mxcsr)
+			if got := X87FPECode(fp); got != tc.wantX87 {
+				t.Errorf("X87FPECode() = %d, want %d", got, tc.wantX87)
+			}
+			if got := SIMDFPECode(fp); got != tc.wantSSE {
+				t.Errorf("SIMDFPECode() = %d, want %d", got, tc.wantSSE)
 			}
 		})
 	}
