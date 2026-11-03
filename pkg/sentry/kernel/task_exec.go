@@ -386,6 +386,9 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// Update credentials to reflect the execve. This should precede switching
 	// MMs to ensure that dumpability has been reset first, if needed.
 	t.creds.Store(r.newCreds)
+	// Keep the last exception that raised a signal, which Linux reports in
+	// signal frames after execve too.
+	r.image.Arch.InheritFault(t.image.Arch)
 	t.mu.Lock()
 	oldImage := t.image
 	t.image = *r.image

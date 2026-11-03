@@ -111,6 +111,7 @@ restart:
 
 	// Take the blue pill.
 	at, err := cpu.SwitchToUser(switchOpts, &c.info)
+	trap := cpu.userTrap
 
 	// Clear the address space.
 	cpu.active.set(nil)
@@ -139,6 +140,9 @@ restart:
 		// If not a valid CPUID, then the signal should be
 		// delivered as is and the information is filled.
 		err = platform.ErrContextSignal
+	}
+	if err == platform.ErrContextSignal {
+		reportUserTrap(ac, trap)
 	}
 	return &c.info, at, err
 }

@@ -174,6 +174,18 @@ func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *ar
 	}
 }
 
-func sigErrorToAccessType(sigError uint64) hostarch.AccessType {
-	return hostarch.ESRAccessType(sigError)
+// readHostTrap copies the exception syndrome that the host reported for the
+// context's signal from ctx, once, since the application can write ctx.
+func readHostTrap(ctx *sysmsg.ThreadContext, _ *arch.Registers, _ *linux.SignalInfo) hostTrap {
+	return hostTrap{err: ctx.SigError}
+}
+
+// reportHostTrap does nothing on arm64, whose signal frames carry no x86 trap
+// number or error code.
+func reportHostTrap(*arch.Context64, hostTrap) {}
+
+// faultAccessType returns the access type of the fault that raised the
+// context's SIGSEGV, given the host's report of it.
+func faultAccessType(trap hostTrap) hostarch.AccessType {
+	return hostarch.ESRAccessType(trap.err)
 }

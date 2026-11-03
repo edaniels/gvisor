@@ -30,6 +30,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/arch/fpu"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
@@ -53,6 +54,32 @@ type vCPUArchState struct {
 	// floatingPointState is the floating point state buffer used in guest
 	// to host transitions. See usage in bluepill_amd64.go.
 	floatingPointState fpu.State
+
+	// userTrap is the exception that ended the last switch to user mode.
+	userTrap userTrap
+}
+
+// userTrap is the trap number and error code of an exception in user mode
+// that raised a signal. known is false if they are unknown, and none is true
+// if no exception that the application can see raised the signal.
+type userTrap struct {
+	trapno uint64
+	err    uint64
+	known  bool
+	none   bool
+}
+
+// reportUserTrap passes trap to ac as the exception that raised the signal
+// that the platform reported last.
+func reportUserTrap(ac *arch.Context64, trap userTrap) {
+	switch {
+	case trap.none:
+		ac.SetPlatformNoTrap()
+	case trap.known:
+		ac.SetPlatformTrap(trap.trapno, trap.err)
+	default:
+		ac.ClearPlatformTrap()
+	}
 }
 
 // dropPageTables drops cached page table entries.
@@ -208,6 +235,8 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 
 // SwitchToUser unpacks architectural-details.
 func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo) (hostarch.AccessType, error) {
+	c.userTrap = userTrap{}
+
 	// Check for canonical addresses.
 	if regs := switchOpts.Registers; !ring0.IsCanonical(regs.Rip) {
 		return nonCanonical(regs.Rip, int32(syscall.SIGSEGV), info)
@@ -262,7 +291,15 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	c.PrefaultIDT()
 	vector = c.CPU.SwitchToUser(switchOpts)
+	errorCode, userErrorCode := c.CPU.ErrorCode()
 	exitsyscall()
+
+	// The vector is always the exception's. Its error code is 0 if an
+	// exception in kernel mode replaced it.
+	trap := userTrap{trapno: uint64(vector), known: true}
+	if userErrorCode {
+		trap.err = uint64(errorCode)
+	}
 
 	switch vector {
 	case ring0.Syscall, ring0.SyscallInt80:
@@ -270,6 +307,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		return hostarch.NoAccess, nil
 
 	case ring0.PageFault:
+		c.userTrap = trap
 		return c.fault(int32(syscall.SIGSEGV), info)
 
 	case ring0.Debug:
@@ -278,6 +316,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		// PTRACE_SINGLESTEP is the only path that should hit this in practice;
 		// report TRAP_TRACE so ptrace observes the expected si_code.
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGTRAP),
 			Code:  2, // TRAP_TRACE
@@ -287,6 +326,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	case ring0.Breakpoint:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGTRAP),
 			Code:  linux.SI_KERNEL,
@@ -300,6 +340,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		ring0.InvalidTSS,
 		ring0.StackSegmentFault:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGSEGV),
 			Code:  linux.SI_KERNEL,
@@ -315,6 +356,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	case ring0.InvalidOpcode:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGILL),
 			Code:  1, // ILL_ILLOPC (illegal opcode).
@@ -324,6 +366,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	case ring0.DivideByZero:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGFPE),
 			Code:  1, // FPE_INTDIV (divide by zero).
@@ -333,6 +376,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	case ring0.Overflow:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGFPE),
 			Code:  1, // FPE_INTOVF (integer overflow).
@@ -343,6 +387,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	case ring0.X87FloatingPointException,
 		ring0.SIMDFloatingPointException:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGFPE),
 			Code:  7, // FPE_FLTINV (invalid operation).
@@ -355,6 +400,7 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 
 	case ring0.AlignmentCheck:
 		c.FullRestore = true
+		c.userTrap = trap
 		*info = linux.SignalInfo{
 			Signo: int32(syscall.SIGBUS),
 			Code:  2, // BUS_ADRERR (physical address does not exist).
@@ -366,8 +412,10 @@ func (c *vCPU) SwitchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 		// SlimVM itself, so we think some mapping is writeable but it's
 		// really not. This could happen, e.g. if some file is
 		// truncated (and would generate a SIGBUS) and we map it
-		// directly into the instance.
+		// directly into the instance. No exception that the application
+		// can see raised the SIGBUS, so it records none.
 		c.FullRestore = true
+		c.userTrap = userTrap{none: true}
 		return c.fault(int32(syscall.SIGBUS), info)
 
 	case ring0.DeviceNotAvailable,

@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/ring0"
 	"gvisor.dev/gvisor/pkg/ring0/pagetables"
+	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 )
 
@@ -41,7 +42,17 @@ type vCPUArchState struct {
 	// switching to user mode. It is set before the SwitchToUser call
 	// and unset after.
 	switchingToUser atomicbitops.Bool
+
+	// userTrap is the exception that ended the last switch to user mode.
+	userTrap userTrap
 }
+
+// userTrap is empty on arm64, whose signal frames carry no x86 trap number or
+// error code.
+type userTrap struct{}
+
+// reportUserTrap does nothing on arm64.
+func reportUserTrap(*arch.Context64, userTrap) {}
 
 const (
 	// fixedKernelPCID is a fixed kernel PCID used for the kernel page

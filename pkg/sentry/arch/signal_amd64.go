@@ -32,6 +32,138 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
+// SetPlatformTrap sets the trap number and error code of the exception that
+// raised the signal that the platform reported last. RecordTrap records them
+// for that signal.
+func (c *Context64) SetPlatformTrap(trapno, err uint64) {
+	c.platformTrapno, c.platformTrapErr, c.platformTrap = trapno, err, platformTrapKnown
+}
+
+// ClearPlatformTrap records that the platform does not know the exception that
+// raised the signal that it reported last.
+func (c *Context64) ClearPlatformTrap() {
+	c.platformTrapno, c.platformTrapErr, c.platformTrap = 0, 0, platformTrapUnknown
+}
+
+// SetPlatformNoTrap records that no exception that the application can see
+// raised the signal that the platform reported last, so that RecordTrap
+// records nothing for it.
+func (c *Context64) SetPlatformNoTrap() {
+	c.platformTrapno, c.platformTrapErr, c.platformTrap = 0, 0, platformTrapNone
+}
+
+// RecordPageFault records a page fault at addr that raised a SIGSEGV or
+// SIGBUS, for the frames of every signal until the next exception. The error
+// code has the user, write and instruction fetch bits, and the protection bit
+// if addr is a kernel address or present is true, as in Linux. present is
+// true if the page at addr is present in the application's page tables.
+func (c *Context64) RecordPageFault(at hostarch.AccessType, addr hostarch.Addr, present bool) {
+	err := uint64(linux.X86_PF_USER)
+	if at.Write {
+		err |= linux.X86_PF_WRITE
+	}
+	if at.Execute {
+		err |= linux.X86_PF_INSTR
+	}
+	if present || uint64(addr) >= uint64(linux.TaskSize) {
+		err |= linux.X86_PF_PROT
+	}
+	c.faultTrapno, c.faultErr, c.faultAddr = linux.X86_TRAP_PF, err, uint64(addr)
+}
+
+// RecordTrap records the exception that raised the synchronous signal
+// described by info, other than a page fault that the sentry handled, for the
+// frames of every signal until the next exception. It records the trap number
+// and error code that the platform reported. If the platform reported none,
+// it records the trap for which Linux raises that signal, with error code 0.
+// It records nothing for a signal that a process sent, which has si_code 0 or
+// less, or that the platform reported no exception for.
+func (c *Context64) RecordTrap(info *linux.SignalInfo) {
+	if info.Code <= 0 {
+		return
+	}
+	switch c.platformTrap {
+	case platformTrapKnown:
+		c.recordPlatformTrap(info)
+	case platformTrapUnknown:
+		c.recordLinuxTrap(info)
+	}
+}
+
+// recordPlatformTrap records the trap number and error code that the platform
+// reported for the signal described by info. For a page fault it keeps only
+// the user, write and instruction fetch bits of the error code, and sets the
+// protection bit only for a kernel address, since the platform's present bit
+// describes the host's page tables.
+func (c *Context64) recordPlatformTrap(info *linux.SignalInfo) {
+	if c.platformTrapno != linux.X86_TRAP_PF {
+		c.faultTrapno, c.faultErr = c.platformTrapno, c.platformTrapErr
+		return
+	}
+	at := hostarch.AccessType{
+		Write:   c.platformTrapErr&linux.X86_PF_WRITE != 0,
+		Execute: c.platformTrapErr&linux.X86_PF_INSTR != 0,
+	}
+	c.RecordPageFault(at, hostarch.Addr(info.Addr()), false /* present */)
+}
+
+// recordLinuxTrap records the trap for which Linux raises the signal described
+// by info, with error code 0.
+func (c *Context64) recordLinuxTrap(info *linux.SignalInfo) {
+	switch linux.Signal(info.Signo) {
+	case linux.SIGILL:
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_UD, 0
+	case linux.SIGFPE:
+		c.faultTrapno, c.faultErr = sigfpeTrap(info.Code), 0
+	case linux.SIGTRAP:
+		c.faultTrapno, c.faultErr = sigtrapTrap(info.Code), 0
+	case linux.SIGBUS:
+		c.recordSigbusTrap(info)
+	default:
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_GP, 0
+	}
+}
+
+// sigfpeTrap returns the trap for which Linux raises a SIGFPE with si_code
+// code. That is a divide error for FPE_INTDIV, and a SIMD floating point
+// exception otherwise.
+func sigfpeTrap(code int32) uint64 {
+	if code == linux.FPE_INTDIV {
+		return linux.X86_TRAP_DE
+	}
+	return linux.X86_TRAP_XF
+}
+
+// sigtrapTrap returns the trap for which Linux raises a SIGTRAP with si_code
+// code. That is a breakpoint for SI_KERNEL, and a debug exception otherwise.
+func sigtrapTrap(code int32) uint64 {
+	if code == linux.SI_KERNEL {
+		return linux.X86_TRAP_BP
+	}
+	return linux.X86_TRAP_DB
+}
+
+// recordSigbusTrap records the trap for which Linux raises the SIGBUS
+// described by info. That is an alignment check for BUS_ADRALN, a stack
+// segment fault for SI_KERNEL, and a page fault at the signal's address
+// otherwise.
+func (c *Context64) recordSigbusTrap(info *linux.SignalInfo) {
+	switch info.Code {
+	case linux.BUS_ADRALN:
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_AC, 0
+	case linux.SI_KERNEL:
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_SS, 0
+	default:
+		c.RecordPageFault(hostarch.NoAccess, hostarch.Addr(info.Addr()), false /* present */)
+	}
+}
+
+// InheritFault records the last exception that src recorded, for the frames
+// of every signal until the next exception.
+func (c *Context64) InheritFault(src *Context64) {
+	c.faultTrapno, c.faultErr, c.faultAddr = src.faultTrapno, src.faultErr, src.faultAddr
+}
+
 // SignalContext64 is equivalent to struct sigcontext, the type passed as the
 // second argument to signal handlers set by signal(2).
 //
@@ -143,13 +275,12 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
-	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
-		uc.MContext.Cr2 = info.Addr()
-	}
+	// Every frame reports the trap number and error code of the last
+	// exception that raised a signal, and the address of the last page fault
+	// that raised one, as in Linux.
+	uc.MContext.Trapno = c.faultTrapno
+	uc.MContext.Err = c.faultErr
+	uc.MContext.Cr2 = c.faultAddr
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when
 	// control is transferred to the function entry point." - AMD64 ABI

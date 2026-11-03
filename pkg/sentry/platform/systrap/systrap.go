@@ -136,6 +136,10 @@ type platformContext struct {
 	// signalInfo is the signal info, if and when a signal is received.
 	signalInfo linux.SignalInfo
 
+	// hostTrap is the host's report of the exception that raised the
+	// signal in signalInfo.
+	hostTrap hostTrap
+
 	// interrupt is the interrupt platformContext.
 	interrupt interrupt.Forwarder
 
@@ -223,7 +227,19 @@ restart:
 	}
 
 	// Handle as a signal.
+	reportHostTrap(ac, c.hostTrap)
 	return &si, at, platform.ErrContextSignal
+}
+
+// hostTrap is the trap number and error code that the host reported for a
+// context's signal, copied from the context's shared memory.
+type hostTrap struct {
+	trapno uint64
+	err    uint64
+
+	// valid is true if trapno and err are those of the exception that
+	// raised the signal.
+	valid bool
 }
 
 // Interrupt interrupts the running guest application associated with this platformContext.

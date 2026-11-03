@@ -127,6 +127,7 @@ go_test(
         "stubfilter_amd64_test.go",
         "stubfilter_arm64_test.go",
         "stubfilter_test.go",
+        "subprocess_amd64_test.go",
         "systrap_test.go",
         "systrap_unsafe_test.go",
     ],

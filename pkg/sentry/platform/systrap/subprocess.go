@@ -908,6 +908,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 		// Pending interrupt; simulate.
 		ctx.clearInterrupt()
 		c.signalInfo = linux.SignalInfo{Signo: int32(platform.SignalInterrupt)}
+		c.hostTrap = hostTrap{}
 		return false, false, hostarch.NoAccess, nil
 	}
 	defer func() {
@@ -963,6 +964,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	// either delivered from the kernel or from this process. We
 	// don't respect other signals.
 	c.signalInfo = ctx.shared.SignalInfo
+	c.hostTrap = readHostTrap(ctx.shared, regs, &c.signalInfo)
 	if ctxState == sysmsg.ContextStateSyscallCanBePatched {
 		ctxState = sysmsg.ContextStateSyscall
 		shouldPatchSyscall = true
@@ -979,7 +981,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 
 	at = hostarch.NoAccess
 	if c.signalInfo.Signo == int32(linux.SIGSEGV) {
-		at = sigErrorToAccessType(ctx.shared.SigError)
+		at = faultAccessType(c.hostTrap)
 	}
 	return false, false, at, nil
 }

@@ -34,7 +34,39 @@ type State struct {
 
 	// Our floating point state.
 	fpState fpu.State `state:"wait"`
+
+	// faultTrapno and faultErr are the trap number and error code of the
+	// last exception that raised a signal, and faultAddr is the address of
+	// the last page fault that raised one. SignalSetup copies them to every
+	// signal frame.
+	faultTrapno uint64
+	faultErr    uint64
+	faultAddr   uint64
+
+	// platformTrapno and platformTrapErr are the trap number and error code
+	// of the exception that raised the signal that the platform reported
+	// last. platformTrap says whether the platform reported them.
+	platformTrapno  uint64            `state:"nosave"`
+	platformTrapErr uint64            `state:"nosave"`
+	platformTrap    platformTrapState `state:"nosave"`
 }
+
+// platformTrapState says what the platform reported about the exception that
+// raised the signal that it reported last.
+type platformTrapState uint8
+
+const (
+	// platformTrapUnknown means that the platform does not know the exception.
+	platformTrapUnknown platformTrapState = iota
+
+	// platformTrapKnown means that the platform reported the exception's trap
+	// number and error code.
+	platformTrapKnown
+
+	// platformTrapNone means that no exception that the application can see
+	// raised the signal.
+	platformTrapNone
+)
 
 // afterLoad is invoked by stateify.
 func (s *State) afterLoad(context.Context) {

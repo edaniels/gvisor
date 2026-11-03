@@ -260,6 +260,8 @@ go_library(
         "fd_table_mutex.go",
         "fd_table_refs.go",
         "fd_table_unsafe.go",
+        "fetch_fault_amd64.go",
+        "fetch_fault_arm64.go",
         "file_hash.go",
         "fs_context.go",
         "fs_context_mutex.go",

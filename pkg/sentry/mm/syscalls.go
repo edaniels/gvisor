@@ -74,6 +74,25 @@ func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr
 	return err
 }
 
+// IsPagePresent returns true if a pma covers addr and the vma that covers it
+// permits some access, which is when the platform's page tables can map the
+// page. It depends only on the memory manager's own state.
+//
+// +checklocksexclude:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) IsPagePresent(addr hostarch.Addr) bool {
+	addr = hostarch.UntaggedUserAddr(addr)
+	mm.mappingMu.RLock()
+	defer mm.mappingMu.RUnlock()
+	vseg := mm.vmas.FindSegment(addr)
+	if !vseg.Ok() || !vseg.ValuePtr().effectivePerms.Any() {
+		return false
+	}
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	return mm.pmas.FindSegment(addr).Ok()
+}
+
 // MMap establishes a memory mapping.
 //
 // +checklocksexclude:mm.mappingMu

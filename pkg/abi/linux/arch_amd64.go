@@ -22,3 +22,8 @@ const (
 	VSyscallStartAddr uint64 = 0xffffffffff600000
 	VSyscallEndAddr   uint64 = 0xffffffffff601000
 )
+
+// IsVSyscallAddr returns true if addr is in the vsyscall page.
+func IsVSyscallAddr(addr uint64) bool {
+	return addr >= VSyscallStartAddr && addr < VSyscallEndAddr
+}

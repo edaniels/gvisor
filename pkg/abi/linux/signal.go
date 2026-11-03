@@ -281,6 +281,23 @@ const (
 	SIGEV_THREAD_ID = 4
 )
 
+// SIGFPE si_codes
+const (
+	FPE_INTDIV = 1
+	FPE_INTOVF = 2
+	FPE_FLTDIV = 3
+	FPE_FLTOVF = 4
+	FPE_FLTUND = 5
+	FPE_FLTRES = 6
+	FPE_FLTINV = 7
+)
+
+// SIGBUS si_codes
+const (
+	BUS_ADRALN = 1
+	BUS_ADRERR = 2
+)
+
 // SIGTRAP si_codes
 const (
 	TRAP_BRKPT  = 1

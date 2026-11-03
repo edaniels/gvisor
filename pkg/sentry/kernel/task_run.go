@@ -329,6 +329,22 @@ func (app *runApp) execute(t *Task) taskRunState {
 				}
 			}
 
+			// present is true if the page at addr is present in the
+			// application's page tables. An instruction fetch fault is
+			// handled as a read first, as in Linux, which leaves the page
+			// present if the read succeeds and raises the read's fault
+			// otherwise.
+			present := false
+			if at.Execute {
+				if readErr := t.handleFetchFaultAsRead(addr, err); readErr != nil {
+					err = readErr
+				} else {
+					present = true
+				}
+			} else {
+				present = t.MemoryManager().IsPagePresent(addr)
+			}
+
 			// Fixup SIGSEGV err code if necessary; MProtect is capable of unmapping
 			// address ranges from the user process, in which case the initial
 			// signal may very well have appeared as SEGV_MAPERR, but we know better.
@@ -359,6 +375,7 @@ func (app *runApp) execute(t *Task) taskRunState {
 				sig = linux.SIGBUS
 				info.Signo = int32(linux.SIGBUS)
 			}
+			t.Arch().RecordPageFault(at, addr, present)
 		}
 
 		switch sig {
@@ -367,6 +384,9 @@ func (app *runApp) execute(t *Task) taskRunState {
 			// legitimate and force it (work around the signal being ignored or
 			// blocked) like Linux does. Conveniently, this is even the correct
 			// behavior for SIGTRAP from single-stepping.
+			if !at.Any() {
+				t.Arch().RecordTrap(info)
+			}
 			t.forceSignal(linux.Signal(sig), false /* unconditional */)
 			t.SendSignal(info)
 
