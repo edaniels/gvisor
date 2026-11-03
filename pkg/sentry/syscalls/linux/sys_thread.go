@@ -590,8 +590,6 @@ func canSetTaskNice(tSrc *kernel.Task, tDst *kernel.Task) bool {
 		srcCreds.HasCapabilityIn(linux.CAP_SYS_NICE, dstCreds.UserNamespace)
 }
 
-const supportedSchedFlags = 0
-
 // SchedSetattr implements linux syscall sched_setattr(2).
 func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	tid := kernel.ThreadID(args[0].Int())
@@ -616,48 +614,26 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 		return 0, nil, err
 	}
 
-	var task *kernel.Task
-	if tid == 0 {
-		task = t
-	} else {
+	if int32(schedAttr.SchedPolicy) < 0 {
+		return 0, nil, linuxerr.EINVAL
+	}
+
+	task := t
+	if tid != 0 {
 		task = t.PIDNamespace().TaskWithID(tid)
 		if task == nil {
 			return 0, nil, linuxerr.ESRCH
 		}
-
-		// See kernel/sched/syscalls.c:user_check_sched_setscheduler().
-		if !canSetTaskNice(t, task) {
-			return 0, nil, linuxerr.EPERM
-		}
-
-		// Note that we do not enforce CAP_SYS_NICE for increasing one's *own* nice priority.
-		// This matches Setpriority(), and doesn't matter since niceness has no effect.
 	}
 
-	if schedAttr.SchedFlags&^supportedSchedFlags != 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
-
+	// Check the arguments against the thread's policy when
+	// SCHED_FLAG_KEEP_POLICY keeps it, as Linux does.
 	policy := uint(schedAttr.SchedPolicy)
-	if !isSchedulerSupported(policy) {
-		return 0, nil, linuxerr.EINVAL
+	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_POLICY != 0 {
+		policy = task.GetScheduler()
 	}
-
-	if schedAttr.SchedPriority != 0 {
-		// SchedPriority only used for rt scheduling policies, which we don't support.
-		// If we ever add it, SchedPriority should be checked against RLIMIT_RTPRIO.
-		return 0, nil, linuxerr.EINVAL
-	}
-
-	if schedAttr.SchedRuntime != 0 || schedAttr.SchedDeadline != 0 || schedAttr.SchedPeriod != 0 {
-		// SCHED_DEADLINE fields (we don't support).
-		return 0, nil, linuxerr.EINVAL
-	}
-
-	if schedAttr.SchedUtilMin != 0 || schedAttr.SchedUtilMax != 0 {
-		// Utilization hints are not supported.
-		// In the future, we may support them for set/query.
-		return 0, nil, linuxerr.EINVAL
+	if err := schedAttrError(t, task, policy, &schedAttr); err != nil {
+		return 0, nil, err
 	}
 
 	task.SetScheduler(policy)

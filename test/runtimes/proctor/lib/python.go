@@ -53,7 +53,6 @@ var exclude = map[string][]string{
 	},
 	// TODO(b/76174079): Un-exclude once this bug is fixed.
 	"test_posix": {
-		"PosixTester\\.test_sched_priority",
 		"PosixTester\\.test_sched_rr_get_interval",
 		"PosixTester\\.test_get_and_set_scheduler_and_param", // sched_setparam(2) is not supported.
 		"TestPosixSpawn\\.test_setscheduler_only_param",

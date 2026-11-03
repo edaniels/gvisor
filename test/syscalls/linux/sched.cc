@@ -13,22 +13,37 @@
 // limitations under the License.
 
 #include <errno.h>
+#include <fcntl.h>
+#include <linux/capability.h>
 #include <linux/sched.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdint.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <cstring>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/strings/numbers.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
+#include "test/util/fs_util.h"
+#include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
+#include "test/util/rlimit_util.h"
 #include "test/util/test_util.h"
 
 namespace gvisor {
@@ -84,6 +99,64 @@ PosixErrorOr<Cleanup> schedulerCleanup() {
   return Cleanup([old]() mutable { sched_setattr(0, &old, 0); });
 }
 
+// SchedulerState is the policy, flags and priority that sched_getattr(2)
+// reports for a thread.
+struct SchedulerState {
+  uint32_t policy;
+  uint64_t flags;
+  uint32_t priority;
+};
+
+// GetSchedulerState returns the scheduler state of pid.
+PosixErrorOr<SchedulerState> GetSchedulerState(pid_t pid) {
+  struct sched_attr attr = {};
+  if (sched_getattr(pid, &attr, sizeof(attr), 0) < 0) {
+    return PosixError(errno, "sched_getattr");
+  }
+  return SchedulerState{attr.sched_policy, attr.sched_flags,
+                        attr.sched_priority};
+}
+
+// ExpectSchedulerState checks that sched_getscheduler(2), sched_getparam(2)
+// and sched_getattr(2) report state for pid.
+void ExpectSchedulerState(pid_t pid, const SchedulerState& state) {
+  int policy = state.policy;
+  if (state.flags & SCHED_FLAG_RESET_ON_FORK) {
+    policy |= SCHED_RESET_ON_FORK;
+  }
+  EXPECT_THAT(sched_getscheduler(pid), SyscallSucceedsWithValue(policy));
+  struct sched_param param = {};
+  param.sched_priority = -1;
+  EXPECT_THAT(sched_getparam(pid, &param), SyscallSucceeds());
+  EXPECT_EQ(param.sched_priority, static_cast<int>(state.priority));
+  struct sched_attr attr = {};
+  EXPECT_THAT(sched_getattr(pid, &attr, sizeof(attr), 0), SyscallSucceeds());
+  EXPECT_EQ(attr.sched_policy, state.policy);
+  EXPECT_EQ(attr.sched_flags, state.flags);
+  EXPECT_EQ(attr.sched_priority, state.priority);
+}
+
+// SetPolicyWithSetscheduler gives pid the given policy at priority 0 with
+// sched_setscheduler(2) and returns its result.
+int SetPolicyWithSetscheduler(pid_t pid, int policy) {
+  struct sched_param param = {};
+  return sched_setscheduler(pid, policy, &param);
+}
+
+// SetPolicyWithSetattr gives pid the given policy and keeps its nice value
+// with sched_setattr(2), and returns its result.
+int SetPolicyWithSetattr(pid_t pid, int policy) {
+  struct sched_attr attr = {};
+  if (sched_getattr(pid, &attr, sizeof(attr), 0) < 0) {
+    return -1;
+  }
+  struct sched_attr set = {};
+  set.size = sizeof(set);
+  set.sched_policy = policy;
+  set.sched_nice = attr.sched_nice;
+  return sched_setattr(pid, &set, 0);
+}
+
 TEST(SchedGetparamTest, ReturnsZero) {
   struct sched_param param;
   EXPECT_THAT(sched_getparam(getpid(), &param), SyscallSucceeds());
@@ -132,6 +205,941 @@ TEST(SchedSetschedulerTest, BasicSetGet) {
   int policy = sched_getscheduler(0);
   EXPECT_THAT(policy, SyscallSucceeds());
   EXPECT_EQ(policy, SCHED_BATCH);
+}
+
+// sched_setscheduler(2) fails with EINVAL for a null param and with EFAULT for
+// an unreadable one, before it looks up the target thread.
+TEST(SchedSetschedulerTest, BadParam) {
+  struct {
+    pid_t pid;
+    uintptr_t param;
+    int expected_errno;
+  } const cases[] = {
+      {0, 0, EINVAL},
+      {0, 1, EFAULT},
+      {kImpossiblePID, 0, EINVAL},
+      {kImpossiblePID, 1, EFAULT},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(absl::StrCat("pid=", c.pid, " param=", c.param));
+    EXPECT_THAT(syscall(SYS_sched_setscheduler, c.pid, SCHED_OTHER, c.param),
+                SyscallFailsWithErrno(c.expected_errno));
+  }
+}
+
+// Without CAP_SYS_NICE and with an RLIMIT_RTPRIO of 0, Linux refuses to set a
+// real-time policy with EPERM.
+TEST(SchedSetschedulerTest, RealtimeWithoutPrivilegeReturnsEPERM) {
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+  AutoCapability cap(CAP_SYS_NICE, false);
+  auto rlimit =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSetSoftRlimit(RLIMIT_RTPRIO, 0));
+
+  struct sched_param param = {};
+  param.sched_priority = 1;
+  EXPECT_THAT(sched_setscheduler(0, SCHED_FIFO, &param),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(sched_setscheduler(0, SCHED_RR, &param),
+              SyscallFailsWithErrno(EPERM));
+  EXPECT_THAT(sched_setscheduler(0, SCHED_FIFO | SCHED_RESET_ON_FORK, &param),
+              SyscallFailsWithErrno(EPERM));
+  ExpectSchedulerState(0, before);
+}
+
+// Real-time policies take a priority from 1 to 99.
+TEST(SchedSetschedulerTest, RealtimeInvalidPriorityReturnsEINVAL) {
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+  AutoCapability cap(CAP_SYS_NICE, false);
+  auto rlimit =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSetSoftRlimit(RLIMIT_RTPRIO, 0));
+
+  struct sched_param param = {};
+  param.sched_priority = 0;
+  EXPECT_THAT(sched_setscheduler(0, SCHED_FIFO, &param),
+              SyscallFailsWithErrno(EINVAL));
+  param.sched_priority = 100;
+  EXPECT_THAT(sched_setscheduler(0, SCHED_RR, &param),
+              SyscallFailsWithErrno(EINVAL));
+  ExpectSchedulerState(0, before);
+}
+
+// SCHED_ISO, a policy number that Linux reserves and does not implement.
+constexpr int kSchedIso = 4;
+
+// SCHED_EXT, the policy of BPF schedulers in Linux 6.12 and later, which older
+// libc headers do not define.
+constexpr int kSchedExt = 7;
+
+// Real-time policies take priorities from 1 to 99, the other policies only 0,
+// and an unknown policy has no range. gVisor answers 0 for SCHED_EXT, as Linux
+// 6.12 and later do, while older kernels fail with EINVAL.
+TEST(SchedGetPriorityTest, Range) {
+  struct {
+    int policy;
+    int min;
+    int max;
+    int expected_errno;
+    bool gvisor_only;
+  } const cases[] = {
+      {SCHED_FIFO, 1, 99, 0, false},    {SCHED_RR, 1, 99, 0, false},
+      {SCHED_OTHER, 0, 0, 0, false},    {SCHED_BATCH, 0, 0, 0, false},
+      {SCHED_IDLE, 0, 0, 0, false},     {SCHED_DEADLINE, 0, 0, 0, false},
+      {kSchedExt, 0, 0, 0, true},       {-1, 0, 0, EINVAL, false},
+      {kSchedIso, 0, 0, EINVAL, false}, {8, 0, 0, EINVAL, false},
+      {100, 0, 0, EINVAL, false},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(absl::StrCat("policy=", c.policy));
+    if (c.gvisor_only && !IsRunningOnGvisor()) {
+      continue;
+    }
+    if (c.expected_errno != 0) {
+      EXPECT_THAT(sched_get_priority_min(c.policy),
+                  SyscallFailsWithErrno(c.expected_errno));
+      EXPECT_THAT(sched_get_priority_max(c.policy),
+                  SyscallFailsWithErrno(c.expected_errno));
+      continue;
+    }
+    EXPECT_THAT(sched_get_priority_min(c.policy),
+                SyscallSucceedsWithValue(c.min));
+    EXPECT_THAT(sched_get_priority_max(c.policy),
+                SyscallSucceedsWithValue(c.max));
+  }
+}
+
+// sched_setscheduler(2) and sched_setattr(2) fail with EINVAL for a policy
+// that Linux does not know. gVisor also rejects SCHED_EXT, as a kernel built
+// without CONFIG_SCHED_CLASS_EXT does.
+TEST(SchedSetschedulerTest, InvalidPolicyReturnsEINVAL) {
+  struct {
+    const char* name;
+    int (*set_policy)(pid_t pid, int policy);
+    int policy;
+    bool gvisor_only;
+  } const cases[] = {
+      {"setscheduler iso", SetPolicyWithSetscheduler, kSchedIso, false},
+      {"setscheduler 8", SetPolicyWithSetscheduler, 8, false},
+      {"setscheduler ext", SetPolicyWithSetscheduler, kSchedExt, true},
+      {"setattr iso", SetPolicyWithSetattr, kSchedIso, false},
+      {"setattr 8", SetPolicyWithSetattr, 8, false},
+      {"setattr ext", SetPolicyWithSetattr, kSchedExt, true},
+  };
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (c.gvisor_only && !IsRunningOnGvisor()) {
+      continue;
+    }
+    EXPECT_THAT(c.set_policy(0, c.policy), SyscallFailsWithErrno(EINVAL));
+    ExpectSchedulerState(0, before);
+  }
+}
+
+// sched_setattr(2) refuses real-time policies as sched_setscheduler(2) does,
+// with or without SCHED_FLAG_RESET_ON_FORK.
+TEST(SchedAttrTest, RealtimeWithoutPrivilegeReturnsEPERM) {
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+  AutoCapability cap(CAP_SYS_NICE, false);
+  auto rlimit =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSetSoftRlimit(RLIMIT_RTPRIO, 0));
+
+  struct sched_attr attr = {};
+  attr.size = sizeof(attr);
+  attr.sched_policy = SCHED_FIFO;
+  attr.sched_priority = 1;
+  EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EPERM));
+  attr.sched_policy = SCHED_RR;
+  EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EPERM));
+  attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+  EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EPERM));
+  attr.sched_flags = 0;
+  attr.sched_priority = 0;
+  EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EINVAL));
+  attr.sched_priority = 100;
+  EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EINVAL));
+  ExpectSchedulerState(0, before);
+}
+
+// A sched_setattr(2) flag that Linux does not define.
+constexpr uint64_t kUnknownFlag = 0x80;
+
+// SCHED_FLAG_SUGOV from kernel/sched/sched.h, which userspace headers do not
+// define.
+constexpr uint64_t kSugov = 0x10000000;
+
+// sched_setattr(2) and sched_setscheduler(2) fail with EINVAL for a negative
+// policy or for utilization clamp flags in a struct too small to hold the
+// clamps before they look up the target thread.
+TEST(SchedAttrTest, ArgumentErrorsBeforeTargetLookup) {
+  struct {
+    uint32_t size;
+    uint32_t policy;
+    uint64_t flags;
+  } const cases[] = {
+      {sizeof(struct sched_attr), 0x80000000, 0},
+      {48, SCHED_OTHER, SCHED_FLAG_UTIL_CLAMP_MIN},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(absl::StrCat("size=", c.size, " policy=", c.policy,
+                              " flags=", c.flags));
+    struct sched_attr attr = {};
+    attr.size = c.size;
+    attr.sched_policy = c.policy;
+    attr.sched_flags = c.flags;
+    EXPECT_THAT(sched_setattr(kImpossiblePID, &attr, 0),
+                SyscallFailsWithErrno(EINVAL));
+  }
+
+  struct sched_param param = {};
+  EXPECT_THAT(syscall(SYS_sched_setscheduler, kImpossiblePID, -1, &param),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// sched_setattr(2) refuses a real-time policy with EPERM for every flag that
+// Linux accepts before its permission check, and with EINVAL for an unknown
+// flag and for SCHED_FLAG_KEEP_POLICY, which keeps the thread's normal policy.
+TEST(SchedAttrTest, RealtimeFlags) {
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+  AutoCapability cap(CAP_SYS_NICE, false);
+  auto rlimit =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSetSoftRlimit(RLIMIT_RTPRIO, 0));
+
+  struct {
+    uint64_t flags;
+    int expected_errno;
+  } const cases[] = {
+      {SCHED_FLAG_RESET_ON_FORK, EPERM},
+      {SCHED_FLAG_RECLAIM, EPERM},
+      {SCHED_FLAG_DL_OVERRUN, EPERM},
+      {SCHED_FLAG_KEEP_PARAMS, EPERM},
+      {SCHED_FLAG_UTIL_CLAMP_MIN, EPERM},
+      {SCHED_FLAG_UTIL_CLAMP_MAX, EPERM},
+      {kSugov, EPERM},
+      {SCHED_FLAG_KEEP_POLICY, EINVAL},
+      {kUnknownFlag, EINVAL},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(absl::StrCat("flags=", c.flags));
+
+    struct sched_attr attr = {};
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_FIFO;
+    attr.sched_priority = 1;
+    attr.sched_flags = c.flags;
+    EXPECT_THAT(sched_setattr(0, &attr, 0),
+                SyscallFailsWithErrno(c.expected_errno));
+  }
+  ExpectSchedulerState(0, before);
+}
+
+constexpr uint64_t kMsec = 1000 * 1000;
+
+// The shortest SCHED_DEADLINE runtime in nanoseconds that Linux accepts.
+constexpr uint64_t kMinDeadlineRuntime = 1 << 10;
+
+// DeadlinePeriodBounds holds the shortest and longest SCHED_DEADLINE periods
+// in nanoseconds that sched_setattr(2) accepts.
+struct DeadlinePeriodBounds {
+  uint64_t min;
+  uint64_t max;
+};
+
+// The defaults of kernel.sched_deadline_period_min_us and
+// kernel.sched_deadline_period_max_us, which gVisor always uses.
+constexpr DeadlinePeriodBounds kDefaultDeadlinePeriodBounds = {
+    100 * 1000, (uint64_t{1} << 22) * 1000};
+
+// ReadUsecSysctl returns in nanoseconds the value of the sysctl file at path,
+// which holds microseconds. It returns EINVAL if the file does not hold a
+// number.
+PosixErrorOr<uint64_t> ReadUsecSysctl(absl::string_view path) {
+  ASSIGN_OR_RETURN_ERRNO(std::string contents, GetContents(path));
+  uint64_t usec;
+  if (!absl::SimpleAtoi(contents, &usec)) {
+    return PosixError(EINVAL, absl::StrCat(path, " holds ", contents));
+  }
+  return usec * 1000;
+}
+
+// ReadDeadlinePeriodBounds returns the bounds that Linux applies now, from
+// kernel.sched_deadline_period_min_us and kernel.sched_deadline_period_max_us.
+// It returns no bounds on Linux before 5.9, which has neither these sysctls
+// nor bounds on the period.
+PosixErrorOr<std::optional<DeadlinePeriodBounds>> ReadDeadlinePeriodBounds() {
+  PosixErrorOr<uint64_t> min =
+      ReadUsecSysctl("/proc/sys/kernel/sched_deadline_period_min_us");
+  if (!min.ok() && min.error().errno_value() == ENOENT) {
+    return std::optional<DeadlinePeriodBounds>();
+  }
+  RETURN_IF_ERRNO(min);
+  ASSIGN_OR_RETURN_ERRNO(
+      uint64_t max,
+      ReadUsecSysctl("/proc/sys/kernel/sched_deadline_period_max_us"));
+  return std::optional<DeadlinePeriodBounds>(
+      DeadlinePeriodBounds{min.ValueOrDie(), max});
+}
+
+// GetDeadlinePeriodBounds returns the bounds that sched_setattr(2) applies,
+// which are the defaults on gVisor.
+PosixErrorOr<std::optional<DeadlinePeriodBounds>> GetDeadlinePeriodBounds() {
+  if (IsRunningOnGvisor()) {
+    return std::optional<DeadlinePeriodBounds>(kDefaultDeadlinePeriodBounds);
+  }
+  return ReadDeadlinePeriodBounds();
+}
+
+// IsPeriodWithinBounds returns whether bounds allow the SCHED_DEADLINE period
+// of attr, which is its deadline when its period is 0.
+bool IsPeriodWithinBounds(const std::optional<DeadlinePeriodBounds>& bounds,
+                          const struct sched_attr& attr) {
+  if (!bounds.has_value()) {
+    return true;
+  }
+  uint64_t period =
+      attr.sched_period != 0 ? attr.sched_period : attr.sched_deadline;
+  return period >= bounds->min && period <= bounds->max;
+}
+
+// Without CAP_SYS_NICE, sched_setattr(2) refuses SCHED_DEADLINE with EPERM
+// for valid parameters, also with the utilization clamp flags and
+// SCHED_FLAG_SUGOV, which Linux rejects only after its permission check, and
+// with EINVAL for invalid parameters.
+TEST(SchedAttrTest, DeadlineWithoutPrivilege) {
+  const std::optional<DeadlinePeriodBounds> bounds =
+      ASSERT_NO_ERRNO_AND_VALUE(GetDeadlinePeriodBounds());
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+  AutoCapability cap(CAP_SYS_NICE, false);
+
+  struct DeadlineCase {
+    const char* name;
+    struct sched_attr attr;
+    int expected_errno;
+    // Whether the case is valid only when its period is within the bounds.
+    bool needs_period_within_bounds;
+  };
+  std::vector<DeadlineCase> cases = {
+      {"valid",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec,
+        .sched_period = 100 * kMsec},
+       EPERM,
+       true},
+      {"valid without period",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EPERM,
+       true},
+      {"reclaim",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_flags = SCHED_FLAG_RECLAIM,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EPERM,
+       true},
+      {"dl overrun",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_flags = SCHED_FLAG_DL_OVERRUN,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EPERM,
+       true},
+      {"reset on fork",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_flags = SCHED_FLAG_RESET_ON_FORK,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EPERM,
+       true},
+      {"util clamp min",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EPERM,
+       true},
+      {"util clamp max",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_flags = SCHED_FLAG_UTIL_CLAMP_MAX,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec,
+        .sched_util_max = 1024},
+       EPERM,
+       true},
+      {"sugov",
+       {.sched_policy = SCHED_DEADLINE, .sched_flags = kSugov},
+       EPERM,
+       false},
+      {"shortest runtime",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = kMinDeadlineRuntime,
+        .sched_deadline = 10 * kMsec},
+       EPERM,
+       true},
+      {"runtime below shortest",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = kMinDeadlineRuntime - 1,
+        .sched_deadline = 10 * kMsec},
+       EINVAL,
+       false},
+      {"zero deadline",
+       {.sched_policy = SCHED_DEADLINE, .sched_runtime = 10 * kMsec},
+       EINVAL,
+       false},
+      {"runtime above deadline",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = 40 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EINVAL,
+       false},
+      {"priority 1",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_priority = 1,
+        .sched_runtime = 10 * kMsec,
+        .sched_deadline = 30 * kMsec},
+       EINVAL,
+       false},
+  };
+  if (bounds.has_value()) {
+    cases.push_back({"shortest period",
+                     {.sched_policy = SCHED_DEADLINE,
+                      .sched_runtime = kMinDeadlineRuntime,
+                      .sched_deadline = bounds->min},
+                     EPERM,
+                     false});
+    cases.push_back({"period below shortest",
+                     {.sched_policy = SCHED_DEADLINE,
+                      .sched_runtime = kMinDeadlineRuntime,
+                      .sched_deadline = bounds->min - 1},
+                     EINVAL,
+                     false});
+    cases.push_back({"longest period",
+                     {.sched_policy = SCHED_DEADLINE,
+                      .sched_runtime = kMinDeadlineRuntime,
+                      .sched_deadline = kMinDeadlineRuntime,
+                      .sched_period = bounds->max},
+                     EPERM,
+                     false});
+    cases.push_back({"period above longest",
+                     {.sched_policy = SCHED_DEADLINE,
+                      .sched_runtime = kMinDeadlineRuntime,
+                      .sched_deadline = kMinDeadlineRuntime,
+                      .sched_period = bounds->max + 1},
+                     EINVAL,
+                     false});
+  }
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (c.needs_period_within_bounds && !IsPeriodWithinBounds(bounds, c.attr)) {
+      continue;
+    }
+    struct sched_attr attr = c.attr;
+    attr.size = sizeof(attr);
+    EXPECT_THAT(sched_setattr(0, &attr, 0),
+                SyscallFailsWithErrno(c.expected_errno));
+  }
+  ExpectSchedulerState(0, before);
+}
+
+// gVisor implements none of the sched_setattr(2) flags, SCHED_RESET_ON_FORK,
+// or the SCHED_DEADLINE and utilization fields, and rejects them with EINVAL
+// for a normal policy on the calling thread. Linux accepts them.
+TEST(SchedAttrTest, UnimplementedFlagsAndFieldsReturnEINVAL) {
+  SKIP_IF(!IsRunningOnGvisor());
+  struct sched_attr current = {};
+  ASSERT_THAT(sched_getattr(0, &current, sizeof(current), 0),
+              SyscallSucceeds());
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+
+  struct {
+    const char* name;
+    struct sched_attr attr;
+  } const cases[] = {
+      {"reset on fork", {.sched_flags = SCHED_FLAG_RESET_ON_FORK}},
+      {"reclaim", {.sched_flags = SCHED_FLAG_RECLAIM}},
+      {"dl overrun", {.sched_flags = SCHED_FLAG_DL_OVERRUN}},
+      {"keep policy", {.sched_flags = SCHED_FLAG_KEEP_POLICY}},
+      {"keep params", {.sched_flags = SCHED_FLAG_KEEP_PARAMS}},
+      {"util clamp min", {.sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN}},
+      {"util clamp max",
+       {.sched_flags = SCHED_FLAG_UTIL_CLAMP_MAX, .sched_util_max = 1024}},
+      {"runtime", {.sched_runtime = 1 * kMsec}},
+      {"deadline", {.sched_deadline = 1 * kMsec}},
+      {"period", {.sched_period = 1 * kMsec}},
+      {"utilization min without flags", {.sched_util_min = 5}},
+      {"utilization max without flags", {.sched_util_max = 5}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    struct sched_attr attr = c.attr;
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_OTHER;
+    attr.sched_nice = current.sched_nice;
+    EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EINVAL));
+    ExpectSchedulerState(0, before);
+  }
+
+  struct sched_param param = {};
+  EXPECT_THAT(sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &param),
+              SyscallFailsWithErrno(EINVAL));
+  ExpectSchedulerState(0, before);
+}
+
+constexpr int kUnprivilegedUid = 12345;
+
+// OtherUidChild is a child process that runs as another UID until
+// ReleaseOtherUidChild lets it exit.
+struct OtherUidChild {
+  pid_t pid;
+  int release_fd;
+};
+
+// ForkOtherUidChild forks a child that switches its real UID to ruid and its
+// effective and saved UIDs to euid and blocks, and returns it once it runs as
+// them.
+PosixErrorOr<OtherUidChild> ForkOtherUidChild(int ruid, int euid) {
+  int child_ready[2];
+  if (pipe(child_ready) < 0) {
+    return PosixError(errno, "pipe");
+  }
+  int child_release[2];
+  if (pipe(child_release) < 0) {
+    int err = errno;
+    close(child_ready[0]);
+    close(child_ready[1]);
+    return PosixError(err, "pipe");
+  }
+
+  pid_t pid = fork();
+  if (pid == 0) {
+    close(child_ready[0]);
+    close(child_release[1]);
+    TEST_PCHECK(setresuid(ruid, euid, euid) == 0);
+    char ready = 'r';
+    TEST_PCHECK(write(child_ready[1], &ready, 1) == 1);
+    char release;
+    TEST_PCHECK(read(child_release[0], &release, 1) == 0);
+    _exit(0);
+  }
+  int fork_errno = errno;
+  close(child_ready[1]);
+  close(child_release[0]);
+  if (pid < 0) {
+    close(child_ready[0]);
+    close(child_release[1]);
+    return PosixError(fork_errno, "fork");
+  }
+
+  OtherUidChild child = {pid, child_release[1]};
+  char ready;
+  int n = RetryEINTR(read)(child_ready[0], &ready, 1);
+  int read_errno = errno;
+  close(child_ready[0]);
+  if (n != 1) {
+    close(child.release_fd);
+    RetryEINTR(waitpid)(pid, nullptr, 0);
+    return PosixError(n < 0 ? read_errno : EIO, "child did not switch UID");
+  }
+  return child;
+}
+
+// ReleaseOtherUidChild lets child exit, reaps it and returns its wait status.
+PosixErrorOr<int> ReleaseOtherUidChild(const OtherUidChild& child) {
+  close(child.release_fd);
+  int status;
+  if (RetryEINTR(waitpid)(child.pid, &status, 0) != child.pid) {
+    return PosixError(errno, "waitpid");
+  }
+  return status;
+}
+
+// ReapOnExit returns a Cleanup that releases child and expects it to exit 0.
+Cleanup ReapOnExit(const OtherUidChild& child) {
+  return Cleanup([child] {
+    EXPECT_THAT(ReleaseOtherUidChild(child), IsPosixErrorOkAndHolds(0));
+  });
+}
+
+// On a thread owned by another UID, sched_setattr(2) fails with EINVAL for an
+// argument that Linux rejects before its permission check, and with EPERM
+// for every other request, including flags, fields and policies that gVisor
+// does not implement.
+TEST(SchedAttrTest, OtherUidChecksArgumentsBeforeOwnership) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      IsIDMapped("/proc/self/uid_map", kUnprivilegedUid)));
+  const std::optional<DeadlinePeriodBounds> bounds =
+      ASSERT_NO_ERRNO_AND_VALUE(GetDeadlinePeriodBounds());
+
+  OtherUidChild child = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkOtherUidChild(kUnprivilegedUid, kUnprivilegedUid));
+  Cleanup reap = ReapOnExit(child);
+  const SchedulerState before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(child.pid));
+  AutoCapability cap(CAP_SYS_NICE, false);
+
+  struct SetattrCase {
+    const char* name;
+    struct sched_attr attr;
+    int expected_errno;
+  };
+  std::vector<SetattrCase> cases = {
+      {"fifo priority 0", {.sched_policy = SCHED_FIFO}, EINVAL},
+      {"fifo priority 100",
+       {.sched_policy = SCHED_FIFO, .sched_priority = 100},
+       EINVAL},
+      {"rr priority 0", {.sched_policy = SCHED_RR}, EINVAL},
+      {"rr priority 100",
+       {.sched_policy = SCHED_RR, .sched_priority = 100},
+       EINVAL},
+      {"other priority 1",
+       {.sched_policy = SCHED_OTHER, .sched_priority = 1},
+       EINVAL},
+      {"iso", {.sched_policy = kSchedIso}, EINVAL},
+      {"other unknown flag",
+       {.sched_policy = SCHED_OTHER, .sched_flags = kUnknownFlag},
+       EINVAL},
+      {"fifo unknown flag",
+       {.sched_policy = SCHED_FIFO,
+        .sched_flags = kUnknownFlag,
+        .sched_priority = 1},
+       EINVAL},
+      {"keep policy priority 1",
+       {.sched_policy = SCHED_FIFO,
+        .sched_flags = SCHED_FLAG_KEEP_POLICY,
+        .sched_priority = 1},
+       EINVAL},
+      {"deadline zero deadline", {.sched_policy = SCHED_DEADLINE}, EINVAL},
+      {"deadline runtime below 1024ns",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = 1023,
+        .sched_deadline = 10 * kMsec},
+       EINVAL},
+      {"deadline runtime above deadline",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = 20 * kMsec,
+        .sched_deadline = 10 * kMsec},
+       EINVAL},
+      {"deadline above period",
+       {.sched_policy = SCHED_DEADLINE,
+        .sched_runtime = 1 * kMsec,
+        .sched_deadline = 20 * kMsec,
+        .sched_period = 10 * kMsec},
+       EINVAL},
+      {"fifo priority 1",
+       {.sched_policy = SCHED_FIFO, .sched_priority = 1},
+       EPERM},
+      {"rr priority 99",
+       {.sched_policy = SCHED_RR, .sched_priority = 99},
+       EPERM},
+      {"fifo sugov",
+       {.sched_policy = SCHED_FIFO, .sched_flags = kSugov, .sched_priority = 1},
+       EPERM},
+      {"other", {.sched_policy = SCHED_OTHER}, EPERM},
+      {"batch", {.sched_policy = SCHED_BATCH}, EPERM},
+      {"idle", {.sched_policy = SCHED_IDLE}, EPERM},
+      {"other nice -20",
+       {.sched_policy = SCHED_OTHER, .sched_nice = -20},
+       EPERM},
+      {"other reset on fork",
+       {.sched_policy = SCHED_OTHER, .sched_flags = SCHED_FLAG_RESET_ON_FORK},
+       EPERM},
+      {"other reclaim",
+       {.sched_policy = SCHED_OTHER, .sched_flags = SCHED_FLAG_RECLAIM},
+       EPERM},
+      {"other dl overrun",
+       {.sched_policy = SCHED_OTHER, .sched_flags = SCHED_FLAG_DL_OVERRUN},
+       EPERM},
+      {"other keep params",
+       {.sched_policy = SCHED_OTHER, .sched_flags = SCHED_FLAG_KEEP_PARAMS},
+       EPERM},
+      {"keep policy ignores policy",
+       {.sched_policy = kSchedIso, .sched_flags = SCHED_FLAG_KEEP_POLICY},
+       EPERM},
+      {"other util clamp min",
+       {.sched_policy = SCHED_OTHER, .sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN},
+       EPERM},
+      {"other util clamp max",
+       {.sched_policy = SCHED_OTHER,
+        .sched_flags = SCHED_FLAG_UTIL_CLAMP_MAX,
+        .sched_util_max = 1024},
+       EPERM},
+      {"other sugov",
+       {.sched_policy = SCHED_OTHER, .sched_flags = kSugov},
+       EPERM},
+      {"other runtime",
+       {.sched_policy = SCHED_OTHER, .sched_runtime = 1 * kMsec},
+       EPERM},
+      {"other utilization without flags",
+       {.sched_policy = SCHED_OTHER, .sched_util_min = 5},
+       EPERM},
+      {"deadline sugov",
+       {.sched_policy = SCHED_DEADLINE, .sched_flags = kSugov},
+       EPERM},
+  };
+  const struct sched_attr valid_deadline = {.sched_policy = SCHED_DEADLINE,
+                                            .sched_runtime = 10 * kMsec,
+                                            .sched_deadline = 30 * kMsec,
+                                            .sched_period = 100 * kMsec};
+  if (IsPeriodWithinBounds(bounds, valid_deadline)) {
+    cases.push_back({"deadline", valid_deadline, EPERM});
+  }
+  if (bounds.has_value()) {
+    cases.push_back({"deadline period below minimum",
+                     {.sched_policy = SCHED_DEADLINE,
+                      .sched_runtime = kMinDeadlineRuntime,
+                      .sched_deadline = bounds->min - 1},
+                     EINVAL});
+    cases.push_back({"deadline period above maximum",
+                     {.sched_policy = SCHED_DEADLINE,
+                      .sched_runtime = kMinDeadlineRuntime,
+                      .sched_deadline = kMinDeadlineRuntime,
+                      .sched_period = bounds->max + 1},
+                     EINVAL});
+  }
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    struct sched_attr attr = c.attr;
+    attr.size = sizeof(attr);
+    EXPECT_THAT(sched_setattr(child.pid, &attr, 0),
+                SyscallFailsWithErrno(c.expected_errno));
+    ExpectSchedulerState(child.pid, before);
+  }
+}
+
+// On a thread owned by another UID, sched_setscheduler(2) fails with EINVAL
+// for a policy or priority that Linux rejects before its permission check,
+// and with EPERM for every other request, including SCHED_RESET_ON_FORK.
+TEST(SchedSetschedulerTest, OtherUidChecksArgumentsBeforeOwnership) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      IsIDMapped("/proc/self/uid_map", kUnprivilegedUid)));
+
+  OtherUidChild child = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkOtherUidChild(kUnprivilegedUid, kUnprivilegedUid));
+  Cleanup reap = ReapOnExit(child);
+  const SchedulerState before =
+      ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(child.pid));
+  AutoCapability cap(CAP_SYS_NICE, false);
+
+  struct {
+    int policy;
+    int priority;
+    int expected_errno;
+  } const cases[] = {
+      {SCHED_FIFO, 0, EINVAL},
+      {SCHED_FIFO, 100, EINVAL},
+      {SCHED_RR, 0, EINVAL},
+      {SCHED_RR, 100, EINVAL},
+      {SCHED_FIFO, -1, EINVAL},
+      {SCHED_OTHER, 1, EINVAL},
+      {SCHED_OTHER, -1, EINVAL},
+      {SCHED_DEADLINE, 0, EINVAL},
+      {kSchedIso, 0, EINVAL},
+      {SCHED_OTHER | SCHED_RESET_ON_FORK, 1, EINVAL},
+      {SCHED_FIFO, 1, EPERM},
+      {SCHED_RR, 99, EPERM},
+      {SCHED_FIFO | SCHED_RESET_ON_FORK, 1, EPERM},
+      {SCHED_OTHER, 0, EPERM},
+      {SCHED_BATCH, 0, EPERM},
+      {SCHED_IDLE, 0, EPERM},
+      {SCHED_OTHER | SCHED_RESET_ON_FORK, 0, EPERM},
+      {SCHED_RESET_ON_FORK | SCHED_BATCH, 0, EPERM},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(absl::StrCat("policy=", c.policy, " priority=", c.priority));
+
+    struct sched_param param = {};
+    param.sched_priority = c.priority;
+    EXPECT_THAT(sched_setscheduler(child.pid, c.policy, &param),
+                SyscallFailsWithErrno(c.expected_errno));
+    ExpectSchedulerState(child.pid, before);
+  }
+}
+
+// With CAP_SYS_NICE in the initial user namespace, a caller may change the
+// policy of a thread owned by another UID.
+TEST(SchedSetschedulerTest, OtherUidWithCapSysNice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      IsIDMapped("/proc/self/uid_map", kUnprivilegedUid)));
+
+  OtherUidChild child = ASSERT_NO_ERRNO_AND_VALUE(
+      ForkOtherUidChild(kUnprivilegedUid, kUnprivilegedUid));
+  Cleanup reap = ReapOnExit(child);
+
+  struct {
+    const char* name;
+    int (*set_policy)(pid_t pid, int policy);
+    int policy;
+  } const cases[] = {
+      {"setscheduler batch", SetPolicyWithSetscheduler, SCHED_BATCH},
+      {"setscheduler other", SetPolicyWithSetscheduler, SCHED_OTHER},
+      {"setattr idle", SetPolicyWithSetattr, SCHED_IDLE},
+      {"setattr other", SetPolicyWithSetattr, SCHED_OTHER},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_THAT(c.set_policy(child.pid, c.policy), SyscallSucceeds());
+    EXPECT_THAT(sched_getscheduler(child.pid),
+                SyscallSucceedsWithValue(c.policy));
+  }
+}
+
+constexpr int kSecondUid = 12346;
+constexpr int kThirdUid = 12347;
+
+// Without CAP_SYS_NICE, a caller may change the policy of a thread whose real
+// or effective UID is the caller's effective UID, whatever the caller's real
+// UID, as check_same_owner() in Linux's kernel/sched/syscalls.c decides.
+TEST(SchedSetschedulerTest, CallerEffectiveUidOwnsTarget) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  const int uids[] = {kUnprivilegedUid, kSecondUid, kThirdUid};
+  for (int uid : uids) {
+    SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsIDMapped("/proc/self/uid_map", uid)));
+  }
+
+  // The target's real UID is kUnprivilegedUid and its effective UID is
+  // kSecondUid.
+  struct {
+    const char* name;
+    int caller_ruid;
+    int caller_euid;
+    int expected_errno;
+  } const cases[] = {
+      {"caller euid is target ruid", kThirdUid, kUnprivilegedUid, 0},
+      {"caller euid is target euid", kThirdUid, kSecondUid, 0},
+      {"only caller ruid is target ruid", kUnprivilegedUid, kThirdUid, EPERM},
+      {"only caller ruid is target euid", kSecondUid, kThirdUid, EPERM},
+      {"no match", kThirdUid, kThirdUid, EPERM},
+  };
+  // Each call moves the target to SCHED_IDLE, which needs no privilege besides
+  // ownership whatever the target's policy.
+  struct {
+    const char* name;
+    int (*set_policy)(pid_t pid, int policy);
+  } const calls[] = {
+      {"setscheduler", SetPolicyWithSetscheduler},
+      {"setattr", SetPolicyWithSetattr},
+  };
+  for (const auto& c : cases) {
+    for (const auto& call : calls) {
+      SCOPED_TRACE(absl::StrCat(c.name, ", ", call.name));
+      const auto fn = [&c, &call] {
+        OtherUidChild target = TEST_CHECK_NO_ERRNO_AND_VALUE(
+            ForkOtherUidChild(kUnprivilegedUid, kSecondUid));
+        const int before = sched_getscheduler(target.pid);
+        TEST_PCHECK(before >= 0);
+        TEST_CHECK_NO_ERRNO(SetCapability(CAP_SYS_NICE, false));
+        TEST_PCHECK(setresuid(c.caller_ruid, c.caller_euid, c.caller_euid) ==
+                    0);
+        if (c.expected_errno == 0) {
+          TEST_PCHECK(call.set_policy(target.pid, SCHED_IDLE) == 0);
+          TEST_CHECK(sched_getscheduler(target.pid) == SCHED_IDLE);
+        } else {
+          TEST_CHECK_ERRNO(call.set_policy(target.pid, SCHED_IDLE),
+                           c.expected_errno);
+          TEST_CHECK(sched_getscheduler(target.pid) == before);
+        }
+        TEST_CHECK(
+            TEST_CHECK_NO_ERRNO_AND_VALUE(ReleaseOtherUidChild(target)) == 0);
+      };
+      EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+    }
+  }
+}
+
+// WriteIDMap writes contents to the uid_map or gid_map file at path.
+PosixError WriteIDMap(const std::string& path, absl::string_view contents) {
+  int fd = open(path.c_str(), O_WRONLY);
+  if (fd < 0) {
+    return PosixError(errno, absl::StrCat("open ", path));
+  }
+  int n = write(fd, contents.data(), contents.size());
+  int write_errno = errno;
+  close(fd);
+  if (n != static_cast<int>(contents.size())) {
+    return PosixError(n < 0 ? write_errno : EIO, absl::StrCat("write ", path));
+  }
+  return NoError();
+}
+
+// ExpectCannotChangeOtherUid checks that the calling process, which has every
+// capability in a user namespace that it created, cannot change the policy of
+// a thread in that namespace that another UID owns. It must run in a forked
+// process.
+void ExpectCannotChangeOtherUid() {
+  TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  OtherUidChild child = TEST_CHECK_NO_ERRNO_AND_VALUE(
+      ForkOtherUidChild(kUnprivilegedUid, kUnprivilegedUid));
+  const int before = sched_getscheduler(child.pid);
+  TEST_PCHECK(before >= 0);
+
+  struct {
+    int (*set_policy)(pid_t pid, int policy);
+  } const cases[] = {
+      {SetPolicyWithSetscheduler},
+      {SetPolicyWithSetattr},
+  };
+  for (const auto& c : cases) {
+    TEST_CHECK_ERRNO(c.set_policy(child.pid, SCHED_BATCH), EPERM);
+    TEST_CHECK(sched_getscheduler(child.pid) == before);
+  }
+  TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(ReleaseOtherUidChild(child)) == 0);
+}
+
+// CAP_SYS_NICE in a user namespace other than the initial one does not let a
+// caller change the policy of a thread owned by another UID, even a thread in
+// that namespace, because Linux checks it with capable().
+TEST(SchedSetschedulerTest, NestedUserNamespaceCannotChangeOtherUid) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(
+      IsIDMapped("/proc/self/uid_map", kUnprivilegedUid)));
+
+  int unshared[2];
+  ASSERT_THAT(pipe(unshared), SyscallSucceeds());
+  int mapped[2];
+  ASSERT_THAT(pipe(mapped), SyscallSucceeds());
+
+  pid_t pid = fork();
+  if (pid == 0) {
+    close(unshared[0]);
+    close(mapped[1]);
+    TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+    char c = 'u';
+    TEST_PCHECK(write(unshared[1], &c, 1) == 1);
+    TEST_PCHECK(read(mapped[0], &c, 1) == 1);
+    ExpectCannotChangeOtherUid();
+    _exit(0);
+  }
+  ASSERT_THAT(pid, SyscallSucceeds());
+  close(unshared[1]);
+  close(mapped[0]);
+  // Closing mapped[1] before the map is written makes the child exit.
+  auto reap = Cleanup([&] {
+    close(unshared[0]);
+    close(mapped[1]);
+    int status;
+    EXPECT_THAT(RetryEINTR(waitpid)(pid, &status, 0),
+                SyscallSucceedsWithValue(pid));
+    EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+        << "status = " << status;
+  });
+
+  char c;
+  ASSERT_THAT(RetryEINTR(read)(unshared[0], &c, 1),
+              SyscallSucceedsWithValue(1));
+  // Map only kUnprivilegedUid, to itself, so that the test runs without
+  // CAP_SETFCAP, which Linux and gVisor require to map the parent's UID 0.
+  // The child keeps every capability in the namespace without a mapped UID.
+  ASSERT_NO_ERRNO(WriteIDMap(
+      absl::StrCat("/proc/", pid, "/uid_map"),
+      absl::StrCat(kUnprivilegedUid, " ", kUnprivilegedUid, " 1\n")));
+  ASSERT_THAT(write(mapped[1], &c, 1), SyscallSucceedsWithValue(1));
 }
 
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
@@ -214,10 +1222,10 @@ TEST(SchedAttrTest, InvalidArgs) {
   EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(E2BIG));
   attr.size = sizeof(attr);
 
-  // Unsupported flag
+  // Nonzero syscall flags
   EXPECT_THAT(sched_setattr(0, &attr, 0x02), SyscallFailsWithErrno(EINVAL));
 
-  // Unsupported policy
+  // SCHED_DEADLINE without a deadline
   attr.sched_policy = SCHED_DEADLINE;
   EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EINVAL));
 }
