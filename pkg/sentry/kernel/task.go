@@ -580,6 +580,12 @@ type Task struct {
 	// +checklocks:mu
 	scheduler uint
 
+	// schedResetOnFork is whether the task's children start with a nice value
+	// of at least 0, as with SCHED_RESET_ON_FORK in sched(7).
+	//
+	// +checklocks:mu
+	schedResetOnFork bool
+
 	// This is used to keep track of changes made to a process' priority/niceness.
 	// It is mostly used to provide some reasonable return value from
 	// getpriority(2) after a call to setpriority(2) has been made.

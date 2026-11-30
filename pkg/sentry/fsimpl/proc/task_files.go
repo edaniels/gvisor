@@ -899,7 +899,9 @@ func (s *taskStatData) Generate(ctx context.Context, buf *bytes.Buffer) error {
 		terminationSignal = s.task.ThreadGroup().TerminationSignal()
 	}
 	fmt.Fprintf(buf, "%d ", terminationSignal)
-	fmt.Fprintf(buf, "0 0 0 " /* processor rt_priority policy */)
+	fmt.Fprintf(buf, "0 0 " /* processor rt_priority */)
+	policy, _ := s.task.GetScheduler()
+	fmt.Fprintf(buf, "%d ", policy)
 	fmt.Fprintf(buf, "0 0 0 " /* delayacct_blkio_ticks guest_time cguest_time */)
 	fmt.Fprintf(buf, "0 0 0 0 0 0 0 " /* start_data end_data start_brk arg_start arg_end env_start env_end */)
 	fmt.Fprintf(buf, "0\n" /* exit_code */)

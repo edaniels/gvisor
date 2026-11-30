@@ -518,22 +518,50 @@ func (t *Task) GetIOPrio() int {
 	return t.ioprio
 }
 
-// SetScheduler sets t's scheduler.
+// SetScheduler sets t's scheduler and whether t's children start with a nice
+// value of at least 0.
 //
 // +checklocksexclude:t.mu
-func (t *Task) SetScheduler(scheduler uint) {
+func (t *Task) SetScheduler(scheduler uint, resetOnFork bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.scheduler = scheduler
+	t.schedResetOnFork = resetOnFork
 }
 
-// GetScheduler fetches t's scheduler.
+// SetSchedResetOnFork sets whether t's children start with a nice value of at
+// least 0.
 //
 // +checklocksexclude:t.mu
-func (t *Task) GetScheduler() uint {
+func (t *Task) SetSchedResetOnFork(resetOnFork bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.scheduler
+	t.schedResetOnFork = resetOnFork
+}
+
+// GetScheduler returns t's scheduler and whether t's children start with a
+// nice value of at least 0.
+//
+// +checklocksexclude:t.mu
+func (t *Task) GetScheduler() (scheduler uint, resetOnFork bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scheduler, t.schedResetOnFork
+}
+
+// childSchedParams returns the scheduler and nice value that a new child of
+// t starts with, as sched_fork() in kernel/sched/core.c sets them. A child of
+// a task with SCHED_RESET_ON_FORK starts with a negative nice value raised to
+// 0, and without SCHED_RESET_ON_FORK.
+//
+// +checklocksexclude:t.mu
+func (t *Task) childSchedParams() (scheduler uint, niceness int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.schedResetOnFork && t.niceness < 0 {
+		return t.scheduler, 0
+	}
+	return t.scheduler, t.niceness
 }
 
 // NumaPolicy returns t's current numa policy.

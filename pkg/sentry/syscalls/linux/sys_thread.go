@@ -630,23 +630,30 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 	}
 
 	policy := uint(schedAttr.SchedPolicy)
+	resetOnFork := schedAttr.SchedFlags&linux.SCHED_FLAG_RESET_ON_FORK != 0
 	// Clamp the nice value to [-20, 19] before the permission check, as
 	// sched_copy_attr() in kernel/sched/syscalls.c does.
 	nice := min(max(int(schedAttr.SchedNice), -20), 19)
-	// Check the arguments against the thread's policy with
-	// SCHED_FLAG_KEEP_POLICY, and against its nice value with
-	// SCHED_FLAG_KEEP_PARAMS, as Linux does.
+	// Keep the thread's policy and SCHED_RESET_ON_FORK setting with
+	// SCHED_FLAG_KEEP_POLICY, and its nice value with SCHED_FLAG_KEEP_PARAMS.
 	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_POLICY != 0 {
-		policy = task.GetScheduler()
+		policy, resetOnFork = task.GetScheduler()
 	}
 	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_PARAMS != 0 {
 		nice = task.Niceness()
 	}
-	if err := schedAttrError(t, task, policy, nice, &schedAttr); err != nil {
+	if err := schedAttrError(t, task, policy, nice, resetOnFork, &schedAttr); err != nil {
 		return 0, nil, err
 	}
 
-	task.SetScheduler(policy)
+	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_PARAMS != 0 {
+		return 0, nil, setSchedResetOnForkKeepingParams(task, policy, resetOnFork)
+	}
+	if err := schedPolicyUnimplementedError(policy); err != nil {
+		return 0, nil, err
+	}
+
+	task.SetScheduler(policy, resetOnFork)
 
 	// Niceness is only set for SCHED_NORMAL and SCHED_BATCH
 	if isFairScheduler(policy) {
@@ -654,6 +661,19 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 	}
 
 	return 0, nil, nil
+}
+
+// setSchedResetOnForkKeepingParams changes only task's SCHED_RESET_ON_FORK, as
+// __sched_setscheduler() in kernel/sched/syscalls.c does with
+// SCHED_FLAG_KEEP_PARAMS, which keeps the policy and its parameters even when
+// the requested policy is SCHED_FIFO or SCHED_RR. It returns EPERM for
+// SCHED_DEADLINE, whose bandwidth admission gVisor does not implement.
+func setSchedResetOnForkKeepingParams(task *kernel.Task, policy uint, resetOnFork bool) error {
+	if policy == linux.SCHED_DEADLINE {
+		return linuxerr.EPERM
+	}
+	task.SetSchedResetOnFork(resetOnFork)
+	return nil
 }
 
 func copyInSchedAttr(t *kernel.Task, addr hostarch.Addr) (linux.SchedAttr, error) {
@@ -725,11 +745,14 @@ func SchedGetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 		}
 	}
 
-	policy := uint32(task.GetScheduler())
+	policy, resetOnFork := task.GetScheduler()
 
 	ret := linux.SchedAttr{
-		SchedPolicy: policy,
+		SchedPolicy: uint32(policy),
 		SchedNice:   int32(task.Niceness()),
+	}
+	if resetOnFork {
+		ret.SchedFlags = linux.SCHED_FLAG_RESET_ON_FORK
 	}
 
 	if err := copyOutSchedAttr(t, schedAttrAddr, schedAttrSize, &ret); err != nil {

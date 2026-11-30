@@ -72,6 +72,9 @@ type TaskConfig struct {
 	// NoNewPrivs determines if the task can gain new privileges.
 	NoNewPrivs bool
 
+	// Scheduler is the scheduling policy of the new task.
+	Scheduler uint
+
 	// Niceness is the niceness of the new task.
 	Niceness int
 
@@ -244,6 +247,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		ptraceTracees:   make(map[*Task]struct{}),
 		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),
 		ioUsage:         &usage.IO{},
+		scheduler:       cfg.Scheduler,
 		niceness:        cfg.Niceness,
 		utsns:           cfg.UTSNamespace,
 		ipcns:           cfg.IPCNamespace,

@@ -32,8 +32,10 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/flags/flag.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -44,7 +46,14 @@
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/rlimit_util.h"
+#include "test/util/save_util.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
+
+ABSL_FLAG(bool, sched_test_exec_child, false,
+          "Exit with the status of ExecChildStatus instead of running tests, "
+          "as the image that SchedSetschedulerTest.ExecKeepsResetOnFork "
+          "executes.");
 
 namespace gvisor {
 namespace testing {
@@ -639,50 +648,6 @@ TEST(SchedAttrTest, DeadlineWithoutPrivilege) {
     EXPECT_THAT(sched_setattr(0, &attr, 0),
                 SyscallFailsWithErrno(c.expected_errno));
   }
-  ExpectSchedulerState(0, before);
-}
-
-// gVisor implements none of the sched_setattr(2) flags, SCHED_RESET_ON_FORK,
-// or the SCHED_DEADLINE and utilization fields, and rejects them with EINVAL
-// for a normal policy on the calling thread. Linux accepts them.
-TEST(SchedAttrTest, UnimplementedFlagsAndFieldsReturnEINVAL) {
-  SKIP_IF(!IsRunningOnGvisor());
-  struct sched_attr current = {};
-  ASSERT_THAT(sched_getattr(0, &current, sizeof(current), 0),
-              SyscallSucceeds());
-  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
-
-  struct {
-    const char* name;
-    struct sched_attr attr;
-  } const cases[] = {
-      {"reset on fork", {.sched_flags = SCHED_FLAG_RESET_ON_FORK}},
-      {"reclaim", {.sched_flags = SCHED_FLAG_RECLAIM}},
-      {"dl overrun", {.sched_flags = SCHED_FLAG_DL_OVERRUN}},
-      {"keep policy", {.sched_flags = SCHED_FLAG_KEEP_POLICY}},
-      {"keep params", {.sched_flags = SCHED_FLAG_KEEP_PARAMS}},
-      {"util clamp min", {.sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN}},
-      {"util clamp max",
-       {.sched_flags = SCHED_FLAG_UTIL_CLAMP_MAX, .sched_util_max = 1024}},
-      {"runtime", {.sched_runtime = 1 * kMsec}},
-      {"deadline", {.sched_deadline = 1 * kMsec}},
-      {"period", {.sched_period = 1 * kMsec}},
-      {"utilization min without flags", {.sched_util_min = 5}},
-      {"utilization max without flags", {.sched_util_max = 5}},
-  };
-  for (const auto& c : cases) {
-    SCOPED_TRACE(c.name);
-    struct sched_attr attr = c.attr;
-    attr.size = sizeof(attr);
-    attr.sched_policy = SCHED_OTHER;
-    attr.sched_nice = current.sched_nice;
-    EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EINVAL));
-    ExpectSchedulerState(0, before);
-  }
-
-  struct sched_param param = {};
-  EXPECT_THAT(sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK, &param),
-              SyscallFailsWithErrno(EINVAL));
   ExpectSchedulerState(0, before);
 }
 
@@ -1291,6 +1256,9 @@ TEST(SchedAttrTest, LoweringNiceRequiresRlimitNice) {
        10, 0, SCHED_OTHER, 10},
       {"idle does not use nice", SCHED_OTHER, 10, 0, 0, false,
        SetSelfWithSetattr, SCHED_IDLE, 0, -20, 0, SCHED_IDLE, 10},
+      {"keep params keeps nice", SCHED_OTHER, 10, 0, 0, false,
+       SetSelfWithSetattr, SCHED_OTHER, SCHED_FLAG_KEEP_PARAMS, -20, 0,
+       SCHED_OTHER, 10},
       {"with CAP_SYS_NICE", SCHED_OTHER, 10, 0, 0, true, SetSelfWithSetattr,
        SCHED_OTHER, 0, 5, 0, SCHED_OTHER, 5},
   };
@@ -1321,6 +1289,8 @@ TEST(SchedAttrTest, LeavingIdleRequiresRlimitNice) {
        false, SetSelfWithSetattr, SCHED_OTHER, 0, 15, EPERM, SCHED_IDLE, 10},
       {"setattr stays idle", SCHED_IDLE, 10, 0, 0, false, SetSelfWithSetattr,
        SCHED_IDLE, 0, 10, 0, SCHED_IDLE, 10},
+      {"setattr keep policy", SCHED_IDLE, 10, 0, 0, false, SetSelfWithSetattr,
+       SCHED_OTHER, SCHED_FLAG_KEEP_POLICY, 10, 0, SCHED_IDLE, 10},
       {"setscheduler other", SCHED_IDLE, 10, 0, 0, false,
        SetSelfWithSetscheduler, SCHED_OTHER, 0, 0, EPERM, SCHED_IDLE, 10},
       {"setscheduler within rlimit", SCHED_IDLE, 10, 10, 10, false,
@@ -1337,27 +1307,6 @@ TEST(SchedAttrTest, LeavingIdleRequiresRlimitNice) {
   }
 }
 
-// With SCHED_FLAG_KEEP_PARAMS, sched_setattr(2) checks RLIMIT_NICE against the
-// thread's nice value instead of the requested one, as Linux does. Linux then
-// keeps the thread's parameters, while gVisor rejects the flag with EINVAL.
-TEST(SchedAttrTest, KeepParamsChecksCurrentNice) {
-  const NiceLimitCase c = {"keep params",
-                           SCHED_OTHER,
-                           10,
-                           0,
-                           0,
-                           false,
-                           SetSelfWithSetattr,
-                           SCHED_OTHER,
-                           SCHED_FLAG_KEEP_PARAMS,
-                           -20,
-                           IsRunningOnGvisor() ? EINVAL : 0,
-                           SCHED_OTHER,
-                           10};
-  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanRunNiceLimitCase(c)));
-  CheckNiceLimitCase(c);
-}
-
 // SetBatchWithSetscheduler gives pid SCHED_BATCH with sched_setscheduler(2)
 // and returns its result.
 int SetBatchWithSetscheduler(pid_t pid) {
@@ -1370,9 +1319,9 @@ int SetBatchWithSetattr(pid_t pid) {
   return SetPolicyWithSetattr(pid, SCHED_BATCH);
 }
 
-// SetBatchWithSugov asks sched_setattr(2) to give pid SCHED_BATCH with
-// SCHED_FLAG_SUGOV, which only the kernel may set, and returns its result.
-int SetBatchWithSugov(pid_t pid) {
+// SetBatchWithFlags asks sched_setattr(2) to give pid SCHED_BATCH with the
+// given flags and pid's nice value, and returns its result.
+int SetBatchWithFlags(pid_t pid, uint64_t flags) {
   struct sched_attr attr = {};
   if (sched_getattr(pid, &attr, sizeof(attr), 0) < 0) {
     return -1;
@@ -1380,9 +1329,19 @@ int SetBatchWithSugov(pid_t pid) {
   struct sched_attr set = {};
   set.size = sizeof(set);
   set.sched_policy = SCHED_BATCH;
-  set.sched_flags = kSugov;
+  set.sched_flags = flags;
   set.sched_nice = attr.sched_nice;
   return sched_setattr(pid, &set, 0);
+}
+
+// SetBatchWithSugov asks sched_setattr(2) to give pid SCHED_BATCH with
+// SCHED_FLAG_SUGOV, which only the kernel may set, and returns its result.
+int SetBatchWithSugov(pid_t pid) { return SetBatchWithFlags(pid, kSugov); }
+
+// SetBatchWithUtilClamp asks sched_setattr(2) to give pid SCHED_BATCH with
+// SCHED_FLAG_UTIL_CLAMP_MIN, and returns its result.
+int SetBatchWithUtilClamp(pid_t pid) {
+  return SetBatchWithFlags(pid, SCHED_FLAG_UTIL_CLAMP_MIN);
 }
 
 // KeepAffinity sets the CPU affinity of pid to its current affinity with
@@ -1402,7 +1361,8 @@ constexpr uint64_t kCapSysResource = uint64_t{1} << CAP_SYS_RESOURCE;
 // same-UID process that holds a permitted capability the caller lacks only if
 // the caller has CAP_SYS_NICE in the target's user namespace, as
 // cap_safe_nice() in Linux's security/commoncap.c requires. sched_setattr(2)
-// rejects SCHED_FLAG_SUGOV with EINVAL before that check.
+// rejects SCHED_FLAG_SUGOV with EINVAL before that check, and the utilization
+// clamp flags only after it.
 TEST(SchedSetschedulerTest, MorePrivilegedTargetRequiresCapSysNice) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_RESOURCE)));
@@ -1429,6 +1389,8 @@ TEST(SchedSetschedulerTest, MorePrivilegedTargetRequiresCapSysNice) {
        kCapSysNice, kCapSysNice, 0},
       {"setattr sugov, target has CAP_SYS_NICE", SetBatchWithSugov, kCapSysNice,
        0, EINVAL},
+      {"setattr util clamp, target has CAP_SYS_NICE", SetBatchWithUtilClamp,
+       kCapSysNice, 0, EPERM},
       {"setaffinity, target has CAP_SYS_NICE", KeepAffinity, kCapSysNice, 0,
        EPERM},
       {"setaffinity, target dropped CAP_SYS_NICE too", KeepAffinity,
@@ -1601,6 +1563,639 @@ TEST(SchedAttrTest, TargetRlimitNiceBoundsChange) {
   }
 }
 
+// sched_setattr(2) accepts the SCHED_DEADLINE fields, the utilization fields
+// and the flags that only other policies use with a normal policy, and ignores
+// them.
+TEST(SchedAttrTest, NormalPolicyIgnoresUnusedFields) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
+  struct sched_attr current = {};
+  ASSERT_THAT(sched_getattr(0, &current, sizeof(current), 0),
+              SyscallSucceeds());
+
+  struct {
+    const char* name;
+    struct sched_attr attr;
+  } const cases[] = {
+      {"runtime", {.sched_runtime = 1 * kMsec}},
+      {"deadline", {.sched_deadline = 1 * kMsec}},
+      {"period", {.sched_period = 1 * kMsec}},
+      {"utilization without clamp flags",
+       {.sched_util_min = 5, .sched_util_max = 10}},
+      {"reclaim", {.sched_flags = SCHED_FLAG_RECLAIM}},
+      {"dl overrun", {.sched_flags = SCHED_FLAG_DL_OVERRUN}},
+      {"keep params", {.sched_flags = SCHED_FLAG_KEEP_PARAMS}},
+      {"keep policy ignores policy",
+       {.sched_policy = kSchedIso, .sched_flags = SCHED_FLAG_KEEP_POLICY}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    struct sched_attr attr = c.attr;
+    attr.size = sizeof(attr);
+    attr.sched_nice = current.sched_nice;
+    EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallSucceeds());
+    ExpectSchedulerState(0, {SCHED_OTHER, 0, 0});
+  }
+}
+
+// sched_setattr(2) refuses utilization clamps with EOPNOTSUPP, as Linux does
+// on a kernel built without CONFIG_UCLAMP_TASK. A kernel built with it accepts
+// these clamps.
+TEST(SchedAttrTest, UtilClampUnsupported) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  struct {
+    const char* name;
+    struct sched_attr attr;
+  } const cases[] = {
+      {"min", {.sched_flags = SCHED_FLAG_UTIL_CLAMP_MIN}},
+      {"max",
+       {.sched_flags = SCHED_FLAG_UTIL_CLAMP_MAX, .sched_util_max = 1024}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const bool on_gvisor = IsRunningOnGvisor();
+    const auto fn = [&c, on_gvisor] {
+      struct sched_attr current = {};
+      TEST_PCHECK(sched_getattr(0, &current, sizeof(current), 0) == 0);
+      struct sched_attr attr = c.attr;
+      attr.size = sizeof(attr);
+      attr.sched_nice = current.sched_nice;
+      int ret = sched_setattr(0, &attr, 0);
+      if (on_gvisor) {
+        TEST_CHECK(ret == -1 && errno == EOPNOTSUPP);
+      } else {
+        TEST_CHECK(ret == 0 || errno == EOPNOTSUPP);
+      }
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// sched_setattr(2) rejects SCHED_FLAG_SUGOV with EINVAL before it checks the
+// utilization clamp flags, also on a kernel built without CONFIG_UCLAMP_TASK.
+TEST(SchedAttrTest, SugovRejectedBeforeUtilClamp) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  struct sched_attr current = {};
+  ASSERT_THAT(sched_getattr(0, &current, sizeof(current), 0),
+              SyscallSucceeds());
+  const SchedulerState before = ASSERT_NO_ERRNO_AND_VALUE(GetSchedulerState(0));
+
+  struct {
+    const char* name;
+    struct sched_attr attr;
+  } const cases[] = {
+      {"min", {.sched_flags = kSugov | SCHED_FLAG_UTIL_CLAMP_MIN}},
+      {"max",
+       {.sched_flags = kSugov | SCHED_FLAG_UTIL_CLAMP_MAX,
+        .sched_util_max = 1024}},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    struct sched_attr attr = c.attr;
+    attr.size = sizeof(attr);
+    attr.sched_nice = current.sched_nice;
+    EXPECT_THAT(sched_setattr(0, &attr, 0), SyscallFailsWithErrno(EINVAL));
+    ExpectSchedulerState(0, before);
+  }
+}
+
+// sched_setscheduler(2) and sched_setattr(2) record SCHED_RESET_ON_FORK with a
+// normal policy, and sched_getscheduler(2) and sched_getattr(2) report it,
+// also after a save and restore.
+TEST(SchedSetschedulerTest, ResetOnForkReported) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  struct {
+    const char* name;
+    bool use_setattr;
+    int policy;
+  } const cases[] = {
+      {"setscheduler other", false, SCHED_OTHER},
+      {"setscheduler batch", false, SCHED_BATCH},
+      {"setscheduler idle", false, SCHED_IDLE},
+      {"setattr other", true, SCHED_OTHER},
+      {"setattr batch", true, SCHED_BATCH},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      if (c.use_setattr) {
+        struct sched_attr attr = {};
+        TEST_PCHECK(sched_getattr(0, &attr, sizeof(attr), 0) == 0);
+        struct sched_attr set = {};
+        set.size = sizeof(set);
+        set.sched_policy = c.policy;
+        set.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+        set.sched_nice = attr.sched_nice;
+        TEST_PCHECK(sched_setattr(0, &set, 0) == 0);
+      } else {
+        struct sched_param param = {};
+        TEST_PCHECK(
+            sched_setscheduler(0, c.policy | SCHED_RESET_ON_FORK, &param) == 0);
+      }
+      MaybeSave();
+      TEST_CHECK(sched_getscheduler(0) == (c.policy | SCHED_RESET_ON_FORK));
+      struct sched_attr got = {};
+      TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+      TEST_CHECK(got.sched_policy == static_cast<uint32_t>(c.policy));
+      TEST_CHECK(got.sched_flags == SCHED_FLAG_RESET_ON_FORK);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// BecomeOtherUidInNewUserNamespace switches the calling process to
+// kUnprivilegedUid, which drops its capabilities, and then makes it create a
+// user namespace, in which it has every capability.
+void BecomeOtherUidInNewUserNamespace() {
+  TEST_PCHECK(setresuid(kUnprivilegedUid, kUnprivilegedUid, kUnprivilegedUid) ==
+              0);
+  TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+  TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+}
+
+// ClearResetOnForkWithSetscheduler asks sched_setscheduler(2) to clear the
+// calling thread's SCHED_RESET_ON_FORK, and returns its result.
+int ClearResetOnForkWithSetscheduler() {
+  return SetPolicyWithSetscheduler(0, SCHED_OTHER);
+}
+
+// ClearResetOnForkWithSetattr asks sched_setattr(2) to give the calling thread
+// SCHED_BATCH without SCHED_RESET_ON_FORK, and returns its result.
+int ClearResetOnForkWithSetattr() {
+  return SetPolicyWithSetattr(0, SCHED_BATCH);
+}
+
+// ClearResetOnForkWithKeepParams asks sched_setattr(2) with
+// SCHED_FLAG_KEEP_PARAMS to clear the calling thread's SCHED_RESET_ON_FORK,
+// and returns its result.
+int ClearResetOnForkWithKeepParams() {
+  struct sched_attr attr = {};
+  attr.size = sizeof(attr);
+  attr.sched_policy = SCHED_OTHER;
+  attr.sched_flags = SCHED_FLAG_KEEP_PARAMS;
+  return sched_setattr(0, &attr, 0);
+}
+
+// Only a thread with CAP_SYS_NICE in the initial user namespace can clear its
+// SCHED_RESET_ON_FORK. Every capability in a user namespace that the thread
+// creates does not let it, because Linux checks it with capable().
+TEST(SchedSetschedulerTest, ClearingResetOnForkRequiresCapSysNice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  const bool can_become_other_uid =
+      ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)) &&
+      ASSERT_NO_ERRNO_AND_VALUE(
+          IsIDMapped("/proc/self/uid_map", kUnprivilegedUid)) &&
+      ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace());
+
+  struct {
+    const char* name;
+    void (*lose_cap_sys_nice)();
+    int (*clear)();
+    bool becomes_other_uid;
+  } const cases[] = {
+      {"without CAP_SYS_NICE, setscheduler", DropCapSysNice,
+       ClearResetOnForkWithSetscheduler, false},
+      {"without CAP_SYS_NICE, setattr", DropCapSysNice,
+       ClearResetOnForkWithSetattr, false},
+      {"without CAP_SYS_NICE, keep params", DropCapSysNice,
+       ClearResetOnForkWithKeepParams, false},
+      {"other UID in a new user namespace, setscheduler",
+       BecomeOtherUidInNewUserNamespace, ClearResetOnForkWithSetscheduler,
+       true},
+      {"other UID in a new user namespace, setattr",
+       BecomeOtherUidInNewUserNamespace, ClearResetOnForkWithSetattr, true},
+      {"other UID in a new user namespace, keep params",
+       BecomeOtherUidInNewUserNamespace, ClearResetOnForkWithKeepParams, true},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (c.becomes_other_uid && !can_become_other_uid) {
+      continue;
+    }
+    const auto fn = [&c] {
+      struct sched_param param = {};
+      TEST_PCHECK(sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK,
+                                     &param) == 0);
+      c.lose_cap_sys_nice();
+      TEST_CHECK_ERRNO(c.clear(), EPERM);
+      TEST_CHECK(sched_getscheduler(0) == (SCHED_OTHER | SCHED_RESET_ON_FORK));
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// A thread with CAP_SYS_NICE in the initial user namespace clears its
+// SCHED_RESET_ON_FORK with sched_setscheduler(2) and sched_setattr(2), also
+// with SCHED_FLAG_KEEP_PARAMS.
+TEST(SchedSetschedulerTest, CapSysNiceClearsResetOnFork) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  struct {
+    const char* name;
+    int (*clear)();
+    int expected_policy;
+  } const cases[] = {
+      {"setscheduler", ClearResetOnForkWithSetscheduler, SCHED_OTHER},
+      {"setattr", ClearResetOnForkWithSetattr, SCHED_BATCH},
+      {"keep params", ClearResetOnForkWithKeepParams, SCHED_OTHER},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      struct sched_param param = {};
+      TEST_PCHECK(sched_setscheduler(0, SCHED_OTHER | SCHED_RESET_ON_FORK,
+                                     &param) == 0);
+      TEST_PCHECK(c.clear() == 0);
+      TEST_CHECK(sched_getscheduler(0) == c.expected_policy);
+      struct sched_attr got = {};
+      TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+      TEST_CHECK(got.sched_flags == 0);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// HasChildSched returns whether the calling thread has the given policy and
+// nice value and no SCHED_RESET_ON_FORK.
+bool HasChildSched(int policy, int nice) {
+  struct sched_attr got = {};
+  return sched_getscheduler(0) == policy &&
+         sched_getattr(0, &got, sizeof(got), 0) == 0 && got.sched_flags == 0 &&
+         got.sched_nice == nice;
+}
+
+// ForkedChildStartsWith forks and returns whether the child starts with the
+// given policy and nice value and without SCHED_RESET_ON_FORK.
+bool ForkedChildStartsWith(int policy, int nice) {
+  pid_t child = fork();
+  if (child == 0) {
+    _exit(HasChildSched(policy, nice) ? 0 : 1);
+  }
+  TEST_PCHECK(child > 0);
+  int status;
+  TEST_PCHECK(RetryEINTR(waitpid)(child, &status, 0) == child);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// VforkedChildStartsWith vforks and returns whether the child starts with the
+// given policy and nice value and without SCHED_RESET_ON_FORK.
+bool VforkedChildStartsWith(int policy, int nice) {
+  pid_t child = vfork();
+  if (child == 0) {
+    _exit(HasChildSched(policy, nice) ? 0 : 1);
+  }
+  TEST_PCHECK(child > 0);
+  int status;
+  TEST_PCHECK(RetryEINTR(waitpid)(child, &status, 0) == child);
+  return WIFEXITED(status) && WEXITSTATUS(status) == 0;
+}
+
+// ThreadStartsWith creates a thread and returns whether it starts with the
+// given policy and nice value and without SCHED_RESET_ON_FORK.
+bool ThreadStartsWith(int policy, int nice) {
+  bool starts_with = false;
+  ScopedThread thread([&starts_with, policy, nice] {
+    starts_with = HasChildSched(policy, nice);
+  });
+  thread.Join();
+  return starts_with;
+}
+
+// ForkCase is a scheduling setting of a parent, a way to start a child, and
+// the nice value the child starts with.
+struct ForkCase {
+  const char* name;
+  bool (*child_starts_with)(int policy, int nice);
+  int policy;
+  bool reset_on_fork;
+  int nice;
+  int child_nice;
+};
+
+// CheckForkCase gives the calling process c's setting, saves and restores
+// when the test runs with save and restore, starts a child as c says, and
+// checks that the child starts with c's policy and child_nice and without
+// SCHED_RESET_ON_FORK while the parent keeps its setting. It must run in a
+// forked process.
+void CheckForkCase(const ForkCase& c) {
+  // Set the nice value under SCHED_OTHER first, since SCHED_IDLE ignores it.
+  struct sched_attr attr = {};
+  attr.size = sizeof(attr);
+  attr.sched_policy = SCHED_OTHER;
+  attr.sched_nice = c.nice;
+  TEST_PCHECK(sched_setattr(0, &attr, 0) == 0);
+  attr.sched_policy = c.policy;
+  attr.sched_flags = c.reset_on_fork ? SCHED_FLAG_RESET_ON_FORK : 0;
+  TEST_PCHECK(sched_setattr(0, &attr, 0) == 0);
+  MaybeSave();
+
+  TEST_CHECK(c.child_starts_with(c.policy, c.child_nice));
+
+  TEST_CHECK(sched_getscheduler(0) ==
+             (c.policy | (c.reset_on_fork ? SCHED_RESET_ON_FORK : 0)));
+  struct sched_attr got = {};
+  TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+  TEST_CHECK(got.sched_nice == c.nice);
+}
+
+// A child process or thread inherits its parent's normal policy and
+// non-negative nice value, with or without SCHED_RESET_ON_FORK, and starts
+// without SCHED_RESET_ON_FORK.
+TEST(SchedSetschedulerTest, ForkInheritsPolicyAndNice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  ForkCase const cases[] = {
+      {"batch fork", ForkedChildStartsWith, SCHED_BATCH, false, 5, 5},
+      {"batch vfork", VforkedChildStartsWith, SCHED_BATCH, false, 5, 5},
+      {"batch thread", ThreadStartsWith, SCHED_BATCH, false, 5, 5},
+      {"batch reset on fork fork", ForkedChildStartsWith, SCHED_BATCH, true, 5,
+       5},
+      {"idle reset on fork fork", ForkedChildStartsWith, SCHED_IDLE, true, 5,
+       5},
+      {"other reset on fork fork", ForkedChildStartsWith, SCHED_OTHER, true, 19,
+       19},
+      {"other reset on fork vfork", VforkedChildStartsWith, SCHED_OTHER, true,
+       19, 19},
+      {"other reset on fork thread", ThreadStartsWith, SCHED_OTHER, true, 19,
+       19},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_THAT(InForkedProcess([&c] { CheckForkCase(c); }),
+                IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// CanLowerNice returns whether a child of this process can give itself
+// SCHED_OTHER with a nice value of -20, which Linux allows only with
+// CAP_SYS_NICE in the initial user namespace or an RLIMIT_NICE of 40.
+PosixErrorOr<bool> CanLowerNice() {
+  ASSIGN_OR_RETURN_ERRNO(bool initial, InInitialUserNamespace());
+  ASSIGN_OR_RETURN_ERRNO(bool have_sys_nice, HaveCapability(CAP_SYS_NICE));
+  if (have_sys_nice && initial) {
+    return true;
+  }
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NICE, &limit) < 0) {
+    return PosixError(errno, "getrlimit");
+  }
+  return limit.rlim_cur >= 40;
+}
+
+// A child process or thread of a thread with SCHED_RESET_ON_FORK starts with a
+// negative nice value raised to 0, and a child of a thread without it
+// inherits the negative nice value.
+TEST(SchedSetschedulerTest, ForkWithResetOnForkRaisesNegativeNice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLowerNice()));
+
+  ForkCase const cases[] = {
+      {"other reset on fork fork", ForkedChildStartsWith, SCHED_OTHER, true, -5,
+       0},
+      {"other reset on fork vfork", VforkedChildStartsWith, SCHED_OTHER, true,
+       -5, 0},
+      {"other reset on fork thread", ThreadStartsWith, SCHED_OTHER, true, -5,
+       0},
+      {"batch reset on fork fork", ForkedChildStartsWith, SCHED_BATCH, true,
+       -20, 0},
+      {"other fork", ForkedChildStartsWith, SCHED_OTHER, false, -5, -5},
+      {"other thread", ThreadStartsWith, SCHED_OTHER, false, -5, -5},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_THAT(InForkedProcess([&c] { CheckForkCase(c); }),
+                IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// kExecChildMatches and kExecChildDiffers are the exit statuses of the image
+// that ExecKeepsResetOnFork executes.
+constexpr int kExecChildMatches = 42;
+constexpr int kExecChildDiffers = 43;
+
+// ExecChildStatus returns kExecChildMatches if the calling thread has
+// SCHED_BATCH, SCHED_RESET_ON_FORK and a nice value of 19, and
+// kExecChildDiffers otherwise. main returns it instead of running the tests
+// in the image that ExecKeepsResetOnFork executes.
+int ExecChildStatus() {
+  struct sched_attr got = {};
+  const bool matches =
+      sched_getscheduler(0) == (SCHED_BATCH | SCHED_RESET_ON_FORK) &&
+      sched_getattr(0, &got, sizeof(got), 0) == 0 &&
+      got.sched_flags == SCHED_FLAG_RESET_ON_FORK && got.sched_nice == 19;
+  return matches ? kExecChildMatches : kExecChildDiffers;
+}
+
+// execve(2) keeps the policy, nice value and SCHED_RESET_ON_FORK of the
+// calling thread.
+TEST(SchedSetschedulerTest, ExecKeepsResetOnFork) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  const auto fn = [] {
+    struct sched_attr attr = {};
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_BATCH;
+    attr.sched_flags = SCHED_FLAG_RESET_ON_FORK;
+    attr.sched_nice = 19;
+    TEST_PCHECK(sched_setattr(0, &attr, 0) == 0);
+    MaybeSave();
+    const char* const argv[] = {"/proc/self/exe", "--sched_test_exec_child",
+                                nullptr};
+    const char* const envp[] = {nullptr};
+    execve(argv[0], const_cast<char* const*>(argv),
+           const_cast<char* const*>(envp));
+    TEST_PCHECK_MSG(false, "execve failed");
+  };
+  int status = ASSERT_NO_ERRNO_AND_VALUE(InForkedProcess(fn));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == kExecChildMatches)
+      << "status = " << status;
+}
+
+// sched_setattr(2) with SCHED_FLAG_KEEP_PARAMS keeps the thread's policy and
+// nice value and changes only its SCHED_RESET_ON_FORK.
+TEST(SchedAttrTest, KeepParamsChangesOnlyResetOnFork) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  const auto fn = [] {
+    struct sched_attr attr = {};
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_OTHER;
+    attr.sched_nice = 19;
+    TEST_PCHECK(sched_setattr(0, &attr, 0) == 0);
+
+    attr.sched_policy = SCHED_BATCH;
+    attr.sched_flags = SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_RESET_ON_FORK;
+    attr.sched_nice = 0;
+    TEST_PCHECK(sched_setattr(0, &attr, 0) == 0);
+
+    TEST_CHECK(sched_getscheduler(0) == (SCHED_OTHER | SCHED_RESET_ON_FORK));
+    struct sched_attr got = {};
+    TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+    TEST_CHECK(got.sched_nice == 19);
+  };
+  EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+}
+
+// sched_setattr(2) with SCHED_FLAG_KEEP_POLICY keeps the thread's policy and
+// SCHED_RESET_ON_FORK, whatever SCHED_FLAG_RESET_ON_FORK asks for, and still
+// sets the nice value.
+TEST(SchedAttrTest, KeepPolicyKeepsPolicyAndResetOnFork) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  struct {
+    const char* name;
+    uint64_t start_flags;
+    uint64_t flags;
+    int expected_policy;
+  } const cases[] = {
+      {"keeps SCHED_RESET_ON_FORK", SCHED_FLAG_RESET_ON_FORK,
+       SCHED_FLAG_KEEP_POLICY, SCHED_BATCH | SCHED_RESET_ON_FORK},
+      {"ignores SCHED_FLAG_RESET_ON_FORK", 0,
+       SCHED_FLAG_KEEP_POLICY | SCHED_FLAG_RESET_ON_FORK, SCHED_BATCH},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      TEST_PCHECK(SetSelfWithSetattr(SCHED_BATCH, c.start_flags, 10) == 0);
+      TEST_PCHECK(SetSelfWithSetattr(SCHED_OTHER, c.flags, 19) == 0);
+
+      TEST_CHECK(sched_getscheduler(0) == c.expected_policy);
+      struct sched_attr got = {};
+      TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+      TEST_CHECK(got.sched_nice == 19);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// With SCHED_FLAG_KEEP_PARAMS, sched_setattr(2) checks permission for a
+// real-time policy as Linux does, which needs CAP_SYS_NICE or an
+// RLIMIT_RTPRIO of at least the priority, and then changes only
+// SCHED_RESET_ON_FORK.
+TEST(SchedAttrTest, KeepParamsRealtimeChangesOnlyResetOnFork) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  struct {
+    const char* name;
+    bool keep_cap_sys_nice;
+    rlim_t rlimit_rtprio;
+    int policy;
+    uint32_t priority;
+    int expected_errno;
+  } const cases[] = {
+      {"fifo with CAP_SYS_NICE", true, 0, SCHED_FIFO, 1, 0},
+      {"rr 99 with CAP_SYS_NICE", true, 0, SCHED_RR, 99, 0},
+      {"fifo without CAP_SYS_NICE", false, 0, SCHED_FIFO, 1, EPERM},
+      {"fifo within RLIMIT_RTPRIO", false, 1, SCHED_FIFO, 1, 0},
+      {"fifo beyond RLIMIT_RTPRIO", false, 1, SCHED_FIFO, 2, EPERM},
+  };
+  struct rlimit rtprio;
+  ASSERT_THAT(getrlimit(RLIMIT_RTPRIO, &rtprio), SyscallSucceeds());
+  const bool initial = ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace());
+  const bool can_raise_rtprio =
+      initial && ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_RESOURCE));
+  const bool can_keep_cap_sys_nice =
+      initial && ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE));
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if ((c.keep_cap_sys_nice && !can_keep_cap_sys_nice) ||
+        (c.rlimit_rtprio > rtprio.rlim_max && !can_raise_rtprio)) {
+      continue;
+    }
+    const auto fn = [&c] {
+      TEST_PCHECK(SetSelfWithSetattr(SCHED_OTHER, 0, 10) == 0);
+      struct rlimit limit = {c.rlimit_rtprio, c.rlimit_rtprio};
+      TEST_PCHECK(setrlimit(RLIMIT_RTPRIO, &limit) == 0);
+      if (!c.keep_cap_sys_nice) {
+        DropCapSysNice();
+      }
+
+      struct sched_attr attr = {};
+      attr.size = sizeof(attr);
+      attr.sched_policy = c.policy;
+      attr.sched_flags = SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_RESET_ON_FORK;
+      attr.sched_priority = c.priority;
+      if (c.expected_errno == 0) {
+        TEST_PCHECK(sched_setattr(0, &attr, 0) == 0);
+        TEST_CHECK(sched_getscheduler(0) ==
+                   (SCHED_OTHER | SCHED_RESET_ON_FORK));
+      } else {
+        TEST_CHECK_ERRNO(sched_setattr(0, &attr, 0), c.expected_errno);
+        TEST_CHECK(sched_getscheduler(0) == SCHED_OTHER);
+      }
+      struct sched_attr got = {};
+      TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+      TEST_CHECK(got.sched_priority == 0);
+      TEST_CHECK(got.sched_nice == 10);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// gVisor refuses SCHED_DEADLINE with EPERM even with SCHED_FLAG_KEEP_PARAMS and
+// CAP_SYS_NICE, because it does not implement the bandwidth admission test
+// that Linux runs there before it changes only SCHED_RESET_ON_FORK.
+TEST(SchedAttrTest, KeepParamsDeadlineReturnsEPERM) {
+  SKIP_IF(!IsRunningOnGvisor());
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  const auto fn = [] {
+    TEST_PCHECK(SetSelfWithSetattr(SCHED_OTHER, 0, 10) == 0);
+    struct sched_attr attr = {};
+    attr.size = sizeof(attr);
+    attr.sched_policy = SCHED_DEADLINE;
+    attr.sched_flags = SCHED_FLAG_KEEP_PARAMS | SCHED_FLAG_RESET_ON_FORK;
+    attr.sched_runtime = 10 * kMsec;
+    attr.sched_deadline = 30 * kMsec;
+    attr.sched_period = 100 * kMsec;
+    TEST_CHECK_ERRNO(sched_setattr(0, &attr, 0), EPERM);
+    TEST_CHECK(sched_getscheduler(0) == SCHED_OTHER);
+  };
+  EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+}
+
+// ProcStatPolicy returns the policy field of /proc/self/stat.
+PosixErrorOr<int> ProcStatPolicy() {
+  ASSIGN_OR_RETURN_ERRNO(std::string stat, GetContents("/proc/self/stat"));
+  // Split the fields after the command name, which may hold spaces. The first
+  // of them is field 3 of proc_pid_stat(5).
+  size_t comm_end = stat.rfind(')');
+  if (comm_end == std::string::npos || comm_end + 2 > stat.size()) {
+    return PosixError(EINVAL, absl::StrCat("bad /proc/self/stat ", stat));
+  }
+  std::vector<std::string> fields =
+      absl::StrSplit(stat.substr(comm_end + 2), ' ', absl::SkipEmpty());
+  // The policy is field 41 of proc_pid_stat(5).
+  constexpr size_t kPolicyIndex = 41 - 3;
+  int policy;
+  if (fields.size() <= kPolicyIndex ||
+      !absl::SimpleAtoi(fields[kPolicyIndex], &policy)) {
+    return PosixError(EINVAL, absl::StrCat("bad /proc/self/stat ", stat));
+  }
+  return policy;
+}
+
+// /proc/[pid]/stat reports the policy of a thread without
+// SCHED_RESET_ON_FORK.
+TEST(SchedSetschedulerTest, ProcStatReportsPolicy) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+  struct {
+    const char* name;
+    int policy;
+    int stat_policy;
+  } const cases[] = {
+      {"other", SCHED_OTHER, SCHED_OTHER},
+      {"batch", SCHED_BATCH, SCHED_BATCH},
+      {"idle", SCHED_IDLE, SCHED_IDLE},
+      {"batch reset on fork", SCHED_BATCH | SCHED_RESET_ON_FORK, SCHED_BATCH},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      TEST_PCHECK(SetPolicyWithSetscheduler(0, c.policy) == 0);
+      TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(ProcStatPolicy()) ==
+                 c.stat_policy);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
   struct sched_attr attr = {};
   EXPECT_THAT(sched_setattr(-1, &attr, 0), SyscallFailsWithErrno(EINVAL));
@@ -1717,3 +2312,11 @@ TEST(SchedAttrTest, StructSizeE2BIG) {
 
 }  // namespace testing
 }  // namespace gvisor
+
+int main(int argc, char** argv) {
+  gvisor::testing::TestInit(&argc, &argv);
+  if (absl::GetFlag(FLAGS_sched_test_exec_child)) {
+    return gvisor::testing::ExecChildStatus();
+  }
+  return gvisor::testing::RunAllTests();
+}
