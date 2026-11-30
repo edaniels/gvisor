@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
@@ -150,6 +151,22 @@ func tryLockPI(t *kernel.Task, addr hostarch.Addr, private bool) error {
 	return nil
 }
 
+// unlockPI unlocks the PI futex at addr, which t must own. It reads the futex
+// word before it checks the alignment of addr or looks up its key, as Linux's
+// futex_unlock_pi() does. It returns EFAULT if the word cannot be read and
+// EPERM if the word does not hold t's TID.
+func unlockPI(t *kernel.Task, addr hostarch.Addr, private bool) error {
+	var cur uint32
+	if _, err := primitive.CopyUint32In(t, addr, &cur); err != nil {
+		return err
+	}
+	tid := uint32(t.ThreadID())
+	if cur&linux.FUTEX_TID_MASK != tid {
+		return linuxerr.EPERM
+	}
+	return t.Futex().UnlockPI(t, addr, tid, private)
+}
+
 // Futex implements linux syscall futex(2).
 // It provides a method for a program to wait for a value at a given address to
 // change, and a method to wake up anyone waiting on a particular address.
@@ -260,7 +277,7 @@ func Futex(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 		return 0, nil, err
 
 	case linux.FUTEX_UNLOCK_PI:
-		err := t.Futex().UnlockPI(t, addr, uint32(t.ThreadID()), private)
+		err := unlockPI(t, addr, private)
 		return 0, nil, err
 
 	case linux.FUTEX_WAIT_REQUEUE_PI, linux.FUTEX_CMP_REQUEUE_PI:

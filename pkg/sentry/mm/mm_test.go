@@ -145,7 +145,7 @@ func TestDataASUpdates(t *testing.T) {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
 	}
 
-	mm.MProtect(addr+pageSizeAddr, pageSize, hostarch.Read, false)
+	mm.MProtect(ctx, addr+pageSizeAddr, pageSize, hostarch.Read, false)
 	realDataAS = mm.realDataAS()
 	if got := mm.VirtualDataSize(); got != realDataAS {
 		t.Fatalf("dataAS believes %v bytes are mapped; %v bytes are actually mapped", got, realDataAS)
@@ -286,7 +286,7 @@ func TestIOAfterMProtect(t *testing.T) {
 		t.Errorf("CopyOut got %d want 1", n)
 	}
 
-	err = mm.MProtect(addr, pageSize, hostarch.Read, false)
+	err = mm.MProtect(ctx, addr, pageSize, hostarch.Read, false)
 	if err != nil {
 		t.Errorf("MProtect got err %v want nil", err)
 	}
@@ -1076,8 +1076,8 @@ func TestSealedMapping(t *testing.T) {
 
 	wantError(t, linuxerr.EPERM, "MUnmap(sealed)", mm.MUnmap(ctx, sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "MUnmap(all)", mm.MUnmap(ctx, base, all))
-	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(sealedAddr, pageSize, hostarch.ReadWrite, false))
-	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(base, all, hostarch.Read, false))
+	wantError(t, linuxerr.EPERM, "MProtect(sealed)", mm.MProtect(ctx, sealedAddr, pageSize, hostarch.ReadWrite, false))
+	wantError(t, linuxerr.EPERM, "MProtect(all)", mm.MProtect(ctx, base, all, hostarch.Read, false))
 	wantError(t, linuxerr.EPERM, "Decommit(sealed)", mm.Decommit(sealedAddr, pageSize))
 	wantError(t, linuxerr.EPERM, "SetDontFork(all)", mm.SetDontFork(base, all, true))
 	_, err = mm.MRemap(ctx, sealedAddr, pageSize, 2*pageSize, MRemapOpts{Move: MRemapMayMove})
@@ -1381,5 +1381,62 @@ func TestGetByteSlicePtrZeroed(t *testing.T) {
 			}
 		}
 		putByteSlicePtr(s)
+	}
+}
+
+// TestSharedFutexKeyInSpecialMapping tests that a shared futex in a special
+// mapping, such as kcov, the vDSO or vvar, fails with EFAULT unless the
+// mapping is private and writable, where it is keyed by address.
+func TestSharedFutexKeyInSpecialMapping(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		private bool
+		perms   hostarch.AccessType
+		wantErr *errors.Error
+	}{
+		{name: "shared read-write", private: false, perms: hostarch.ReadWrite, wantErr: linuxerr.EFAULT},
+		{name: "shared read-only", private: false, perms: hostarch.Read, wantErr: linuxerr.EFAULT},
+		{name: "private read-only", private: true, perms: hostarch.Read, wantErr: linuxerr.EFAULT},
+		{name: "private read-execute", private: true, perms: hostarch.ReadExecute, wantErr: linuxerr.EFAULT},
+		{name: "private read-write", private: true, perms: hostarch.ReadWrite, wantErr: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			mm := testMemoryManager(ctx, t)
+			defer mm.DecUsers(ctx)
+
+			mf := pgalloc.MemoryFileFromContext(ctx)
+			fr, err := mf.Allocate(pageSize, pgalloc.AllocOpts{})
+			if err != nil {
+				t.Fatalf("failed to allocate memory file range: %v", err)
+			}
+			mappable := NewSpecialMappable("futex_test", mf, fr)
+			defer mappable.DecRef(ctx)
+			addr, err := mm.MMap(ctx, memmap.MMapOpts{
+				Length:          pageSize,
+				MappingIdentity: mappable,
+				Mappable:        mappable,
+				Private:         tc.private,
+				Perms:           tc.perms,
+				MaxPerms:        hostarch.AnyAccess,
+			})
+			if err != nil {
+				t.Fatalf("MMap got err %v want nil", err)
+			}
+
+			key, err := mm.GetSharedFutexKey(ctx, addr, hostarch.Read)
+			if tc.wantErr != nil {
+				if !linuxerr.Equals(tc.wantErr, err) {
+					t.Errorf("GetSharedFutexKey got err %v want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetSharedFutexKey got err %v want nil", err)
+			}
+			if key.Mappable != nil || key.Offset != uint64(addr) {
+				t.Errorf("GetSharedFutexKey got key with Mappable %v and Offset %#x, want an address key with Offset %#x", key.Mappable, key.Offset, addr)
+			}
+		})
 	}
 }

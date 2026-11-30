@@ -46,8 +46,8 @@ func (t *Task) LoadUint32(addr hostarch.Addr) (uint32, error) {
 }
 
 // GetSharedKey implements futex.Target.GetSharedKey.
-func (t *Task) GetSharedKey(addr hostarch.Addr) (futex.Key, error) {
-	return t.MemoryManager().GetSharedFutexKey(t, addr)
+func (t *Task) GetSharedKey(addr hostarch.Addr, at hostarch.AccessType) (futex.Key, error) {
+	return t.MemoryManager().GetSharedFutexKey(t, addr, at)
 }
 
 // GetRobustList sets the robust futex list for the task.

@@ -59,7 +59,7 @@ func (t testData) LoadUint32(addr hostarch.Addr) (uint32, error) {
 	return (*atomicbitops.Uint32)(unsafe.Pointer(&t.data[addr])).Load(), nil
 }
 
-func (t testData) GetSharedKey(addr hostarch.Addr) (Key, error) {
+func (t testData) GetSharedKey(addr hostarch.Addr, at hostarch.AccessType) (Key, error) {
 	return Key{
 		Kind:   KindSharedMappable,
 		Offset: uint64(addr),

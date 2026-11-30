@@ -521,6 +521,22 @@ func (v *vma) isPrivateDataLocked() bool {
 	return v.realPerms.Write && v.private && !v.growsDown
 }
 
+// populateAccessTypeLocked returns the access type with which populating v, as
+// by MAP_POPULATE, MAP_LOCKED or mlock(), faults its pages in. It returns write
+// access if v is private and writable, so that its pages are copied on write as
+// in Linux's populate_vma_page_range(), and no access otherwise.
+//
+// The owning MemoryManager's mappingMu must be held at least for reading, or v
+// must be exclusively owned.
+//
+// The vma type describes the missing owner link for checklocks.
+func (v *vma) populateAccessTypeLocked() hostarch.AccessType {
+	if v.private && v.realPerms.Write {
+		return hostarch.Write
+	}
+	return hostarch.NoAccess
+}
+
 // vmaSetFunctions implements segment.Functions for vmaSet.
 type vmaSetFunctions struct{}
 

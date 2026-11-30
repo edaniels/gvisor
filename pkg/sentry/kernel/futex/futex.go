@@ -111,12 +111,13 @@ type Target interface {
 	LoadUint32(addr hostarch.Addr) (uint32, error)
 
 	// GetSharedKey returns a Key with kind KindSharedPrivate or
-	// KindSharedMappable corresponding to the memory mapped at address addr.
+	// KindSharedMappable corresponding to the memory mapped at address addr,
+	// which the futex operation accesses as at describes.
 	//
 	// If GetSharedKey returns a Key with a non-nil MappingIdentity, a
 	// reference is held on the MappingIdentity, which must be dropped by the
 	// caller when the Key is no longer in use.
-	GetSharedKey(addr hostarch.Addr) (Key, error)
+	GetSharedKey(addr hostarch.Addr, at hostarch.AccessType) (Key, error)
 }
 
 // check performs a basic equality check on the given address.
@@ -361,8 +362,22 @@ const (
 	bucketCountBits = 10
 )
 
-// getKey returns a Key representing address addr in c.
+// getKey returns a Key representing address addr in c, for an operation that
+// only reads the futex word.
 func getKey(t Target, addr hostarch.Addr, private bool) (Key, error) {
+	return getKeyForAccess(t, addr, private, hostarch.Read)
+}
+
+// getKeyForWrite returns a Key representing address addr in c, for an
+// operation that writes the futex word. A shared futex in a mapping that does
+// not allow writes fails with EFAULT.
+func getKeyForWrite(t Target, addr hostarch.Addr, private bool) (Key, error) {
+	return getKeyForAccess(t, addr, private, hostarch.Write)
+}
+
+// getKeyForAccess returns a Key representing address addr in c, for an
+// operation that accesses the futex word as at describes.
+func getKeyForAccess(t Target, addr hostarch.Addr, private bool, at hostarch.AccessType) (Key, error) {
 	addr = hostarch.UntaggedUserAddr(addr)
 	// Ensure the address is aligned.
 	// It must be a DWORD boundary.
@@ -372,7 +387,7 @@ func getKey(t Target, addr hostarch.Addr, private bool) (Key, error) {
 	if private {
 		return Key{Kind: KindPrivate, Offset: uint64(addr)}, nil
 	}
-	return t.GetSharedKey(addr)
+	return t.GetSharedKey(addr, at)
 }
 
 // bucketIndexForAddr returns the index into Manager.buckets for addr.
@@ -604,7 +619,7 @@ func (m *Manager) WakeOp(t Target, addr1, addr2 hostarch.Addr, private bool, nwa
 		return 0, err
 	}
 	defer k1.release(t)
-	k2, err := getKey(t, addr2, private)
+	k2, err := getKeyForWrite(t, addr2, private)
 	if err != nil {
 		return 0, err
 	}
@@ -730,7 +745,7 @@ func (m *Manager) WaitComplete(w *Waiter, t Target) {
 //
 // +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) LockPI(w *Waiter, t Target, addr hostarch.Addr, tid uint32, private, try bool) (bool, error) {
-	k, err := getKey(t, addr, private)
+	k, err := getKeyForWrite(t, addr, private)
 	if err != nil {
 		return false, err
 	}
@@ -829,7 +844,7 @@ func (m *Manager) lockPILocked(w *Waiter, t Target, addr hostarch.Addr, tid uint
 //
 // +checklocksexclude:m.sharedBucket.mu
 func (m *Manager) UnlockPI(t Target, addr hostarch.Addr, tid uint32, private bool) error {
-	k, err := getKey(t, addr, private)
+	k, err := getKeyForWrite(t, addr, private)
 	if err != nil {
 		return err
 	}

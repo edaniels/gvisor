@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <fcntl.h>
 #include <linux/capability.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -21,17 +22,21 @@
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "test/util/capability_util.h"
 #include "test/util/cleanup.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
 #include "test/util/memory_util.h"
 #include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/rlimit_util.h"
+#include "test/util/temp_path.h"
 #include "test/util/test_util.h"
 
 using ::testing::_;
@@ -318,6 +323,244 @@ TEST(MremapLockedTest, RlimitMemlockInsufficient) {
                       MREMAP_MAYMOVE, nullptr);
   EXPECT_TRUE(addr == MAP_FAILED && errno == EAGAIN)
       << "addr = " << addr << ", errno = " << errno;
+}
+
+// PopulateMethod is how MapAndPopulate populates the second page of a private
+// file mapping.
+enum class PopulateMethod {
+  // kMapPopulate maps both pages with MAP_POPULATE.
+  kMapPopulate,
+  // kMapLocked maps both pages with MAP_LOCKED.
+  kMapLocked,
+  // kMlock maps both pages and locks them with mlock().
+  kMlock,
+  // kMremapLockedInPlace locks the first page with mlock() and grows its
+  // mapping in place with mremap().
+  kMremapLockedInPlace,
+  // kMremapLockedMoved locks the first page with mlock() and grows its mapping
+  // with mremap() while moving it.
+  kMremapLockedMoved,
+  // kMlockThenMprotect maps both pages read-only, locks them with mlock() and
+  // sets their protection with mprotect().
+  kMlockThenMprotect,
+  // kMlockOnfaultThenMprotect maps both pages read-only, locks them with
+  // mlock2(MLOCK_ONFAULT) and sets their protection with mprotect().
+  kMlockOnfaultThenMprotect,
+  // kMprotect maps both pages read-only and sets their protection with
+  // mprotect().
+  kMprotect,
+};
+
+// MapAndPopulate maps the first two pages of fd privately with protection prot,
+// populates the second page with method and returns the mapping.
+PosixErrorOr<Mapping> MapAndPopulate(PopulateMethod method, int fd, int prot) {
+  switch (method) {
+    case PopulateMethod::kMapPopulate:
+      return Mmap(nullptr, 2 * kPageSize, prot, MAP_PRIVATE | MAP_POPULATE, fd,
+                  0);
+    case PopulateMethod::kMapLocked:
+      return Mmap(nullptr, 2 * kPageSize, prot, MAP_PRIVATE | MAP_LOCKED, fd,
+                  0);
+    case PopulateMethod::kMlock: {
+      ASSIGN_OR_RETURN_ERRNO(Mapping mapping, Mmap(nullptr, 2 * kPageSize, prot,
+                                                   MAP_PRIVATE, fd, 0));
+      if (mlock(mapping.ptr(), mapping.len()) != 0) {
+        return PosixError(errno, "mlock");
+      }
+      return mapping;
+    }
+    case PopulateMethod::kMremapLockedInPlace: {
+      // Map both pages and unmap the second, so that the mapping of the first
+      // can grow back over it in place.
+      ASSIGN_OR_RETURN_ERRNO(Mapping mapping, Mmap(nullptr, 2 * kPageSize, prot,
+                                                   MAP_PRIVATE, fd, 0));
+      void* const second_page =
+          reinterpret_cast<void*>(mapping.addr() + kPageSize);
+      if (munmap(second_page, kPageSize) != 0) {
+        return PosixError(errno, "munmap");
+      }
+      if (mlock(mapping.ptr(), kPageSize) != 0) {
+        return PosixError(errno, "mlock");
+      }
+      if (mremap(mapping.ptr(), kPageSize, 2 * kPageSize, 0) == MAP_FAILED) {
+        return PosixError(errno, "mremap");
+      }
+      return mapping;
+    }
+    case PopulateMethod::kMremapLockedMoved: {
+      ASSIGN_OR_RETURN_ERRNO(
+          Mapping mapping, Mmap(nullptr, kPageSize, prot, MAP_PRIVATE, fd, 0));
+      if (mlock(mapping.ptr(), kPageSize) != 0) {
+        return PosixError(errno, "mlock");
+      }
+      ASSIGN_OR_RETURN_ERRNO(Mapping destination,
+                             MmapAnon(2 * kPageSize, PROT_NONE, MAP_PRIVATE));
+      if (mremap(mapping.ptr(), kPageSize, 2 * kPageSize,
+                 MREMAP_MAYMOVE | MREMAP_FIXED,
+                 destination.ptr()) == MAP_FAILED) {
+        return PosixError(errno, "mremap");
+      }
+      mapping.release();
+      return destination;
+    }
+    case PopulateMethod::kMlockThenMprotect:
+    case PopulateMethod::kMlockOnfaultThenMprotect:
+    case PopulateMethod::kMprotect: {
+      ASSIGN_OR_RETURN_ERRNO(
+          Mapping mapping,
+          Mmap(nullptr, 2 * kPageSize, PROT_READ, MAP_PRIVATE, fd, 0));
+      if (method == PopulateMethod::kMlockThenMprotect &&
+          mlock(mapping.ptr(), mapping.len()) != 0) {
+        return PosixError(errno, "mlock");
+      }
+      if (method == PopulateMethod::kMlockOnfaultThenMprotect) {
+#ifdef SYS_mlock2
+        if (mlock2(mapping.ptr(), mapping.len(), MLOCK_ONFAULT) != 0) {
+          return PosixError(errno, "mlock2");
+        }
+#else
+        return PosixError(ENOSYS, "mlock2");
+#endif  // defined(SYS_mlock2)
+      }
+      if (mprotect(mapping.ptr(), mapping.len(), prot) != 0) {
+        return PosixError(errno, "mprotect");
+      }
+      return mapping;
+    }
+  }
+  return PosixError(EINVAL, "unknown PopulateMethod");
+}
+
+// Populating a private file mapping that allows writes copies its pages on
+// write, as Linux's populate_vma_page_range() does, so a later write to the
+// file is not seen through the mapping. So does making a locked private mapping
+// writable with mprotect(), as Linux's mprotect_fixup() does. Populating a
+// read-only private mapping leaves its pages shared with the file, and so does
+// making a private mapping writable when it is unlocked or locked on fault.
+TEST(PopulateTest, CopiesWritablePrivateFilePages) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanMlock()));
+  struct PopulateCase {
+    const char* name;
+    PopulateMethod method;
+    int prot;
+    bool want_copied;
+  };
+  for (const PopulateCase& tc : std::vector<PopulateCase>{
+           {"MAP_POPULATE writable", PopulateMethod::kMapPopulate,
+            PROT_READ | PROT_WRITE, true},
+           {"MAP_POPULATE read-only", PopulateMethod::kMapPopulate, PROT_READ,
+            false},
+           {"MAP_LOCKED writable", PopulateMethod::kMapLocked,
+            PROT_READ | PROT_WRITE, true},
+           {"mlock writable", PopulateMethod::kMlock, PROT_READ | PROT_WRITE,
+            true},
+           {"mlock read-only", PopulateMethod::kMlock, PROT_READ, false},
+           {"mremap locked in place writable",
+            PopulateMethod::kMremapLockedInPlace, PROT_READ | PROT_WRITE, true},
+           {"mremap locked moved writable", PopulateMethod::kMremapLockedMoved,
+            PROT_READ | PROT_WRITE, true},
+           {"mprotect writable after mlock", PopulateMethod::kMlockThenMprotect,
+            PROT_READ | PROT_WRITE, true},
+           {"mprotect writable after mlock on fault",
+            PopulateMethod::kMlockOnfaultThenMprotect, PROT_READ | PROT_WRITE,
+            false},
+           {"mprotect writable unlocked", PopulateMethod::kMprotect,
+            PROT_READ | PROT_WRITE, false},
+       }) {
+    SCOPED_TRACE(tc.name);
+    auto const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+        GetAbsoluteTestTmpdir(), std::string(2 * kPageSize, '\0'), 0644));
+    auto const fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
+    auto const shared = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED,
+             fd.get(), 0));
+    auto const priv =
+        ASSERT_NO_ERRNO_AND_VALUE(MapAndPopulate(tc.method, fd.get(), tc.prot));
+    static_cast<volatile char*>(shared.ptr())[kPageSize] = 1;
+    EXPECT_EQ(static_cast<volatile char*>(priv.ptr())[kPageSize],
+              tc.want_copied ? 0 : 1);
+  }
+}
+
+// OpenOnePageFile returns a file of one page, a memfd if memfd is true and else
+// a file at path.
+PosixErrorOr<FileDescriptor> OpenOnePageFile(bool memfd,
+                                             const std::string& path) {
+  if (!memfd) {
+    return Open(path, O_RDWR);
+  }
+  int const fd = syscall(SYS_memfd_create, "mlock_test", 0);
+  if (fd < 0) {
+    return PosixError(errno, "memfd_create");
+  }
+  FileDescriptor file(fd);
+  if (ftruncate(file.get(), kPageSize) != 0) {
+    return PosixError(errno, "ftruncate");
+  }
+  return file;
+}
+
+// Populating a private file mapping that allows writes and extends past the end
+// of its file copies the pages before the end of the file on write, as Linux's
+// populate_vma_page_range() copies every page before the one it cannot fault
+// in. mlock() of such a mapping fails with ENOMEM.
+TEST(PopulateTest, CopiesWritablePrivatePagesBeforeEndOfFile) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanMlock()));
+  struct EndOfFileCase {
+    const char* name;
+    // flags are the mmap flags of the private mapping besides MAP_PRIVATE.
+    int flags;
+    // If mlocked is true, the private mapping is locked with mlock() after it
+    // is mapped.
+    bool mlocked;
+    bool memfd;
+  };
+  for (const EndOfFileCase& tc : std::vector<EndOfFileCase>{
+           {"MAP_POPULATE file", MAP_POPULATE, false, false},
+           {"MAP_POPULATE memfd", MAP_POPULATE, false, true},
+           {"MAP_LOCKED file", MAP_LOCKED, false, false},
+           {"MAP_LOCKED memfd", MAP_LOCKED, false, true},
+           {"mlock file", 0, true, false},
+           {"mlock memfd", 0, true, true},
+       }) {
+    SCOPED_TRACE(tc.name);
+    auto const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+        GetAbsoluteTestTmpdir(), std::string(kPageSize, '\0'), 0644));
+    auto const fd =
+        ASSERT_NO_ERRNO_AND_VALUE(OpenOnePageFile(tc.memfd, file.path()));
+    auto const shared = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+        nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+    auto const priv = ASSERT_NO_ERRNO_AND_VALUE(
+        Mmap(nullptr, 2 * kPageSize, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | tc.flags, fd.get(), 0));
+    if (tc.mlocked) {
+      EXPECT_THAT(mlock(priv.ptr(), priv.len()), SyscallFailsWithErrno(ENOMEM));
+    }
+    static_cast<volatile char*>(shared.ptr())[0] = 1;
+    EXPECT_EQ(static_cast<volatile char*>(priv.ptr())[0], 0);
+  }
+}
+
+// mlockall(MCL_CURRENT) copies the pages of a private file mapping that allows
+// writes, as mlock() does.
+TEST(MlockallTest, CurrentCopiesWritablePrivateFilePages) {
+  // Lock all of a process's memory only with CAP_IPC_LOCK, since the default
+  // RLIMIT_MEMLOCK is too small for it.
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_IPC_LOCK)));
+  auto const file = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileWith(
+      GetAbsoluteTestTmpdir(), std::string(kPageSize, '\0'), 0644));
+  auto const fd = ASSERT_NO_ERRNO_AND_VALUE(Open(file.path(), O_RDWR));
+  auto const shared = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd.get(), 0));
+  auto const priv = ASSERT_NO_ERRNO_AND_VALUE(Mmap(
+      nullptr, kPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd.get(), 0));
+  // Lock memory in a subprocess so that the test process stays unlocked.
+  auto const do_test = [&] {
+    TEST_PCHECK(mlockall(MCL_CURRENT) == 0);
+    static_cast<volatile char*>(shared.ptr())[0] = 1;
+    TEST_CHECK(static_cast<volatile char*>(priv.ptr())[0] == 0);
+  };
+  EXPECT_THAT(InForkedProcess(do_test), IsPosixErrorOkAndHolds(0));
 }
 
 }  // namespace

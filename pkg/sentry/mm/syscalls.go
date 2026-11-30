@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/futex"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
@@ -178,7 +179,8 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 }
 
 // populateVMA obtains pmas for addresses in ar in the given vma, and maps them
-// into mm.as if it is active.
+// into mm.as if it is active. Pages of a private writable vma are copied on
+// write, as in Linux's populate_vma_page_range().
 //
 // Preconditions: vseg.Range().IsSupersetOf(ar).
 //
@@ -202,7 +204,7 @@ func (mm *MemoryManager) populateVMA(ctx context.Context, vseg vmaIterator, ar h
 	}
 
 	// Ensure that we have usable pmas.
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPopulatePMAsLocked(ctx, vseg, ar, platformEffect == memmap.PlatformEffectCommit)
 	if err != nil {
 		mm.activeMu.Unlock()
 		return err
@@ -249,7 +251,7 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	// mm.mappingMu doesn't need to be write-locked for getPMAsLocked, and it
 	// isn't needed at all for mapASLocked.
 	mm.mappingMu.DowngradeLock()
-	pseg, _, err := mm.getPMAsLocked(ctx, vseg, ar, hostarch.NoAccess, platformEffect == memmap.PlatformEffectCommit, false /* forPin */)
+	pseg, _, err := mm.getPopulatePMAsLocked(ctx, vseg, ar, platformEffect == memmap.PlatformEffectCommit)
 	mm.mappingMu.RUnlock()
 	if err != nil {
 		// mm/util.c:vm_mmap_pgoff() ignores the error, if any, from
@@ -263,6 +265,34 @@ func (mm *MemoryManager) populateVMAAndUnlock(ctx context.Context, vseg vmaItera
 	mm.activeMu.DowngradeLock()
 	mm.mapASLocked(ctx, pseg, ar, platformEffect)
 	mm.activeMu.RUnlock()
+}
+
+// getPopulatePMAsLocked obtains pmas for addresses in ar in the given vma for
+// populating it, as MAP_POPULATE, MAP_LOCKED, mlock() and mprotect() of a
+// locked vma do. Pages of a private writable vma are copied on write up to the
+// first page that cannot be faulted in, such as one beyond the end of its file,
+// as in Linux's populate_vma_page_range(). It returns the same values as
+// getPMAsLocked.
+//
+// Preconditions: vseg.Range().IsSupersetOf(ar).
+//
+// +checklocksread:mm.mappingMu
+// +checklocks:mm.activeMu
+func (mm *MemoryManager) getPopulatePMAsLocked(ctx context.Context, vseg vmaIterator, ar hostarch.AddrRange, callerIndirectCommit bool) (pmaIterator, pmaGapIterator, error) {
+	at := vseg.ValuePtr().populateAccessTypeLocked()
+	pseg, pgap, err := mm.getPMAsLocked(ctx, vseg, ar, at, callerIndirectCommit, false /* forPin */)
+	if err == nil || !at.Write || pgap.Start() <= ar.Start {
+		return pseg, pgap, err
+	}
+	// Copy the pages before pgap on write, since getPMAsLocked installs pmas
+	// for the pages that a Mappable translates before it fails without
+	// copying them.
+	prefixAR := hostarch.AddrRange{Start: ar.Start.RoundDown(), End: pgap.Start()}
+	pseg, pgap, prefixErr := mm.getPMAsLocked(ctx, vseg, prefixAR, at, callerIndirectCommit, false /* forPin */)
+	if prefixErr != nil {
+		return pseg, pgap, prefixErr
+	}
+	return pseg, pgap, err
 }
 
 // MapStack allocates the initial process stack.
@@ -699,7 +729,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 //
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
-func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
+func (mm *MemoryManager) MProtect(ctx context.Context, addr hostarch.Addr, length uint64, realPerms hostarch.AccessType, growsDown bool) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	if addr.RoundDown() != addr {
 		return linuxerr.EINVAL
@@ -771,6 +801,7 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 			mm.dataAS -= uint64(vmaLength)
 		}
 
+		becomesWritable := !vma.realPerms.Write && realPerms.Write
 		vma.realPerms = realPerms
 		vma.effectivePerms = effectivePerms
 		if vma.isPrivateDataLocked() {
@@ -794,6 +825,14 @@ func (mm *MemoryManager) MProtect(addr hostarch.Addr, length uint64, realPerms h
 				}
 			}
 			pseg = pseg.NextSegment()
+		}
+
+		// Populate a locked private vma that becomes writable, which copies its
+		// pages on write, as Linux's mprotect_fixup() does. Like Linux, ignore
+		// the error, which the application gets again when it uses the page.
+		if becomesWritable && vma.private && vma.mlockMode == memmap.MLockEager {
+			mm.getPopulatePMAsLocked(ctx, vseg, vseg.Range(), false /* callerIndirectCommit */)
+			pseg = mm.pmas.LowerBoundSegment(vseg.End())
 		}
 
 		// Continue to the next vma.
@@ -992,12 +1031,14 @@ func (mm *MemoryManager) MLock(ctx context.Context, addr hostarch.Addr, length u
 				mm.mappingMu.RUnlock()
 				return linuxerr.ENOMEM
 			}
-			_, _, err := mm.getPMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+			_, _, err := mm.getPopulatePMAsLocked(ctx, vseg, vseg.Range().Intersect(ar), true /* callerIndirectCommit */)
 			if err != nil {
 				mm.activeMu.Unlock()
 				mm.mappingMu.RUnlock()
-				// Linux: mm/mlock.c:__mlock_posix_error_return()
-				if linuxerr.Equals(linuxerr.EFAULT, err) {
+				// Map errors as Linux's __mlock_posix_error_return()
+				// does. A page that would raise SIGBUS counts as EFAULT,
+				// since Linux's __get_user_pages() reports it as one.
+				if _, ok := err.(*memmap.BusError); ok || linuxerr.Equals(linuxerr.EFAULT, err) {
 					return linuxerr.ENOMEM
 				}
 				if linuxerr.Equals(linuxerr.ENOMEM, err) {
@@ -1090,7 +1131,7 @@ func (mm *MemoryManager) MLockAll(ctx context.Context, opts MLockAllOpts) error 
 		mm.mappingMu.DowngradeLock()
 		for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {
 			if vseg.ValuePtr().effectivePerms.Any() {
-				mm.getPMAsLocked(ctx, vseg, vseg.Range(), hostarch.NoAccess, true /* callerIndirectCommit */, false /* forPin */)
+				mm.getPopulatePMAsLocked(ctx, vseg, vseg.Range(), true /* callerIndirectCommit */)
 			}
 		}
 
@@ -1556,10 +1597,25 @@ func (mm *MemoryManager) MSync(ctx context.Context, addr hostarch.Addr, length u
 	return nil
 }
 
-// GetSharedFutexKey is used by kernel.Task.GetSharedKey.
+// GetSharedFutexKey is used by kernel.Task.GetSharedKey. at is the access that
+// the futex operation needs, which includes a write for PI operations and for
+// the second futex of FUTEX_WAKE_OP, as in Linux's get_futex_key(). The page
+// holding a futex word in a file mapping is faulted in first, with write access
+// if the mapping is private and writable, which copies it on write. A word in a
+// writable private mapping is keyed by its address. A word in a read-only
+// private file mapping is keyed by its file and offset, like one in a shared
+// mapping of the file, until its page is copied on write.
+//
+// It returns EFAULT if addr is unmapped, if at includes a write and the mapping
+// does not allow writes, if the page cannot be faulted in, as when it lies
+// beyond the end of its file, if the word is in a special mapping such as kcov,
+// the vDSO or vvar that is not both private and writable, if it is in anonymous
+// memory that does not allow writes, or if it is in a read-only private file
+// mapping whose page has been copied on write.
 //
 // +checklocksexclude:mm.mappingMu
-func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Addr) (futex.Key, error) {
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType) (futex.Key, error) {
 	ar, ok := addr.ToRange(4) // sizeof(int32).
 	if !ok {
 		return futex.Key{}, linuxerr.EFAULT
@@ -1572,14 +1628,72 @@ func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Ad
 		return futex.Key{}, err
 	}
 	vma := vseg.ValuePtr()
-
-	if vma.private {
-		return futex.Key{
-			Kind:   futex.KindSharedPrivate,
-			Offset: uint64(addr),
-		}, nil
+	// Fail a write on a mapping without write permission, since Linux's
+	// get_futex_key() faults the page in for writing when the operation
+	// writes the word.
+	if at.Write && !vma.realPerms.Write {
+		return futex.Key{}, linuxerr.EFAULT
+	}
+	// Fail on a special mapping such as kcov, the vDSO or vvar unless it is
+	// private and writable, since its pages belong to no file and Linux's
+	// get_futex_key() refuses them. In a private writable mapping Linux first
+	// copies the page on write, which gives it an anonymous page.
+	if _, ok := vma.mappable.(*SpecialMappable); ok && (!vma.private || !vma.realPerms.Write) {
+		return futex.Key{}, linuxerr.EFAULT
+	}
+	// Fail on anonymous memory without write permission, such as a read-only
+	// private anonymous mapping or a read-only mapping of /dev/zero, since
+	// Linux's get_futex_key() refuses a read-only anonymous page and the zero
+	// page.
+	if vma.mappable == nil && !vma.realPerms.Write {
+		return futex.Key{}, linuxerr.EFAULT
 	}
 
+	if !vma.private {
+		if _, err := mm.faultInFutexPage(ctx, vseg, addr, hostarch.Read); err != nil {
+			return futex.Key{}, err
+		}
+		return getMappableFutexKey(vseg, addr), nil
+	}
+	if vma.mappable == nil {
+		return getAddressFutexKey(addr), nil
+	}
+	// Copy the page of a word in a writable private mapping on write, as
+	// Linux's get_futex_key() does before it looks at the page, so that the
+	// word is keyed by its address and, once the mapping loses write
+	// permission, fails with EFAULT rather than taking its file key.
+	if vma.realPerms.Write {
+		if _, err := mm.faultInFutexPage(ctx, vseg, addr, hostarch.Write); err != nil {
+			return futex.Key{}, err
+		}
+		return getAddressFutexKey(addr), nil
+	}
+	copied, err := mm.faultInFutexPage(ctx, vseg, addr, hostarch.Read)
+	if err != nil {
+		return futex.Key{}, err
+	}
+	// Fail on a copied page, since Linux's get_futex_key() refuses a
+	// read-only anonymous page.
+	if copied {
+		return futex.Key{}, linuxerr.EFAULT
+	}
+	return getMappableFutexKey(vseg, addr), nil
+}
+
+// getAddressFutexKey returns the key of a shared futex at addr that is keyed by
+// its address in this MemoryManager.
+func getAddressFutexKey(addr hostarch.Addr) futex.Key {
+	return futex.Key{
+		Kind:   futex.KindSharedPrivate,
+		Offset: uint64(addr),
+	}
+}
+
+// getMappableFutexKey returns the key of a shared futex at addr that is keyed
+// by the Mappable that vseg maps. It takes a reference on vseg's
+// MappingIdentity for the key.
+func getMappableFutexKey(vseg vmaIterator, addr hostarch.Addr) futex.Key {
+	vma := vseg.ValuePtr()
 	if vma.id != nil {
 		vma.id.IncRef()
 	}
@@ -1588,7 +1702,51 @@ func (mm *MemoryManager) GetSharedFutexKey(ctx context.Context, addr hostarch.Ad
 		Mappable:        vma.mappable,
 		MappingIdentity: vma.id,
 		Offset:          vseg.mappableOffsetAt(addr),
-	}, nil
+	}
+}
+
+// faultInFutexPage ensures that the page holding the futex word at addr, which
+// vseg maps, has a pma that allows access at, and reads the word through it. A
+// write to a page that is copy on write copies it. It returns true if the page
+// is private memory, as a page copied on write is. It returns EFAULT if the
+// page cannot be faulted in or the word cannot be read, as when the page lies
+// beyond the end of a host file.
+//
+// +checklocksread:mm.mappingMu
+// +checklocksexclude:mm.activeMu
+func (mm *MemoryManager) faultInFutexPage(ctx context.Context, vseg vmaIterator, addr hostarch.Addr, at hostarch.AccessType) (bool, error) {
+	pageAR, _ := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
+	wordAR := hostarch.AddrRange{Start: addr, End: addr + 4} // sizeof(int32).
+	mm.activeMu.RLock()
+	if pseg := mm.existingPMAsLocked(pageAR, at, false /* ignorePermissions */, true /* needInternalMappings */); pseg.Ok() {
+		if ims, err := mm.internalMappingsLocked(pseg, wordAR); err == nil {
+			private := pseg.ValuePtr().private
+			_, err := safemem.LoadUint32(ims.Head())
+			mm.activeMu.RUnlock()
+			if err != nil {
+				return false, linuxerr.EFAULT
+			}
+			return private, nil
+		}
+	}
+	mm.activeMu.RUnlock()
+
+	mm.activeMu.Lock()
+	defer mm.activeMu.Unlock()
+	// Linux's get_futex_key() fails with EFAULT whenever it cannot fault the
+	// page in, including where an access would raise SIGBUS.
+	pseg, _, err := mm.getPMAsLocked(ctx, vseg, pageAR, at, false /* callerIndirectCommit */, false /* forPin */)
+	if err != nil {
+		return false, linuxerr.EFAULT
+	}
+	ims, err := pseg.getInternalMappingsLocked(wordAR)
+	if err != nil {
+		return false, linuxerr.EFAULT
+	}
+	if _, err := safemem.LoadUint32(ims.Head()); err != nil {
+		return false, linuxerr.EFAULT
+	}
+	return pseg.ValuePtr().private, nil
 }
 
 // VirtualMemorySize returns the combined length in bytes of all mappings in
