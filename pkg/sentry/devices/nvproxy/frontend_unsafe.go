@@ -607,22 +607,9 @@ func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32
 		allocSizeParams.Address = origAddress
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
-	n, err := frontendIoctlInvoke(fi, ioctlParams)
-	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
-		// src/nvidia/interface/deprecated/rmapi_deprecated_vidheapctrl.c:_rmVidHeapControlAllocCommon()
-		if allocSizeParams.Flags&nvgpu.NVOS32_ALLOC_FLAGS_VIRTUAL != 0 {
-			// src/nvidia/src/kernel/mem_mgr/virtual_mem.c:virtmemConstruct_IMPL() => refAddDependant()
-			fi.fd.dev.nvp.objAdd(fi.ctx, client, allocSizeParams.HMemory, nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{}, ioctlParams.HObjectParent, ioctlParams.HVASpace)
-		} else {
-			classID := nvgpu.ClassID(nvgpu.NV01_MEMORY_SYSTEM)
-			if (allocSizeParams.Attr2>>nvgpu.NVOS32_ATTR2_USE_EGM_SHIFT)&nvgpu.NVOS32_ATTR2_USE_EGM_MASK == nvgpu.NVOS32_ATTR2_USE_EGM_TRUE {
-				classID = nvgpu.NV_MEMORY_EXTENDED_USER
-			} else if (allocSizeParams.Attr>>nvgpu.NVOS32_ATTR_LOCATION_SHIFT)&nvgpu.NVOS32_ATTR_LOCATION_MASK == nvgpu.NVOS32_ATTR_LOCATION_VIDMEM {
-				classID = nvgpu.NV01_MEMORY_LOCAL_USER
-			}
-			fi.fd.dev.nvp.objAdd(fi.ctx, client, allocSizeParams.HMemory, classID, &miscObject{}, ioctlParams.HObjectParent)
-		}
-	}
+	n, err := vidHeapAllocSizeInvoke(fi, client, ioctlParams, func() (uintptr, error) {
+		return frontendIoctlInvoke(fi, ioctlParams)
+	})
 	unlock()
 	allocSizeParams.Address = origAddress
 	if err != nil {
@@ -639,6 +626,37 @@ func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32
 	}
 
 	return n, nil
+}
+
+// vidHeapAllocSizeInvoke runs the NVOS32_FUNCTION_ALLOC_SIZE in ioctlParams by
+// calling invoke and, if RM succeeds, records the memory object it creates in
+// client, whose objsMu the caller must hold. It returns the results of
+// invoke.
+func vidHeapAllocSizeInvoke(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS32_PARAMETERS, invoke func() (uintptr, error)) (uintptr, error) {
+	allocSizeParams := (*nvgpu.NVOS32AllocSize)(unsafe.Pointer(&ioctlParams.Data))
+	// Save the requested attr and attr2, from which RM picks the class, since
+	// RM may rewrite both before copying them back.
+	attr, attr2 := allocSizeParams.Attr, allocSizeParams.Attr2
+	n, err := invoke()
+	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
+		vidHeapAllocAddObject(fi, client, ioctlParams, allocSizeParams.HMemory, allocSizeParams.Flags, attr, attr2)
+	}
+	return n, err
+}
+
+// vidHeapAllocAddObject records the memory object created by a successful
+// NVOS32_FUNCTION_ALLOC_SIZE requested with flags, attr and attr2. RM picks
+// the class from the requested values, and may rewrite attr and attr2 before
+// copying them back. See
+// src/nvidia/interface/deprecated/rmapi_deprecated_vidheapctrl.c:_rmVidHeapControlAllocCommon().
+func vidHeapAllocAddObject(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS32_PARAMETERS, hMemory nvgpu.Handle, flags, attr, attr2 uint32) {
+	if flags&nvgpu.NVOS32_ALLOC_FLAGS_VIRTUAL != 0 {
+		// src/nvidia/src/kernel/mem_mgr/virtual_mem.c:virtmemConstruct_IMPL() => refAddDependant()
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, hMemory, nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{}, ioctlParams.HObjectParent, ioctlParams.HVASpace)
+		return
+	}
+	classID := fi.fd.dev.nvp.abi.vidHeapAllocClass(attr, attr2)
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, hMemory, classID, &miscObject{}, ioctlParams.HObjectParent)
 }
 
 func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {

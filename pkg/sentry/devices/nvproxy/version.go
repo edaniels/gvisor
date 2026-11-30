@@ -117,6 +117,11 @@ type driverABI struct {
 	controlCmd      map[uint32]controlCmdHandler
 	allocationClass map[nvgpu.ClassID]allocationClassHandler
 
+	// vidHeapAllocClass returns the class of the memory that the driver
+	// allocates for a non-virtual NVOS32 allocation requested with the given
+	// attr and attr2.
+	vidHeapAllocClass func(attr, attr2 uint32) nvgpu.ClassID
+
 	getInfo driverABIInfoFunc // lazy constructor for the DriverABIInfo
 }
 
@@ -554,6 +559,7 @@ func Init() {
 					nvgpu.NV04_DISPLAY_COMMON:        allocHandler(rmAllocNoParams, nvconf.CapGraphics),
 					nvgpu.NV20_SUBDEVICE_DIAG:        allocHandler(rmAllocNoParams, compUtil),
 				},
+				vidHeapAllocClass: vidHeapAllocClass,
 
 				getInfo: func() *DriverABIInfo {
 					return &DriverABIInfo{
@@ -986,6 +992,9 @@ func Init() {
 		// 550.40.07 is an intermediate unqualified version from the main branch.
 		v550_40_07 := addUnsupportedDriverABI(550, 40, 07, func() *driverABI {
 			abi := v545_23_06()
+			// NVOS32_ATTR2_USE_EGM_TRUE selects NV_MEMORY_EXTENDED_USER from
+			// 550.40.07 until 595.44.02.
+			abi.vidHeapAllocClass = vidHeapAllocClassWithEGM
 			abi.frontendIoctl[nvgpu.NV_ESC_WAIT_OPEN_COMPLETE] = feHandler(frontendIoctlSimple[nvgpu.IoctlWaitOpenComplete], compUtil)
 			abi.frontendIoctl[nvgpu.NV_ESC_RM_UNMAP_MEMORY_DMA] = feHandler(frontendIoctlSimple[nvgpu.NVOS47_PARAMETERS_V550], nvconf.CapGraphics|nvconf.CapVideo)
 			abi.controlCmd[nvgpu.NV0000_CTRL_CMD_GPU_ASYNC_ATTACH_ID] = ctrlHandler(rmControlSimple, compUtil)
@@ -1395,6 +1404,8 @@ func Init() {
 		// GET_CPU_COHERENT_RANGE.
 		v595_44_02 := addUnsupportedDriverABI(595, 44, 02, func() *driverABI {
 			abi := v590_48_01()
+			// Drivers from 595.44.02 on do not have NVOS32_ATTR2_USE_EGM.
+			abi.vidHeapAllocClass = vidHeapAllocClass
 			abi.controlCmd[nvgpu.NV2080_CTRL_CMD_FB_GET_REMAPPED_BANKS] = ctrlHandler(rmControlSimple, compUtil)
 			abi.controlCmd[nvgpu.NV90E7_CTRL_CMD_BBX_GET_TIME_DATA] = ctrlHandler(rmControlSimple, nvconf.CapGraphics)
 			prevGetInfo := abi.getInfo

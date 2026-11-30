@@ -1932,6 +1932,26 @@ func rmVidHeapControlCommon(fi *frontendIoctlState, allowAllocOSDescriptor bool)
 	return 0, linuxerr.EINVAL
 }
 
+// vidHeapAllocClass returns the class of the memory that drivers without
+// NVOS32_ATTR2_USE_EGM allocate for a non-virtual NVOS32 allocation requested
+// with attr. See
+// src/nvidia/interface/deprecated/rmapi_deprecated_vidheapctrl.c:_rmVidHeapControlAllocCommon().
+func vidHeapAllocClass(attr, _ uint32) nvgpu.ClassID {
+	if (attr>>nvgpu.NVOS32_ATTR_LOCATION_SHIFT)&nvgpu.NVOS32_ATTR_LOCATION_MASK == nvgpu.NVOS32_ATTR_LOCATION_VIDMEM {
+		return nvgpu.NV01_MEMORY_LOCAL_USER
+	}
+	return nvgpu.NV01_MEMORY_SYSTEM
+}
+
+// vidHeapAllocClassWithEGM is vidHeapAllocClass for drivers that allocate
+// NV_MEMORY_EXTENDED_USER for NVOS32_ATTR2_USE_EGM_TRUE.
+func vidHeapAllocClassWithEGM(attr, attr2 uint32) nvgpu.ClassID {
+	if (attr2>>nvgpu.NVOS32_ATTR2_USE_EGM_SHIFT)&nvgpu.NVOS32_ATTR2_USE_EGM_MASK == nvgpu.NVOS32_ATTR2_USE_EGM_TRUE {
+		return nvgpu.NV_MEMORY_EXTENDED_USER
+	}
+	return vidHeapAllocClass(attr, attr2)
+}
+
 func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 	var ioctlParams nvgpu.IoctlNVOS33ParametersWithFD
 	if fi.ioctlParamsSize != nvgpu.SizeofIoctlNVOS33ParametersWithFD {
