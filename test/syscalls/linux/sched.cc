@@ -1142,6 +1142,465 @@ TEST(SchedSetschedulerTest, NestedUserNamespaceCannotChangeOtherUid) {
   ASSERT_THAT(write(mapped[1], &c, 1), SyscallSucceedsWithValue(1));
 }
 
+// DropCapSysNice drops CAP_SYS_NICE from the calling process.
+void DropCapSysNice() {
+  TEST_CHECK_NO_ERRNO(SetCapability(CAP_SYS_NICE, false));
+}
+
+// SetSelfWithSetattr gives the calling thread the given policy, flags and nice
+// value with sched_setattr(2), and returns its result.
+int SetSelfWithSetattr(int policy, uint64_t flags, int nice) {
+  struct sched_attr attr = {};
+  attr.size = sizeof(attr);
+  attr.sched_policy = policy;
+  attr.sched_flags = flags;
+  attr.sched_nice = nice;
+  return sched_setattr(0, &attr, 0);
+}
+
+// SetSelfWithSetscheduler gives the calling thread the given policy with
+// sched_setscheduler(2), ignores flags and nice, and returns its result.
+int SetSelfWithSetscheduler(int policy, uint64_t /*flags*/, int /*nice*/) {
+  return SetPolicyWithSetscheduler(0, policy);
+}
+
+// NiceLimitCase is a request to change the calling thread's scheduling from a
+// starting policy and nice value under an RLIMIT_NICE, and what Linux answers.
+struct NiceLimitCase {
+  const char* name;
+  int start_policy;
+  int start_nice;
+  rlim_t rlimit_nice_cur;
+  rlim_t rlimit_nice_max;
+  bool keep_cap_sys_nice;
+  int (*set)(int policy, uint64_t flags, int nice);
+  int policy;
+  uint64_t flags;
+  int nice;
+  int expected_errno;
+  int expected_policy;
+  int expected_nice;
+};
+
+// CanLeaveIdle returns whether the calling thread can give itself a policy
+// other than SCHED_IDLE, which it cannot when it has SCHED_IDLE, lacks
+// CAP_SYS_NICE in the initial user namespace, and its RLIMIT_NICE does not
+// allow its nice value.
+PosixErrorOr<bool> CanLeaveIdle() {
+  struct sched_attr current = {};
+  if (sched_getattr(0, &current, sizeof(current), 0) < 0) {
+    return PosixError(errno, "sched_getattr");
+  }
+  if (current.sched_policy != SCHED_IDLE) {
+    return true;
+  }
+  ASSIGN_OR_RETURN_ERRNO(bool initial, InInitialUserNamespace());
+  ASSIGN_OR_RETURN_ERRNO(bool have_sys_nice, HaveCapability(CAP_SYS_NICE));
+  if (have_sys_nice && initial) {
+    return true;
+  }
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NICE, &limit) < 0) {
+    return PosixError(errno, "getrlimit");
+  }
+  return static_cast<rlim_t>(20 - current.sched_nice) <= limit.rlim_cur;
+}
+
+// CanRunNiceLimitCase returns whether this process can set up c, which needs
+// CAP_SYS_RESOURCE in the initial user namespace to raise the hard
+// RLIMIT_NICE, CAP_SYS_NICE there to keep it or to start below the current
+// nice value, and CanLeaveIdle.
+PosixErrorOr<bool> CanRunNiceLimitCase(const NiceLimitCase& c) {
+  ASSIGN_OR_RETURN_ERRNO(bool can_leave_idle, CanLeaveIdle());
+  if (!can_leave_idle) {
+    return false;
+  }
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NICE, &limit) < 0) {
+    return PosixError(errno, "getrlimit");
+  }
+  struct sched_attr current = {};
+  if (sched_getattr(0, &current, sizeof(current), 0) < 0) {
+    return PosixError(errno, "sched_getattr");
+  }
+  ASSIGN_OR_RETURN_ERRNO(bool initial, InInitialUserNamespace());
+  ASSIGN_OR_RETURN_ERRNO(bool have_sys_nice, HaveCapability(CAP_SYS_NICE));
+  if (c.rlimit_nice_max > limit.rlim_max) {
+    ASSIGN_OR_RETURN_ERRNO(bool have_sys_resource,
+                           HaveCapability(CAP_SYS_RESOURCE));
+    if (!have_sys_resource || !initial) {
+      return false;
+    }
+  }
+  if (c.start_nice < current.sched_nice && !(have_sys_nice && initial)) {
+    return false;
+  }
+  if (c.keep_cap_sys_nice) {
+    return have_sys_nice && initial;
+  }
+  return true;
+}
+
+// CheckNiceLimitCase runs c in a forked process and checks that the request
+// fails with c's errno or succeeds, and that the thread ends with c's
+// expected policy and nice value.
+void CheckNiceLimitCase(const NiceLimitCase& c) {
+  const auto fn = [&c] {
+    TEST_PCHECK(SetSelfWithSetattr(SCHED_OTHER, 0, c.start_nice) == 0);
+    TEST_PCHECK(SetSelfWithSetattr(c.start_policy, 0, c.start_nice) == 0);
+    if (!c.keep_cap_sys_nice) {
+      DropCapSysNice();
+    }
+    struct rlimit limit = {c.rlimit_nice_cur, c.rlimit_nice_max};
+    TEST_PCHECK(setrlimit(RLIMIT_NICE, &limit) == 0);
+
+    if (c.expected_errno == 0) {
+      TEST_PCHECK(c.set(c.policy, c.flags, c.nice) == 0);
+    } else {
+      TEST_CHECK_ERRNO(c.set(c.policy, c.flags, c.nice), c.expected_errno);
+    }
+    TEST_CHECK(sched_getscheduler(0) == c.expected_policy);
+    struct sched_attr got = {};
+    TEST_PCHECK(sched_getattr(0, &got, sizeof(got), 0) == 0);
+    TEST_CHECK(got.sched_nice == c.expected_nice);
+  };
+  EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+}
+
+// Without CAP_SYS_NICE, sched_setattr(2) lowers the nice value of a thread
+// with SCHED_OTHER or SCHED_BATCH only as far as the soft RLIMIT_NICE of the
+// thread allows. RLIMIT_NICE bounds 20 minus the nice value, after Linux
+// clamps the nice value to [-20, 19].
+TEST(SchedAttrTest, LoweringNiceRequiresRlimitNice) {
+  NiceLimitCase const cases[] = {
+      {"other", SCHED_OTHER, 10, 0, 0, false, SetSelfWithSetattr, SCHED_OTHER,
+       0, 5, EPERM, SCHED_OTHER, 10},
+      {"batch", SCHED_BATCH, 10, 0, 0, false, SetSelfWithSetattr, SCHED_BATCH,
+       0, 5, EPERM, SCHED_BATCH, 10},
+      {"other to batch", SCHED_OTHER, 10, 0, 0, false, SetSelfWithSetattr,
+       SCHED_BATCH, 0, 5, EPERM, SCHED_OTHER, 10},
+      {"within rlimit", SCHED_OTHER, 10, 15, 15, false, SetSelfWithSetattr,
+       SCHED_OTHER, 0, 5, 0, SCHED_OTHER, 5},
+      {"beyond rlimit", SCHED_OTHER, 10, 14, 14, false, SetSelfWithSetattr,
+       SCHED_OTHER, 0, 5, EPERM, SCHED_OTHER, 10},
+      {"beyond soft rlimit within hard", SCHED_OTHER, 10, 0, 40, false,
+       SetSelfWithSetattr, SCHED_OTHER, 0, 5, EPERM, SCHED_OTHER, 10},
+      {"clamped to -20 within rlimit", SCHED_OTHER, 10, 40, 40, false,
+       SetSelfWithSetattr, SCHED_OTHER, 0, -100, 0, SCHED_OTHER, -20},
+      {"raise", SCHED_OTHER, 5, 0, 0, false, SetSelfWithSetattr, SCHED_OTHER, 0,
+       10, 0, SCHED_OTHER, 10},
+      {"idle does not use nice", SCHED_OTHER, 10, 0, 0, false,
+       SetSelfWithSetattr, SCHED_IDLE, 0, -20, 0, SCHED_IDLE, 10},
+      {"with CAP_SYS_NICE", SCHED_OTHER, 10, 0, 0, true, SetSelfWithSetattr,
+       SCHED_OTHER, 0, 5, 0, SCHED_OTHER, 5},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (!ASSERT_NO_ERRNO_AND_VALUE(CanRunNiceLimitCase(c))) {
+      continue;
+    }
+    CheckNiceLimitCase(c);
+  }
+}
+
+// Without CAP_SYS_NICE, a thread leaves SCHED_IDLE only if its soft
+// RLIMIT_NICE allows its current nice value, whatever nice value it asks for.
+TEST(SchedAttrTest, LeavingIdleRequiresRlimitNice) {
+  NiceLimitCase const cases[] = {
+      {"setattr other", SCHED_IDLE, 10, 0, 0, false, SetSelfWithSetattr,
+       SCHED_OTHER, 0, 10, EPERM, SCHED_IDLE, 10},
+      {"setattr batch", SCHED_IDLE, 10, 0, 0, false, SetSelfWithSetattr,
+       SCHED_BATCH, 0, 10, EPERM, SCHED_IDLE, 10},
+      {"setattr within rlimit", SCHED_IDLE, 10, 10, 10, false,
+       SetSelfWithSetattr, SCHED_OTHER, 0, 10, 0, SCHED_OTHER, 10},
+      {"setattr beyond rlimit", SCHED_IDLE, 10, 9, 9, false, SetSelfWithSetattr,
+       SCHED_OTHER, 0, 10, EPERM, SCHED_IDLE, 10},
+      {"setattr beyond soft rlimit within hard", SCHED_IDLE, 10, 5, 40, false,
+       SetSelfWithSetattr, SCHED_OTHER, 0, 10, EPERM, SCHED_IDLE, 10},
+      {"setattr raise to a nice value the rlimit allows", SCHED_IDLE, 10, 5, 5,
+       false, SetSelfWithSetattr, SCHED_OTHER, 0, 15, EPERM, SCHED_IDLE, 10},
+      {"setattr stays idle", SCHED_IDLE, 10, 0, 0, false, SetSelfWithSetattr,
+       SCHED_IDLE, 0, 10, 0, SCHED_IDLE, 10},
+      {"setscheduler other", SCHED_IDLE, 10, 0, 0, false,
+       SetSelfWithSetscheduler, SCHED_OTHER, 0, 0, EPERM, SCHED_IDLE, 10},
+      {"setscheduler within rlimit", SCHED_IDLE, 10, 10, 10, false,
+       SetSelfWithSetscheduler, SCHED_OTHER, 0, 0, 0, SCHED_OTHER, 10},
+      {"with CAP_SYS_NICE", SCHED_IDLE, 10, 0, 0, true, SetSelfWithSetattr,
+       SCHED_OTHER, 0, 10, 0, SCHED_OTHER, 10},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    if (!ASSERT_NO_ERRNO_AND_VALUE(CanRunNiceLimitCase(c))) {
+      continue;
+    }
+    CheckNiceLimitCase(c);
+  }
+}
+
+// With SCHED_FLAG_KEEP_PARAMS, sched_setattr(2) checks RLIMIT_NICE against the
+// thread's nice value instead of the requested one, as Linux does. Linux then
+// keeps the thread's parameters, while gVisor rejects the flag with EINVAL.
+TEST(SchedAttrTest, KeepParamsChecksCurrentNice) {
+  const NiceLimitCase c = {"keep params",
+                           SCHED_OTHER,
+                           10,
+                           0,
+                           0,
+                           false,
+                           SetSelfWithSetattr,
+                           SCHED_OTHER,
+                           SCHED_FLAG_KEEP_PARAMS,
+                           -20,
+                           IsRunningOnGvisor() ? EINVAL : 0,
+                           SCHED_OTHER,
+                           10};
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanRunNiceLimitCase(c)));
+  CheckNiceLimitCase(c);
+}
+
+// SetBatchWithSetscheduler gives pid SCHED_BATCH with sched_setscheduler(2)
+// and returns its result.
+int SetBatchWithSetscheduler(pid_t pid) {
+  return SetPolicyWithSetscheduler(pid, SCHED_BATCH);
+}
+
+// SetBatchWithSetattr gives pid SCHED_BATCH with sched_setattr(2) and returns
+// its result.
+int SetBatchWithSetattr(pid_t pid) {
+  return SetPolicyWithSetattr(pid, SCHED_BATCH);
+}
+
+// SetBatchWithSugov asks sched_setattr(2) to give pid SCHED_BATCH with
+// SCHED_FLAG_SUGOV, which only the kernel may set, and returns its result.
+int SetBatchWithSugov(pid_t pid) {
+  struct sched_attr attr = {};
+  if (sched_getattr(pid, &attr, sizeof(attr), 0) < 0) {
+    return -1;
+  }
+  struct sched_attr set = {};
+  set.size = sizeof(set);
+  set.sched_policy = SCHED_BATCH;
+  set.sched_flags = kSugov;
+  set.sched_nice = attr.sched_nice;
+  return sched_setattr(pid, &set, 0);
+}
+
+// KeepAffinity sets the CPU affinity of pid to its current affinity with
+// sched_setaffinity(2) and returns its result.
+int KeepAffinity(pid_t pid) {
+  cpu_set_t mask;
+  if (sched_getaffinity(pid, sizeof(mask), &mask) < 0) {
+    return -1;
+  }
+  return sched_setaffinity(pid, sizeof(mask), &mask);
+}
+
+constexpr uint64_t kCapSysNice = uint64_t{1} << CAP_SYS_NICE;
+constexpr uint64_t kCapSysResource = uint64_t{1} << CAP_SYS_RESOURCE;
+
+// sched_setscheduler(2), sched_setattr(2) and sched_setaffinity(2) change a
+// same-UID process that holds a permitted capability the caller lacks only if
+// the caller has CAP_SYS_NICE in the target's user namespace, as
+// cap_safe_nice() in Linux's security/commoncap.c requires. sched_setattr(2)
+// rejects SCHED_FLAG_SUGOV with EINVAL before that check.
+TEST(SchedSetschedulerTest, MorePrivilegedTargetRequiresCapSysNice) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_RESOURCE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+
+  struct {
+    const char* name;
+    int (*change)(pid_t pid);
+    uint64_t caller_drops;
+    uint64_t target_drops;
+    int expected_errno;
+  } const cases[] = {
+      {"setscheduler, target has CAP_SYS_NICE", SetBatchWithSetscheduler,
+       kCapSysNice, 0, EPERM},
+      {"setscheduler, target dropped CAP_SYS_NICE too",
+       SetBatchWithSetscheduler, kCapSysNice, kCapSysNice, 0},
+      {"setscheduler, caller keeps CAP_SYS_NICE", SetBatchWithSetscheduler,
+       kCapSysResource, 0, 0},
+      {"setscheduler, target has CAP_SYS_RESOURCE", SetBatchWithSetscheduler,
+       kCapSysNice | kCapSysResource, kCapSysNice, EPERM},
+      {"setattr, target has CAP_SYS_NICE", SetBatchWithSetattr, kCapSysNice, 0,
+       EPERM},
+      {"setattr, target dropped CAP_SYS_NICE too", SetBatchWithSetattr,
+       kCapSysNice, kCapSysNice, 0},
+      {"setattr sugov, target has CAP_SYS_NICE", SetBatchWithSugov, kCapSysNice,
+       0, EINVAL},
+      {"setaffinity, target has CAP_SYS_NICE", KeepAffinity, kCapSysNice, 0,
+       EPERM},
+      {"setaffinity, target dropped CAP_SYS_NICE too", KeepAffinity,
+       kCapSysNice, kCapSysNice, 0},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      // The target inherits SCHED_OTHER, which it leaves for SCHED_BATCH
+      // without RLIMIT_NICE.
+      TEST_PCHECK(SetPolicyWithSetscheduler(0, SCHED_OTHER) == 0);
+      BlockedChild target =
+          TEST_CHECK_NO_ERRNO_AND_VALUE(ForkBlockedChild([&c] {
+            TEST_CHECK_NO_ERRNO(DropPermittedCapabilities(c.target_drops));
+          }));
+      TEST_CHECK_NO_ERRNO(DropPermittedCapabilities(c.caller_drops));
+      if (c.expected_errno == 0) {
+        TEST_PCHECK(c.change(target.pid) == 0);
+      } else {
+        TEST_CHECK_ERRNO(c.change(target.pid), c.expected_errno);
+      }
+      TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(ReleaseBlockedChild(target)) ==
+                 0);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// NewUserNamespace is the process of a test that creates a user namespace.
+enum class NewUserNamespace {
+  // The caller creates it before it forks the target, so both are in it.
+  kCallerAndTarget,
+  // The target creates it, so the caller owns it from the parent namespace.
+  kTarget,
+};
+
+// sched_setscheduler(2), sched_setattr(2) and sched_setaffinity(2) check the
+// CAP_SYS_NICE that changing a more privileged process needs in the target's
+// user namespace, where a caller in the parent namespace that owns it has
+// every capability.
+TEST(SchedSetschedulerTest,
+     MorePrivilegedTargetNeedsCapSysNiceInTargetUserNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanLeaveIdle()));
+
+  struct {
+    const char* name;
+    int (*change)(pid_t pid);
+    NewUserNamespace new_userns;
+    uint64_t caller_drops;
+  } const cases[] = {
+      {"setscheduler, caller and target in a new namespace",
+       SetBatchWithSetscheduler, NewUserNamespace::kCallerAndTarget,
+       kCapSysResource},
+      {"setscheduler, target in a namespace the caller owns",
+       SetBatchWithSetscheduler, NewUserNamespace::kTarget, kCapSysNice},
+      {"setattr, caller and target in a new namespace", SetBatchWithSetattr,
+       NewUserNamespace::kCallerAndTarget, kCapSysResource},
+      {"setattr, target in a namespace the caller owns", SetBatchWithSetattr,
+       NewUserNamespace::kTarget, kCapSysNice},
+      {"setaffinity, caller and target in a new namespace", KeepAffinity,
+       NewUserNamespace::kCallerAndTarget, kCapSysResource},
+      {"setaffinity, target in a namespace the caller owns", KeepAffinity,
+       NewUserNamespace::kTarget, kCapSysNice},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      TEST_PCHECK(SetPolicyWithSetscheduler(0, SCHED_OTHER) == 0);
+      if (c.new_userns == NewUserNamespace::kCallerAndTarget) {
+        TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+      }
+      BlockedChild target =
+          TEST_CHECK_NO_ERRNO_AND_VALUE(ForkBlockedChild([&c] {
+            if (c.new_userns == NewUserNamespace::kTarget) {
+              TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+            }
+          }));
+      TEST_CHECK_NO_ERRNO(DropPermittedCapabilities(c.caller_drops));
+      TEST_PCHECK(c.change(target.pid) == 0);
+      TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(ReleaseBlockedChild(target)) ==
+                 0);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
+// SetOtherWithSetattr gives pid SCHED_OTHER and the given nice value with
+// sched_setattr(2), and returns its result.
+int SetOtherWithSetattr(pid_t pid, int nice) {
+  struct sched_attr attr = {};
+  attr.size = sizeof(attr);
+  attr.sched_policy = SCHED_OTHER;
+  attr.sched_nice = nice;
+  return sched_setattr(pid, &attr, 0);
+}
+
+// SetOtherWithSetscheduler gives pid SCHED_OTHER with sched_setscheduler(2),
+// which keeps its nice value and ignores nice, and returns its result.
+int SetOtherWithSetscheduler(pid_t pid, int /*nice*/) {
+  return SetPolicyWithSetscheduler(pid, SCHED_OTHER);
+}
+
+// sched_setattr(2) and sched_setscheduler(2) bound lowering another thread's
+// nice value and moving it off SCHED_IDLE by that thread's nice value and
+// RLIMIT_NICE, not by the caller's.
+TEST(SchedAttrTest, TargetRlimitNiceBoundsChange) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_NICE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_RESOURCE)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(InInitialUserNamespace()));
+
+  struct {
+    const char* name;
+    int caller_nice;
+    rlim_t caller_rlimit_nice;
+    int target_policy;
+    int target_nice;
+    rlim_t target_rlimit_nice;
+    int (*change)(pid_t pid, int nice);
+    int nice;
+    int expected_errno;
+    int expected_policy;
+    int expected_nice;
+  } const cases[] = {
+      {"setattr lower, target's rlimit forbids, caller's allows", 0, 40,
+       SCHED_OTHER, 10, 0, SetOtherWithSetattr, 5, EPERM, SCHED_OTHER, 10},
+      {"setattr lower, target's rlimit allows, caller's forbids", 10, 0,
+       SCHED_OTHER, 10, 15, SetOtherWithSetattr, 5, 0, SCHED_OTHER, 5},
+      {"setattr leave idle, target's rlimit forbids, caller's allows", 0, 40,
+       SCHED_IDLE, 10, 0, SetOtherWithSetattr, 10, EPERM, SCHED_IDLE, 10},
+      {"setattr leave idle, target's rlimit allows, caller's forbids", 10, 0,
+       SCHED_IDLE, 10, 10, SetOtherWithSetattr, 10, 0, SCHED_OTHER, 10},
+      {"setscheduler keeps a nice value above the caller's", 0, 40, SCHED_OTHER,
+       10, 0, SetOtherWithSetscheduler, 0, 0, SCHED_OTHER, 10},
+      {"setscheduler leave idle, target's rlimit forbids, caller's allows", 0,
+       40, SCHED_IDLE, 10, 0, SetOtherWithSetscheduler, 0, EPERM, SCHED_IDLE,
+       10},
+      {"setscheduler leave idle, target's rlimit allows, caller's forbids", 10,
+       0, SCHED_IDLE, 10, 10, SetOtherWithSetscheduler, 0, 0, SCHED_OTHER, 10},
+  };
+  for (const auto& c : cases) {
+    SCOPED_TRACE(c.name);
+    const auto fn = [&c] {
+      TEST_PCHECK(SetSelfWithSetattr(SCHED_OTHER, 0, c.caller_nice) == 0);
+      BlockedChild target =
+          TEST_CHECK_NO_ERRNO_AND_VALUE(ForkBlockedChild([&c] {
+            TEST_PCHECK(SetSelfWithSetattr(SCHED_OTHER, 0, c.target_nice) == 0);
+            TEST_PCHECK(SetSelfWithSetattr(c.target_policy, 0, c.target_nice) ==
+                        0);
+            struct rlimit limit = {c.target_rlimit_nice, c.target_rlimit_nice};
+            TEST_PCHECK(setrlimit(RLIMIT_NICE, &limit) == 0);
+          }));
+      struct rlimit limit = {c.caller_rlimit_nice, c.caller_rlimit_nice};
+      TEST_PCHECK(setrlimit(RLIMIT_NICE, &limit) == 0);
+      DropCapSysNice();
+
+      if (c.expected_errno == 0) {
+        TEST_PCHECK(c.change(target.pid, c.nice) == 0);
+      } else {
+        TEST_CHECK_ERRNO(c.change(target.pid, c.nice), c.expected_errno);
+      }
+      struct sched_attr got = {};
+      TEST_PCHECK(sched_getattr(target.pid, &got, sizeof(got), 0) == 0);
+      TEST_CHECK(static_cast<int>(got.sched_policy) == c.expected_policy);
+      TEST_CHECK(got.sched_nice == c.expected_nice);
+      TEST_CHECK(TEST_CHECK_NO_ERRNO_AND_VALUE(ReleaseBlockedChild(target)) ==
+                 0);
+    };
+    EXPECT_THAT(InForkedProcess(fn), IsPosixErrorOkAndHolds(0));
+  }
+}
+
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
   struct sched_attr attr = {};
   EXPECT_THAT(sched_setattr(-1, &attr, 0), SyscallFailsWithErrno(EINVAL));

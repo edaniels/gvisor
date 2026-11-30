@@ -89,6 +89,7 @@ var setableLimits = map[limits.LimitType]struct{}{
 	limits.Data:          {},
 	limits.FileSize:      {},
 	limits.MemoryLocked:  {},
+	limits.Nice:          {},
 	limits.Stack:         {},
 	// RSS can be set, but it's not enforced because Linux doesn't enforce it
 	// either: "This limit has effect only in Linux 2.4.x, x < 30"
@@ -101,9 +102,23 @@ var setableLimits = map[limits.LimitType]struct{}{
 	limits.MessageQueueBytes: {},
 }
 
-func prlimit64(t *kernel.Task, resource limits.LimitType, newLim *limits.Limit) (limits.Limit, error) {
+// prlimit64 returns t's limit of the given resource, and sets it to newLim
+// if newLim is not nil. privileged is whether the caller, which may be
+// another task than t, has CAP_SYS_RESOURCE in the root user namespace and so
+// may raise the hard limit, as capable() checks in do_prlimit() in
+// kernel/sys.c.
+//
+// It returns EINVAL if newLim's soft limit is above its hard limit, before it
+// checks anything else. It returns EPERM for a resource that gVisor cannot
+// set, for an RLIMIT_NOFILE above the kernel's maximum, and for a raised hard
+// limit when privileged is false.
+func prlimit64(t *kernel.Task, resource limits.LimitType, newLim *limits.Limit, privileged bool) (limits.Limit, error) {
 	if newLim == nil {
 		return t.ThreadGroup().Limits().Get(resource), nil
+	}
+
+	if newLim.Cur > newLim.Max {
+		return limits.Limit{}, linuxerr.EINVAL
 	}
 
 	if _, ok := setableLimits[resource]; !ok {
@@ -116,11 +131,6 @@ func prlimit64(t *kernel.Task, resource limits.LimitType, newLim *limits.Limit) 
 			return limits.Limit{}, linuxerr.EPERM
 		}
 	}
-
-	// "A privileged process (under Linux: one with the CAP_SYS_RESOURCE
-	// capability in the initial user namespace) may make arbitrary changes
-	// to either limit value."
-	privileged := t.HasRootCapability(linux.CAP_SYS_RESOURCE)
 
 	oldLim, err := t.ThreadGroup().Limits().Set(resource, *newLim, privileged)
 	if err != nil {
@@ -145,42 +155,34 @@ func Getrlimit(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	if err != nil {
 		return 0, nil, err
 	}
-	lim, err := prlimit64(t, resource, nil)
-	if err != nil {
-		return 0, nil, err
-	}
-	rlim.fromLimit(lim)
+	rlim.fromLimit(t.ThreadGroup().Limits().Get(resource))
 	_, err = rlim.CopyOut(t, addr)
 	return 0, nil, err
 }
 
 // Setrlimit implements linux syscall setrlimit(2).
 func Setrlimit(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
-	resource, ok := limits.FromLinuxResource[int(args[0].Int())]
-	if !ok {
-		// Return err; unknown limit.
-		return 0, nil, linuxerr.EINVAL
-	}
 	addr := args[1].Pointer()
 	rlim, err := newRlimit(t)
 	if err != nil {
 		return 0, nil, err
 	}
+	// Copy in the limit before checking the resource, as setrlimit() in
+	// kernel/sys.c does.
 	if _, err := rlim.CopyIn(t, addr); err != nil {
 		return 0, nil, linuxerr.EFAULT
 	}
-	_, err = prlimit64(t, resource, rlim.toLimit())
+	resource, ok := limits.FromLinuxResource[int(args[0].Int())]
+	if !ok {
+		return 0, nil, linuxerr.EINVAL
+	}
+	_, err = prlimit64(t, resource, rlim.toLimit(), t.HasRootCapability(linux.CAP_SYS_RESOURCE))
 	return 0, nil, err
 }
 
 // Prlimit64 implements linux syscall prlimit64(2).
 func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	tid := kernel.ThreadID(args[0].Int())
-	resource, ok := limits.FromLinuxResource[int(args[1].Int())]
-	if !ok {
-		// Return err; unknown limit.
-		return 0, nil, linuxerr.EINVAL
-	}
 	newRlimAddr := args[2].Pointer()
 	oldRlimAddr := args[3].Pointer()
 
@@ -193,11 +195,10 @@ func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		newLim = nrl.toLimit()
 	}
 
-	if tid < 0 {
-		return 0, nil, linuxerr.EINVAL
-	}
+	// Look up the target before checking the resource, and fail with ESRCH
+	// for a negative pid, as prlimit64() in kernel/sys.c does.
 	ot := t
-	if tid > 0 {
+	if tid != 0 {
 		if ot = t.PIDNamespace().TaskWithID(tid); ot == nil {
 			return 0, nil, linuxerr.ESRCH
 		}
@@ -208,7 +209,10 @@ func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	// saved set user IDs of the target process must match the real user ID of
 	// the caller and the real, effective, and saved set group IDs of the
 	// target process must match the real group ID of the caller."
-	if ot != t && !t.HasCapabilityIn(linux.CAP_SYS_RESOURCE, t.PIDNamespace().UserNamespace()) {
+	//
+	// Check CAP_SYS_RESOURCE in the target's user namespace, as
+	// check_prlimit_permission() in kernel/sys.c does.
+	if ot != t && !t.HasCapabilityIn(linux.CAP_SYS_RESOURCE, ot.Credentials().UserNamespace) {
 		cred, tcred := t.Credentials(), ot.Credentials()
 		if cred.RealKUID != tcred.RealKUID ||
 			cred.RealKUID != tcred.EffectiveKUID ||
@@ -220,7 +224,12 @@ func Prlimit64(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 		}
 	}
 
-	oldLim, err := prlimit64(ot, resource, newLim)
+	resource, ok := limits.FromLinuxResource[int(args[1].Int())]
+	if !ok {
+		return 0, nil, linuxerr.EINVAL
+	}
+
+	oldLim, err := prlimit64(ot, resource, newLim, t.HasRootCapability(linux.CAP_SYS_RESOURCE))
 	if err != nil {
 		return 0, nil, err
 	}

@@ -26,6 +26,7 @@ func TestSet(t *testing.T) {
 		privileged  bool
 		expectedErr error
 	}{
+		{limit: Limit{Cur: 60, Max: 50}, privileged: true, expectedErr: unix.EINVAL},
 		{limit: Limit{Cur: 50, Max: 50}, privileged: false, expectedErr: nil},
 		{limit: Limit{Cur: 20, Max: 50}, privileged: false, expectedErr: nil},
 		{limit: Limit{Cur: 20, Max: 60}, privileged: false, expectedErr: unix.EPERM},

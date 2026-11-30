@@ -214,20 +214,19 @@ func (l *LimitSet) SetUnchecked(t LimitType, v Limit) {
 // Set assigns value v to resource of LimitType t and returns the old value.
 // privileged should be true only when either the caller has CAP_SYS_RESOURCE
 // or when creating limits for a new kernel.
+//
+// It returns EINVAL if v's soft limit is above its hard limit, and EPERM if
+// privileged is false and v raises the hard limit already set.
 func (l *LimitSet) Set(t LimitType, v Limit, privileged bool) (Limit, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	// If a limit is already set, make sure the new limit doesn't
-	// exceed the previous max limit.
-	if _, ok := l.data[t]; ok {
-		// Unprivileged users can only lower their hard limits.
-		if l.data[t].Max < v.Max && !privileged {
-			return Limit{}, unix.EPERM
-		}
-		if v.Cur > v.Max {
-			return Limit{}, unix.EINVAL
-		}
+	if v.Cur > v.Max {
+		return Limit{}, unix.EINVAL
+	}
+	// Unprivileged users can only lower their hard limits.
+	if old, ok := l.data[t]; ok && old.Max < v.Max && !privileged {
+		return Limit{}, unix.EPERM
 	}
 	old := l.data[t]
 	l.data[t] = v

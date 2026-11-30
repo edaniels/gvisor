@@ -136,6 +136,17 @@ inline PosixError DropPermittedCapability(int cap) {
   return NoError();
 }
 
+// DropPermittedCapabilities drops every capability in caps, a mask of
+// capability bits, from the permitted and effective sets.
+inline PosixError DropPermittedCapabilities(uint64_t caps) {
+  for (int cap = 0; cap < 64; cap++) {
+    if (caps & (uint64_t{1} << cap)) {
+      RETURN_IF_ERRNO(DropPermittedCapability(cap));
+    }
+  }
+  return NoError();
+}
+
 PosixErrorOr<bool> CanCreateUserNamespace();
 PosixErrorOr<bool> InInitialUserNamespace();
 

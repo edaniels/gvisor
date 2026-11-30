@@ -518,6 +518,16 @@ func SchedSetaffinity(t *kernel.Task, sysno uintptr, args arch.SyscallArguments)
 	size := args[1].SizeT()
 	maskAddr := args[2].Pointer()
 
+	// Copy in the mask before looking up the target, as get_user_cpu_mask()
+	// in kernel/sched/syscalls.c does.
+	mask := sched.NewCPUSet(t.Kernel().ApplicationCores())
+	if size > mask.Size() {
+		size = mask.Size()
+	}
+	if _, err := t.CopyInBytes(maskAddr, mask[:size]); err != nil {
+		return 0, nil, err
+	}
+
 	var task *kernel.Task
 	if tid == 0 {
 		task = t
@@ -527,18 +537,11 @@ func SchedSetaffinity(t *kernel.Task, sysno uintptr, args arch.SyscallArguments)
 			return 0, nil, linuxerr.ESRCH
 		}
 		// See kernel/sched/syscalls.c:sched_setaffinity().
-		if !canSetTaskNice(t, task) {
+		if !canSetTaskNice(t, task) || !isSafeNice(t.Credentials(), task.Credentials()) {
 			return 0, nil, linuxerr.EPERM
 		}
 	}
 
-	mask := sched.NewCPUSet(t.Kernel().ApplicationCores())
-	if size > mask.Size() {
-		size = mask.Size()
-	}
-	if _, err := t.CopyInBytes(maskAddr, mask[:size]); err != nil {
-		return 0, nil, err
-	}
 	return 0, nil, task.SetCPUMask(mask)
 }
 
@@ -626,21 +629,27 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 		}
 	}
 
-	// Check the arguments against the thread's policy when
-	// SCHED_FLAG_KEEP_POLICY keeps it, as Linux does.
 	policy := uint(schedAttr.SchedPolicy)
+	// Clamp the nice value to [-20, 19] before the permission check, as
+	// sched_copy_attr() in kernel/sched/syscalls.c does.
+	nice := min(max(int(schedAttr.SchedNice), -20), 19)
+	// Check the arguments against the thread's policy with
+	// SCHED_FLAG_KEEP_POLICY, and against its nice value with
+	// SCHED_FLAG_KEEP_PARAMS, as Linux does.
 	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_POLICY != 0 {
 		policy = task.GetScheduler()
 	}
-	if err := schedAttrError(t, task, policy, &schedAttr); err != nil {
+	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_PARAMS != 0 {
+		nice = task.Niceness()
+	}
+	if err := schedAttrError(t, task, policy, nice, &schedAttr); err != nil {
 		return 0, nil, err
 	}
 
 	task.SetScheduler(policy)
 
 	// Niceness is only set for SCHED_NORMAL and SCHED_BATCH
-	if policy == linux.SCHED_NORMAL || policy == linux.SCHED_BATCH {
-		nice := int(schedAttr.SchedNice)
+	if isFairScheduler(policy) {
 		task.SetNiceness(nice)
 	}
 
@@ -778,7 +787,16 @@ func IOPrioset(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 				return 0, nil, linuxerr.ESRCH
 			}
 
-			if !canSetTaskNice(t, task) {
+			// See set_task_ioprio() in block/blk-ioc.c, which lets the caller
+			// change a task whose real UID is the caller's real or effective
+			// UID, or with CAP_SYS_NICE in the root user namespace, and then
+			// applies cap_safe_nice().
+			creds, tcreds := t.Credentials(), task.Credentials()
+			if tcreds.RealKUID != creds.EffectiveKUID && tcreds.RealKUID != creds.RealKUID &&
+				!t.HasRootCapability(linux.CAP_SYS_NICE) {
+				return 0, nil, linuxerr.EPERM
+			}
+			if !isSafeNice(creds, tcreds) {
 				return 0, nil, linuxerr.EPERM
 			}
 		}
@@ -812,12 +830,10 @@ func IOPrioget(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 			if task == nil {
 				return 0, nil, linuxerr.ESRCH
 			}
-
-			if !canSetTaskNice(t, task) {
-				return 0, nil, linuxerr.EPERM
-			}
 		}
 
+		// Read any task's I/O priority without checking ownership, as
+		// get_task_ioprio() in block/ioprio.c does.
 		ioprio := task.GetIOPrio()
 
 		return uintptr(ioprio), nil, nil
@@ -1008,7 +1024,9 @@ func Getpriority(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 func Setpriority(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	which := args[0].Int()
 	who := kernel.ThreadID(args[1].Int())
-	niceval := int(args[2].Int())
+	// Clamp the nice value to [-20, 19] before the permission checks, as
+	// setpriority() in kernel/sys.c does.
+	niceval := min(max(int(args[2].Int()), -20), 19)
 
 	switch which {
 	case linux.PRIO_PROCESS:
@@ -1025,11 +1043,18 @@ func Setpriority(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uin
 			if !canSetTaskNice(t, task) {
 				return 0, nil, linuxerr.EPERM
 			}
-
-			// Note that we do not enforce CAP_SYS_NICE for increasing one's *own* nice priority.
-			// This doesn't matter since niceness has no effect.
 		}
 
+		// Refuse to lower the nice value beyond what task's RLIMIT_NICE allows
+		// without CAP_SYS_NICE, as set_one_prio() in kernel/sys.c does with
+		// can_nice().
+		if niceNeedsCapSysNice(task, niceval) && !t.HasRootCapability(linux.CAP_SYS_NICE) {
+			return 0, nil, linuxerr.EACCES
+		}
+		// See cap_task_setnice() in security/commoncap.c.
+		if !isSafeNice(t.Credentials(), task.Credentials()) {
+			return 0, nil, linuxerr.EPERM
+		}
 		task.SetNiceness(niceval)
 	case linux.PRIO_USER:
 		fallthrough

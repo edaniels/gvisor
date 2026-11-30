@@ -58,8 +58,6 @@ var exclude = map[string][]string{
 		"TestPosixSpawn\\.test_setscheduler_only_param",
 		"TestPosixSpawnP\\.test_setscheduler_only_param",
 	},
-	// TODO(b/76174079): Un-exclude once this bug is fixed.
-	"test_resource": {"ResourceTest\\.test_prlimit"},
 	// TODO(b/271949964): Un-exclude test cases as they are fixed.
 	"test_socket": {
 		"BasicUDPLITETest\\..*",

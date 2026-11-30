@@ -190,6 +190,59 @@ PosixErrorOr<int> InForkedProcess(const std::function<void()>& fn) {
   return status;
 }
 
+PosixErrorOr<BlockedChild> ForkBlockedChild(
+    const std::function<void()>& setup) {
+  int ready[2];
+  if (pipe(ready) < 0) {
+    return PosixError(errno, "pipe");
+  }
+  int release[2];
+  if (pipe(release) < 0) {
+    int err = errno;
+    close(ready[0]);
+    close(ready[1]);
+    return PosixError(err, "pipe");
+  }
+  pid_t pid = fork();
+  if (pid == 0) {
+    close(ready[0]);
+    close(release[1]);
+    setup();
+    char c = 'r';
+    TEST_PCHECK(write(ready[1], &c, 1) == 1);
+    TEST_PCHECK(read(release[0], &c, 1) == 0);
+    _exit(0);
+  }
+  int fork_errno = errno;
+  close(ready[1]);
+  close(release[0]);
+  if (pid < 0) {
+    close(ready[0]);
+    close(release[1]);
+    return PosixError(fork_errno, "fork");
+  }
+  BlockedChild child = {pid, release[1]};
+  char c;
+  int n = RetryEINTR(read)(ready[0], &c, 1);
+  int read_errno = errno;
+  close(ready[0]);
+  if (n != 1) {
+    close(child.release_fd);
+    RetryEINTR(waitpid)(pid, nullptr, 0);
+    return PosixError(n < 0 ? read_errno : EIO, "child setup failed");
+  }
+  return child;
+}
+
+PosixErrorOr<int> ReleaseBlockedChild(const BlockedChild& child) {
+  close(child.release_fd);
+  int status;
+  if (RetryEINTR(waitpid)(child.pid, &status, 0) != child.pid) {
+    return PosixError(errno, "waitpid");
+  }
+  return status;
+}
+
 #ifdef __linux__
 PosixErrorOr<int> InForkedUserMountNamespace(
     const std::function<void()>& parent, const std::function<void()>& child) {

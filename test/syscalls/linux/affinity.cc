@@ -93,6 +93,14 @@ TEST_F(AffinityTest, SchedSetAffinityInvalidPID) {
               SyscallFailsWithErrno(ESRCH));
 }
 
+// sched_setaffinity(2) copies in the mask before it looks up the target, so a
+// bad mask pointer fails with EFAULT even for a PID that does not exist.
+TEST_F(AffinityTest, SchedSetAffinityBadMaskBeforeInvalidPID) {
+  EXPECT_THAT(syscall(SYS_sched_setaffinity, /*pid=*/INT_MAX - 1,
+                      sizeof(cpu_set_t), /*mask=*/1),
+              SyscallFailsWithErrno(EFAULT));
+}
+
 TEST_F(AffinityTest, SchedSetAffinityZeroMask) {
   CPU_ZERO(&mask_);
   EXPECT_THAT(sched_setaffinity(/*pid=*/0, sizeof(cpu_set_t), &mask_),

@@ -20,6 +20,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/limits"
 )
 
 const (
@@ -98,20 +99,70 @@ func isSchedOwner(creds *auth.Credentials, targetCreds *auth.Credentials) bool {
 	return creds.EffectiveKUID == targetCreds.RealKUID || creds.EffectiveKUID == targetCreds.EffectiveKUID
 }
 
-// schedPermissionError returns EPERM if t may not give task the given policy,
-// and nil otherwise.
+// isFairScheduler returns whether policy is SCHED_NORMAL or SCHED_BATCH, the
+// policies that use the nice value, as fair_policy() in kernel/sched/sched.h
+// does.
+func isFairScheduler(policy uint) bool {
+	return policy == linux.SCHED_NORMAL || policy == linux.SCHED_BATCH
+}
+
+// isNiceWithinLimit returns whether a thread whose RLIMIT_NICE is rlimitNice
+// may take the given nice value without CAP_SYS_NICE, as is_nice_reduction()
+// in kernel/sched/syscalls.c does. RLIMIT_NICE bounds 20 minus the nice value.
+func isNiceWithinLimit(nice int, rlimitNice uint64) bool {
+	return uint64(20-nice) <= rlimitNice
+}
+
+// niceNeedsCapSysNice returns whether giving task the given nice value needs
+// CAP_SYS_NICE, which it does when the value is below task's nice value and
+// task's RLIMIT_NICE does not allow it.
+func niceNeedsCapSysNice(task *kernel.Task, nice int) bool {
+	return nice < task.Niceness() && !isNiceWithinLimit(nice, task.Limits().Get(limits.Nice).Cur)
+}
+
+// schedNeedsCapSysNice returns whether t needs CAP_SYS_NICE to give task the
+// given normal policy and nice value, as user_check_sched_setscheduler() in
+// kernel/sched/syscalls.c decides.
+//
+// t needs it to give task SCHED_OTHER or SCHED_BATCH with a nice value below
+// task's nice value that task's RLIMIT_NICE does not allow, to move task off
+// SCHED_IDLE when task's RLIMIT_NICE does not allow its nice value, and to
+// change a thread that t does not own.
+func schedNeedsCapSysNice(t *kernel.Task, task *kernel.Task, policy uint, nice int) bool {
+	if isFairScheduler(policy) && niceNeedsCapSysNice(task, nice) {
+		return true
+	}
+	if task.GetScheduler() == linux.SCHED_IDLE && policy != linux.SCHED_IDLE &&
+		!isNiceWithinLimit(task.Niceness(), task.Limits().Get(limits.Nice).Cur) {
+		return true
+	}
+	return !isSchedOwner(t.Credentials(), task.Credentials())
+}
+
+// isSafeNice returns whether a caller with creds may change the nice value,
+// scheduling or I/O priority of a task with targetCreds, as cap_safe_nice() in
+// security/commoncap.c decides. It may when the task's permitted capabilities
+// are a subset of the caller's, or when the caller has CAP_SYS_NICE in the
+// task's user namespace.
+func isSafeNice(creds *auth.Credentials, targetCreds *auth.Credentials) bool {
+	return targetCreds.PermittedCaps&^creds.PermittedCaps == 0 ||
+		creds.HasCapabilityIn(linux.CAP_SYS_NICE, targetCreds.UserNamespace)
+}
+
+// schedPermissionError returns EPERM if t may not give task the given policy
+// and nice value, and nil otherwise.
 //
 // It returns EPERM for SCHED_FIFO, SCHED_RR and SCHED_DEADLINE, which gVisor
 // does not implement, as Linux does to a caller without CAP_SYS_NICE when the
-// thread's RLIMIT_RTPRIO is 0. It returns EPERM for a thread that t does not
-// own unless t has CAP_SYS_NICE in the root user namespace, as
-// user_check_sched_setscheduler() in kernel/sched/syscalls.c does with
-// capable(). It does not check RLIMIT_NICE.
-func schedPermissionError(t *kernel.Task, task *kernel.Task, policy uint) error {
+// thread's RLIMIT_RTPRIO is 0. It returns EPERM when schedNeedsCapSysNice
+// reports that t needs CAP_SYS_NICE and t lacks it in the root user
+// namespace, as user_check_sched_setscheduler() in kernel/sched/syscalls.c
+// does with capable().
+func schedPermissionError(t *kernel.Task, task *kernel.Task, policy uint, nice int) error {
 	if isRealtimeScheduler(policy) || policy == linux.SCHED_DEADLINE {
 		return linuxerr.EPERM
 	}
-	if !isSchedOwner(t.Credentials(), task.Credentials()) && !t.HasRootCapability(linux.CAP_SYS_NICE) {
+	if schedNeedsCapSysNice(t, task, policy, nice) && !t.HasRootCapability(linux.CAP_SYS_NICE) {
 		return linuxerr.EPERM
 	}
 	return nil
@@ -130,19 +181,29 @@ func schedAttrUnimplementedError(attr *linux.SchedAttr) error {
 }
 
 // schedAttrError returns the error for a request from t to give task the
-// given policy and the rest of attr, or nil if gVisor can apply them. It
-// ignores attr.SchedPolicy.
+// given policy, nice value and the rest of attr, or nil if gVisor can apply
+// them. It ignores attr.SchedPolicy and attr.SchedNice.
 //
 // It returns EINVAL for an argument that Linux rejects before it checks
-// permission, then the error from schedPermissionError, then the error from
-// schedAttrUnimplementedError. A request on a thread that the caller may not
-// change thus fails with EPERM whatever gVisor implements, as on Linux.
-func schedAttrError(t *kernel.Task, task *kernel.Task, policy uint, attr *linux.SchedAttr) error {
+// permission, then the error from schedPermissionError, then EINVAL for
+// SCHED_FLAG_SUGOV, which only the kernel may set, then EPERM if isSafeNice
+// refuses, then the error from schedAttrUnimplementedError, in the order of
+// __sched_setscheduler() in kernel/sched/syscalls.c. A request on a thread
+// that the caller may not change thus fails with EPERM whatever gVisor
+// implements, as on Linux.
+func schedAttrError(t *kernel.Task, task *kernel.Task, policy uint, nice int, attr *linux.SchedAttr) error {
 	if err := schedAttrArgumentError(policy, attr); err != nil {
 		return err
 	}
-	if err := schedPermissionError(t, task, policy); err != nil {
+	if err := schedPermissionError(t, task, policy, nice); err != nil {
 		return err
+	}
+	if attr.SchedFlags&linux.SCHED_FLAG_SUGOV != 0 {
+		return linuxerr.EINVAL
+	}
+	// See cap_task_setscheduler() in security/commoncap.c.
+	if !isSafeNice(t.Credentials(), task.Credentials()) {
+		return linuxerr.EPERM
 	}
 	return schedAttrUnimplementedError(attr)
 }
@@ -226,7 +287,7 @@ func SchedSetscheduler(t *kernel.Task, sysno uintptr, args arch.SyscallArguments
 	if uint(uPolicy)&linux.SCHED_RESET_ON_FORK != 0 {
 		attr.SchedFlags = linux.SCHED_FLAG_RESET_ON_FORK
 	}
-	if err := schedAttrError(t, task, policy, &attr); err != nil {
+	if err := schedAttrError(t, task, policy, task.Niceness(), &attr); err != nil {
 		return 0, nil, err
 	}
 

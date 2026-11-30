@@ -129,6 +129,23 @@ inline PosixErrorOr<Cleanup> ForkAndExecveat(int32_t dirfd,
 // Use TEST_CHECK variants instead.
 PosixErrorOr<int> InForkedProcess(const std::function<void()>& fn);
 
+// BlockedChild is a child process that waits until ReleaseBlockedChild lets
+// it exit.
+struct BlockedChild {
+  pid_t pid;
+  int release_fd;
+};
+
+// ForkBlockedChild forks a child that runs setup and then blocks, and returns
+// it once setup has run.
+//
+// setup must be async-signal-safe. Use of ASSERT/EXPECT functions is
+// prohibited. Use TEST_CHECK variants instead.
+PosixErrorOr<BlockedChild> ForkBlockedChild(const std::function<void()>& setup);
+
+// ReleaseBlockedChild lets child exit, reaps it and returns its wait status.
+PosixErrorOr<int> ReleaseBlockedChild(const BlockedChild& child);
+
 #ifdef __linux__
 // Sets up a new user and mount namespace in a forked subprocess using unshare,
 // then runs the parent function in the parent subprocess. Once that returns, it
