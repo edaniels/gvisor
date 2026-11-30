@@ -441,6 +441,13 @@ type Endpoint struct {
 	// +checklocks:mu
 	h *handshake
 
+	// icmpSeqRange holds the first and last sequence numbers that the TCP
+	// header quoted by an ICMP error may carry for the error to reach the
+	// endpoint, as stored by storeICMPSeqRange. HandleError reads it without
+	// e.mu because the endpoint's own sends can deliver an ICMP error to it
+	// while e.mu is held.
+	icmpSeqRange atomicbitops.Uint64
+
 	// portFlags stores the current values of port related flags.
 	portFlags ports.Flags
 
@@ -3121,8 +3128,43 @@ func (e *Endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 	}
 }
 
+// storeICMPSeqRange records first through last as the sequence numbers that
+// the TCP header quoted by an ICMP error may carry for the error to reach the
+// endpoint that owns seqRange.
+func storeICMPSeqRange(seqRange *atomicbitops.Uint64, first, last seqnum.Value) {
+	seqRange.Store(uint64(first)<<32 | uint64(last))
+}
+
+// icmpSeqRangeHolds returns whether seq lies in seqRange, as stored by
+// storeICMPSeqRange, counting both ends.
+func icmpSeqRangeHolds(seqRange uint64, seq seqnum.Value) bool {
+	first, last := seqnum.Value(seqRange>>32), seqnum.Value(seqRange)
+	return seq.InRange(first, last+1)
+}
+
 // HandleError implements stack.TransportEndpoint.
 func (e *Endpoint) HandleError(transErr stack.TransportError, pkt *stack.PacketBuffer) {
+	// Ignore errors in TIME-WAIT and in states with neither a connection nor a
+	// handshake, such as LISTEN and CONNECTING, in which the SYN has not been
+	// sent. Linux delivers no errors to listeners or TIME-WAIT sockets, and an
+	// endpoint that has sent nothing has no segment an error could quote.
+	if state := e.EndpointState(); state == StateTimeWait || (!state.connected() && !state.handshake()) {
+		return
+	}
+	// Drop an error whose quoted TCP header carries a sequence number outside
+	// SND.UNA through SND.NXT, as tcp_v4_err() and tcp_v6_err() do, so that
+	// only a sender that knows the connection's sequence numbers can inject
+	// one. ICMP guarantees the first 8 bytes of the quoted TCP header, which
+	// hold the sequence number.
+	quote, ok := pkt.Data().PullUp(header.TCPSeqNumOffset + 4)
+	if !ok {
+		return
+	}
+	if !icmpSeqRangeHolds(e.icmpSeqRange.Load(), seqnum.Value(header.TCP(quote).SequenceNumber())) {
+		e.stack.Stats().TCP.OutOfWindowICMPErrors.Increment()
+		return
+	}
+
 	handlePacketTooBig := func(mtu uint32) {
 		e.sndQueueInfo.sndQueueMu.Lock()
 		update := false

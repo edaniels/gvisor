@@ -286,17 +286,7 @@ func (c *handshakeClock) NowMonotonic() tcpip.MonotonicTime {
 
 // Test for ICMP error handling without completing handshake.
 func TestConnectICMPError(t *testing.T) {
-	arm, resume := make(chan struct{}), make(chan struct{})
-	c := context.NewWithOpts(t, context.Options{
-		EnableV4: true,
-		EnableV6: true,
-		MTU:      e2e.DefaultMTU,
-		Clock: &handshakeClock{
-			Clock:  faketime.NewManualClock(),
-			arm:    arm,
-			resume: resume,
-		},
-	})
+	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
 
 	var wq waiter.Queue
@@ -314,74 +304,26 @@ func TestConnectICMPError(t *testing.T) {
 	wq.EventRegister(&waitEntry)
 	defer wq.EventUnregister(&waitEntry)
 
-	quoted := c.BuildSegmentWithAddrs(nil, &context.Headers{
-		SrcPort: context.StackPort,
-		DstPort: context.TestPort,
-		Flags:   header.TCPFlagSyn,
-	}, context.StackAddr, context.TestAddr)
-	defer quoted.Release()
-	quote := buffer.NewViewWithData(quoted.Flatten())
-	defer quote.Release()
-
-	var wg sync.WaitGroup
-	resumeHandshake := sync.OnceFunc(func() { close(resume) })
-	defer func() {
-		resumeHandshake()
-		wg.Wait()
-		for err := ep.SocketOptions().DequeueErr(); err != nil; err = ep.SocketOptions().DequeueErr() {
-			err.Payload.Release()
-		}
-	}()
-
-	// Pause the first handshake clock read, after registration but before SYN
-	// allocation and route cleanup can synchronize with ICMP delivery. Observe
-	// only the registry, not a signal from Connect after its ID assignment.
-	close(arm)
-	wg.Go(func() {
+	{
 		err := ep.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
 		if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
-			t.Errorf("ep.Connect(...) mismatch (-want +got):\n%s", d)
+			t.Fatalf("ep.Connect(...) mismatch (-want +got):\n%s", d)
 		}
-	})
-	waitFor := func(what string, ready func() bool) {
-		t.Helper()
-		deadline := time.Now().Add(5 * time.Second)
-		for !ready() {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for %s", what)
-			}
-			runtime.Gosched()
-		}
-	}
-	id := stack.TransportEndpointID{
-		LocalAddress:  context.StackAddr,
-		LocalPort:     context.StackPort,
-		RemoteAddress: context.TestAddr,
-		RemotePort:    context.TestPort,
-	}
-	waitFor("endpoint registration", func() bool {
-		return c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) != nil
-	})
-	wg.Go(func() {
-		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
-	})
-	waitFor("queued ICMP error", func() bool { return ep.SocketOptions().PeekErr() != nil })
-	resumeHandshake()
-	wg.Wait()
-	sockErr := ep.SocketOptions().DequeueErr()
-	defer sockErr.Payload.Release()
-	if got, want := sockErr.Offender.Port, uint16(context.StackPort); got != want {
-		t.Errorf("ICMP error local port = %d, want %d", got, want)
-	}
-	// GetPacket may call FailNow before returning ownership of its allocated
-	// view. Avoid entering it after a failure that would bypass our Release.
-	if t.Failed() {
-		return
 	}
 
 	syn := c.GetPacket()
 	defer syn.Release()
 	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
+
+	c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, syn, e2e.DefaultMTU)
+	sockErr := ep.SocketOptions().DequeueErr()
+	if sockErr == nil {
+		t.Fatal("got no queued ICMP error, want one")
+	}
+	defer sockErr.Payload.Release()
+	if got, want := sockErr.Offender.Port, uint16(context.StackPort); got != want {
+		t.Errorf("ICMP error local port = %d, want %d", got, want)
+	}
 
 	tcpEP := ep.(*tcp.Endpoint)
 	tcpEP.LockUser()
@@ -415,6 +357,631 @@ func TestConnectICMPError(t *testing.T) {
 		checker.TCPSeqNum(uint32(c.IRS+1)),
 		checker.TCPAckNum(0),
 		checker.TCPFlags(header.TCPFlagRst)))
+}
+
+// An ICMP error that arrives after Connect registers the endpoint but before it
+// sends the SYN leaves the connection attempt alone.
+func TestConnectIgnoresICMPErrorBeforeSYN(t *testing.T) {
+	arm, resume := make(chan struct{}), make(chan struct{})
+	c := context.NewWithOpts(t, context.Options{
+		EnableV4: true,
+		EnableV6: true,
+		MTU:      e2e.DefaultMTU,
+		Clock: &handshakeClock{
+			Clock:  faketime.NewManualClock(),
+			arm:    arm,
+			resume: resume,
+		},
+	})
+	defer c.Cleanup()
+
+	var wq waiter.Queue
+	ep, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint failed: %s", err)
+	}
+	c.EP = ep
+	ep.SocketOptions().SetIPv4RecvError(true)
+	if err := c.Stack().SetPortRange(context.StackPort, context.StackPort); err != nil {
+		t.Fatalf("SetPortRange failed: %s", err)
+	}
+
+	quoted := c.BuildSegmentWithAddrs(nil, &context.Headers{
+		SrcPort: context.StackPort,
+		DstPort: context.TestPort,
+		Flags:   header.TCPFlagSyn,
+	}, context.StackAddr, context.TestAddr)
+	defer quoted.Release()
+	quote := buffer.NewViewWithData(quoted.Flatten())
+	defer quote.Release()
+
+	var wg sync.WaitGroup
+	resumeHandshake := sync.OnceFunc(func() { close(resume) })
+	defer func() {
+		resumeHandshake()
+		wg.Wait()
+		for err := ep.SocketOptions().DequeueErr(); err != nil; err = ep.SocketOptions().DequeueErr() {
+			err.Payload.Release()
+		}
+	}()
+
+	// Pause the first handshake clock read, after registration but before the
+	// handshake picks its ISS and sends the SYN. Observe only the registry, not
+	// a signal from Connect after its ID assignment.
+	close(arm)
+	wg.Go(func() {
+		err := ep.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
+		if d := cmp.Diff(&tcpip.ErrConnectStarted{}, err); d != "" {
+			t.Errorf("ep.Connect(...) mismatch (-want +got):\n%s", d)
+		}
+	})
+	id := stack.TransportEndpointID{
+		LocalAddress:  context.StackAddr,
+		LocalPort:     context.StackPort,
+		RemoteAddress: context.TestAddr,
+		RemotePort:    context.TestPort,
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) == nil {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for endpoint registration")
+		}
+		runtime.Gosched()
+	}
+
+	// Send the error from another goroutine so that a delivery that waits for
+	// Connect fails the test instead of stalling it.
+	sent := make(chan struct{})
+	wg.Go(func() {
+		c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+		close(sent)
+	})
+	select {
+	case <-sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("ICMP error delivery waited for Connect")
+	}
+	if err := ep.SocketOptions().PeekErr(); err != nil {
+		t.Errorf("got queued error %s, want none", err.Err)
+	}
+	resumeHandshake()
+	wg.Wait()
+	// GetPacket may call FailNow before returning ownership of its allocated
+	// view. Avoid entering it after a failure that would bypass our Release.
+	if t.Failed() {
+		return
+	}
+
+	syn := c.GetPacket()
+	defer syn.Release()
+	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
+	if err := ep.LastError(); err != nil {
+		t.Errorf("got ep.LastError() = %s, want nil", err)
+	}
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateSynSent; got != want {
+		t.Errorf("got endpoint state %s, want %s", got, want)
+	}
+}
+
+// icmpTestPayloadSize is the number of bytes that connectWithDataInFlight
+// leaves unacknowledged.
+const icmpTestPayloadSize = 10
+
+// connectWithDataInFlight returns a context whose endpoint is connected with an
+// MSS that fills the link MTU and has sent icmpTestPayloadSize bytes that the
+// peer has not acknowledged, so that SND.UNA is c.IRS+1 and SND.NXT is
+// SND.UNA+icmpTestPayloadSize.
+func connectWithDataInFlight(t *testing.T) *context.Context {
+	t.Helper()
+	c := context.New(t, e2e.DefaultMTU)
+	const maxPayload = e2e.DefaultMTU - header.IPv4MinimumSize - header.TCPMinimumSize
+	c.CreateConnectedWithRawOptions(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */, []byte{
+		header.TCPOptionMSS, 4, byte(maxPayload / 256), byte(maxPayload % 256),
+	})
+	var r bytes.Reader
+	r.Reset(make([]byte, icmpTestPayloadSize))
+	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+		t.Fatalf("Write failed: %s", err)
+	}
+	data := c.GetPacket()
+	defer data.Release()
+	checker.IPv4(t, data, checker.PayloadLen(icmpTestPayloadSize+header.TCPMinimumSize), checker.TCP(checker.TCPSeqNum(uint32(c.IRS)+1)))
+	return c
+}
+
+// sendICMPQuotingSeq sends c's endpoint an ICMPv4 error of type typ and code
+// code, with rest as the rest of its header, that quotes a segment from the
+// endpoint with sequence number seq.
+func sendICMPQuotingSeq(c *context.Context, typ header.ICMPv4Type, code header.ICMPv4Code, rest *buffer.View, seq seqnum.Value) {
+	quoted := c.BuildSegmentWithAddrs(nil, &context.Headers{
+		SrcPort: c.Port,
+		DstPort: context.TestPort,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  seq,
+	}, context.StackAddr, context.TestAddr)
+	defer quoted.Release()
+	quote := buffer.NewViewWithData(quoted.Flatten())
+	defer quote.Release()
+	c.SendICMPPacket(typ, code, rest, quote, e2e.DefaultMTU)
+}
+
+// ackDataInFlight has the peer of c acknowledge acked bytes of the data that
+// connectWithDataInFlight left in flight, and returns once c's endpoint has
+// processed the acknowledgement.
+func ackDataInFlight(t *testing.T, c *context.Context, acked seqnum.Size) {
+	t.Helper()
+	// The acknowledgement carries a byte of data so that the endpoint's ACK of
+	// that byte shows it processed the segment.
+	peerSeq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	c.SendPacket([]byte{0}, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  peerSeq,
+		AckNum:  c.IRS.Add(1).Add(acked),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(
+		checker.TCPFlags(header.TCPFlagAck),
+		checker.TCPAckNum(uint32(peerSeq.Add(1)))))
+}
+
+// An ICMP error reaches a connection only when the sequence number it quotes
+// lies in SND.UNA through SND.NXT, with SND.UNA following the peer's
+// acknowledgements.
+func TestICMPErrorQuotedSequenceRange(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// acked is the number of bytes in flight that the peer acknowledges
+		// before the error arrives.
+		acked seqnum.Size
+		// offset is the quoted sequence number less the first byte in flight.
+		offset  seqnum.Size
+		wantErr tcpip.Error
+	}{
+		{name: "before SND.UNA", offset: ^seqnum.Size(0), wantErr: nil},
+		{name: "SND.UNA", offset: 0, wantErr: &tcpip.ErrHostUnreachable{}},
+		{name: "SND.NXT", offset: icmpTestPayloadSize, wantErr: &tcpip.ErrHostUnreachable{}},
+		{name: "after SND.NXT", offset: icmpTestPayloadSize + 1, wantErr: nil},
+		{name: "far past SND.NXT", offset: 0x40000000, wantErr: nil},
+		{name: "acknowledged first byte", acked: 5, offset: 0, wantErr: nil},
+		{name: "acknowledged last byte", acked: 5, offset: 4, wantErr: nil},
+		{name: "SND.UNA after acknowledgement", acked: 5, offset: 5, wantErr: &tcpip.ErrHostUnreachable{}},
+		{name: "SND.NXT after acknowledgement", acked: 5, offset: icmpTestPayloadSize, wantErr: &tcpip.ErrHostUnreachable{}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := connectWithDataInFlight(t)
+			defer c.Cleanup()
+			if test.acked != 0 {
+				ackDataInFlight(t, c, test.acked)
+			}
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, c.IRS.Add(1).Add(test.offset))
+			if d := cmp.Diff(test.wantErr, c.EP.LastError()); d != "" {
+				t.Errorf("c.EP.LastError() mismatch (-want +got):\n%s", d)
+			}
+			wantDrops := uint64(0)
+			if test.wantErr == nil {
+				wantDrops = 1
+			}
+			checkOutOfWindowICMPErrors(t, c, wantDrops)
+		})
+	}
+}
+
+// A Packet Too Big error lowers a connection's MSS only when the sequence
+// number it quotes lies in SND.UNA through SND.NXT.
+func TestPacketTooBigQuotedSequenceRange(t *testing.T) {
+	const newMTU = 1200
+	for _, test := range []struct {
+		name string
+		// offset is the quoted sequence number less SND.UNA.
+		offset     seqnum.Size
+		wantShrink bool
+	}{
+		{name: "SND.UNA", offset: 0, wantShrink: true},
+		{name: "far past SND.NXT", offset: 0x40000000, wantShrink: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := connectWithDataInFlight(t)
+			defer c.Cleanup()
+			var before tcpip.TCPInfoOption
+			if err := c.EP.GetSockOpt(&before); err != nil {
+				t.Fatalf("GetSockOpt(TCPInfoOption) failed: %s", err)
+			}
+			mtu := buffer.NewViewWithData([]byte{0, 0, newMTU / 256, newMTU % 256})
+			defer mtu.Release()
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4FragmentationNeeded, mtu, c.IRS.Add(1).Add(test.offset))
+			var after tcpip.TCPInfoOption
+			if err := c.EP.GetSockOpt(&after); err != nil {
+				t.Fatalf("GetSockOpt(TCPInfoOption) failed: %s", err)
+			}
+			if got := after.SndMss < before.SndMss; got != test.wantShrink {
+				t.Errorf("got SndMss %d after %d, want shrink %t", after.SndMss, before.SndMss, test.wantShrink)
+			}
+		})
+	}
+}
+
+// checkOutOfWindowICMPErrors checks that c's stack has dropped want ICMP errors
+// for quoting a sequence number outside SND.UNA through SND.NXT.
+func checkOutOfWindowICMPErrors(t *testing.T, c *context.Context, want uint64) {
+	t.Helper()
+	if got := c.Stack().Stats().TCP.OutOfWindowICMPErrors.Value(); got != want {
+		t.Errorf("got OutOfWindowICMPErrors = %d, want %d", got, want)
+	}
+}
+
+// An ICMP error aborts a connection attempt in SYN-SENT only when the sequence
+// number it quotes is the ISS or ISS+1, which are SND.UNA and SND.NXT in that
+// state.
+func TestSynSentICMPErrorQuotedSequenceRange(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// offset is the quoted sequence number less the ISS.
+		offset    seqnum.Size
+		wantState tcp.EndpointState
+		wantDrops uint64
+	}{
+		{name: "before ISS", offset: ^seqnum.Size(0), wantState: tcp.StateSynSent, wantDrops: 1},
+		{name: "ISS", offset: 0, wantState: tcp.StateError, wantDrops: 0},
+		{name: "ISS+1", offset: 1, wantState: tcp.StateError, wantDrops: 0},
+		{name: "ISS+2", offset: 2, wantState: tcp.StateSynSent, wantDrops: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			c.Create(-1 /* epRcvBuf */)
+			if d := cmp.Diff(&tcpip.ErrConnectStarted{}, c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})); d != "" {
+				t.Fatalf("c.EP.Connect(...) mismatch (-want +got):\n%s", d)
+			}
+			syn := c.GetPacket()
+			defer syn.Release()
+			checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
+			synHdr := header.TCP(header.IPv4(syn.AsSlice()).Payload())
+			c.Port = synHdr.SourcePort()
+
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, seqnum.Value(synHdr.SequenceNumber()).Add(test.offset))
+			if got := tcp.EndpointState(c.EP.State()); got != test.wantState {
+				t.Errorf("got endpoint state %s, want %s", got, test.wantState)
+			}
+			checkOutOfWindowICMPErrors(t, c, test.wantDrops)
+		})
+	}
+}
+
+// listenForICMPTest makes c's endpoint listen on context.StackPort.
+func listenForICMPTest(t *testing.T, c *context.Context) {
+	t.Helper()
+	c.Create(-1 /* epRcvBuf */)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind failed: %s", err)
+	}
+	if err := c.EP.Listen(10); err != nil {
+		t.Fatalf("Listen failed: %s", err)
+	}
+	c.Port = context.StackPort
+}
+
+// sendSYN sends c's listener a SYN with sequence number seq and returns the
+// sequence number of the SYN-ACK that answers it.
+func sendSYN(t *testing.T, c *context.Context, seq seqnum.Value) seqnum.Value {
+	t.Helper()
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: context.StackPort,
+		Flags:   header.TCPFlagSyn,
+		SeqNum:  seq,
+		RcvWnd:  30000,
+	})
+	synAck := c.GetPacket()
+	defer synAck.Release()
+	checker.IPv4(t, synAck, checker.TCP(
+		checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck),
+		checker.TCPAckNum(uint32(seq.Add(1)))))
+	return seqnum.Value(header.TCP(header.IPv4(synAck.AsSlice()).Payload()).SequenceNumber())
+}
+
+// sendHandshakeACK sends c's listener the ACK of iss that completes the
+// handshake its peer started with sequence number peerSeq.
+func sendHandshakeACK(c *context.Context, peerSeq, iss seqnum.Value) {
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: context.StackPort,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  peerSeq.Add(1),
+		AckNum:  iss.Add(1),
+		RcvWnd:  30000,
+	})
+}
+
+// checkPassiveOpenAborted checks that c's listener resets the connection whose
+// peer started the handshake with sequence number peerSeq and was sent iss,
+// once the peer completes the handshake.
+func checkPassiveOpenAborted(t *testing.T, c *context.Context, peerSeq, iss seqnum.Value) {
+	t.Helper()
+	sendHandshakeACK(c, peerSeq, iss)
+	rst := c.GetPacket()
+	defer rst.Release()
+	checker.IPv4(t, rst, checker.TCP(
+		checker.TCPFlags(header.TCPFlagRst),
+		checker.TCPSeqNum(uint32(iss.Add(1)))))
+}
+
+// checkPassiveOpenAccepted checks that c's listener accepts the connection
+// whose peer started the handshake with sequence number peerSeq and was sent
+// iss, once the peer completes the handshake.
+func checkPassiveOpenAccepted(t *testing.T, c *context.Context, peerSeq, iss seqnum.Value) {
+	t.Helper()
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	c.WQ.EventRegister(&we)
+	defer c.WQ.EventUnregister(&we)
+	sendHandshakeACK(c, peerSeq, iss)
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection to be accepted")
+	}
+	ep, _, err := c.EP.Accept(nil)
+	if err != nil {
+		t.Fatalf("Accept failed: %s", err)
+	}
+	ep.Close()
+}
+
+// An ICMP error aborts a passive open in SYN-RCVD only when the sequence number
+// it quotes is the ISS, as tcp_req_err() requires.
+func TestSynRcvdICMPErrorQuotedSequenceRange(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// offset is the quoted sequence number less the ISS.
+		offset seqnum.Size
+		// checkOutcome checks what becomes of the passive open.
+		checkOutcome func(t *testing.T, c *context.Context, peerSeq, iss seqnum.Value)
+		wantDrops    uint64
+	}{
+		{name: "before ISS", offset: ^seqnum.Size(0), checkOutcome: checkPassiveOpenAccepted, wantDrops: 1},
+		{name: "ISS", offset: 0, checkOutcome: checkPassiveOpenAborted, wantDrops: 0},
+		{name: "ISS+1", offset: 1, checkOutcome: checkPassiveOpenAccepted, wantDrops: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			listenForICMPTest(t, c)
+			peerSeq := seqnum.Value(context.TestInitialSequenceNumber)
+			iss := sendSYN(t, c, peerSeq)
+
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, iss.Add(test.offset))
+			test.checkOutcome(t, c, peerSeq, iss)
+			checkOutOfWindowICMPErrors(t, c, test.wantDrops)
+		})
+	}
+}
+
+// A passive open that receives the ACK of an earlier SYN cookie takes the
+// cookie as its ISS, so an ICMP error must quote the cookie to abort it.
+func TestSynCookieAckICMPErrorQuotedSequenceRange(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		quoteCookie bool
+		// checkOutcome checks what becomes of the passive open.
+		checkOutcome func(t *testing.T, c *context.Context, peerSeq, iss seqnum.Value)
+		wantDrops    uint64
+	}{
+		{name: "cookie", quoteCookie: true, checkOutcome: checkPassiveOpenAborted, wantDrops: 0},
+		{name: "replaced ISS", quoteCookie: false, checkOutcome: checkPassiveOpenAccepted, wantDrops: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			listenForICMPTest(t, c)
+			setSynCookies := func(enabled tcpip.TCPAlwaysUseSynCookies) {
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &enabled); err != nil {
+					t.Fatalf("SetTransportProtocolOption(TCPAlwaysUseSynCookies(%t)): %s", enabled, err)
+				}
+			}
+			setSynCookies(true)
+			cookiePeerSeq := seqnum.Value(context.TestInitialSequenceNumber)
+			cookie := sendSYN(t, c, cookiePeerSeq)
+			setSynCookies(false)
+			// The second SYN starts a passive open whose receive window excludes
+			// the first SYN's sequence numbers.
+			peerSeq := cookiePeerSeq.Add(0x40000000)
+			iss := sendSYN(t, c, peerSeq)
+
+			// The cookie's ACK lies outside the receive window, so the passive open
+			// takes the cookie as its ISS and answers with an ACK of the window.
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  cookiePeerSeq.Add(1),
+				AckNum:  cookie.Add(1),
+				RcvWnd:  30000,
+			})
+			ack := c.GetPacket()
+			defer ack.Release()
+			checker.IPv4(t, ack, checker.TCP(
+				checker.TCPFlags(header.TCPFlagAck),
+				checker.TCPSeqNum(uint32(cookie.Add(1))),
+				checker.TCPAckNum(uint32(peerSeq.Add(1)))))
+
+			quoted := iss
+			if test.quoteCookie {
+				quoted = cookie
+			}
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quoted)
+			test.checkOutcome(t, c, peerSeq, cookie)
+			checkOutOfWindowICMPErrors(t, c, test.wantDrops)
+		})
+	}
+}
+
+// connectWithNothingSent connects c's endpoint by an active open that sends no
+// data and returns the endpoint's ISS.
+func connectWithNothingSent(t *testing.T, c *context.Context) seqnum.Value {
+	t.Helper()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	return c.IRS
+}
+
+// acceptWithNothingSent replaces c's endpoint with a connection that a listener
+// accepts with TCPAlwaysUseSynCookies set to synCookies, and returns the
+// connection's ISS.
+func acceptWithNothingSent(t *testing.T, c *context.Context, synCookies tcpip.TCPAlwaysUseSynCookies) seqnum.Value {
+	t.Helper()
+	listenForICMPTest(t, c)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &synCookies); err != nil {
+		t.Fatalf("SetTransportProtocolOption(TCPAlwaysUseSynCookies(%t)): %s", synCookies, err)
+	}
+	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+	c.WQ.EventRegister(&we)
+	defer c.WQ.EventUnregister(&we)
+	peerSeq := seqnum.Value(context.TestInitialSequenceNumber)
+	iss := sendSYN(t, c, peerSeq)
+	sendHandshakeACK(c, peerSeq, iss)
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the connection to be accepted")
+	}
+	ep, _, err := c.EP.Accept(nil)
+	if err != nil {
+		t.Fatalf("Accept failed: %s", err)
+	}
+	c.EP.Close()
+	c.EP = ep
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateEstablished; got != want {
+		t.Fatalf("got accepted endpoint state %s, want %s", got, want)
+	}
+	return iss
+}
+
+// acceptWithoutSynCookie replaces c's endpoint with a connection that a
+// listener accepts after holding it in SYN-RCVD, and returns its ISS.
+func acceptWithoutSynCookie(t *testing.T, c *context.Context) seqnum.Value {
+	return acceptWithNothingSent(t, c, false)
+}
+
+// acceptWithSynCookie replaces c's endpoint with a connection that a listener
+// accepts through a SYN cookie, and returns its ISS.
+func acceptWithSynCookie(t *testing.T, c *context.Context) seqnum.Value {
+	return acceptWithNothingSent(t, c, true)
+}
+
+// An ICMP error reaches a connection that has sent nothing since its handshake
+// only when it quotes ISS+1, which is both SND.UNA and SND.NXT, whichever way
+// the connection was opened.
+func TestICMPErrorQuotedSequenceRangeWithNothingSent(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// open sets c's endpoint to a connection that has sent nothing since its
+		// handshake and returns the connection's ISS.
+		open func(t *testing.T, c *context.Context) seqnum.Value
+		// offset is the quoted sequence number less the ISS.
+		offset    seqnum.Size
+		wantErr   tcpip.Error
+		wantDrops uint64
+	}{
+		{name: "active open ISS", open: connectWithNothingSent, offset: 0, wantErr: nil, wantDrops: 1},
+		{name: "active open ISS+1", open: connectWithNothingSent, offset: 1, wantErr: &tcpip.ErrHostUnreachable{}, wantDrops: 0},
+		{name: "active open ISS+2", open: connectWithNothingSent, offset: 2, wantErr: nil, wantDrops: 1},
+		{name: "passive open ISS", open: acceptWithoutSynCookie, offset: 0, wantErr: nil, wantDrops: 1},
+		{name: "passive open ISS+1", open: acceptWithoutSynCookie, offset: 1, wantErr: &tcpip.ErrHostUnreachable{}, wantDrops: 0},
+		{name: "passive open ISS+2", open: acceptWithoutSynCookie, offset: 2, wantErr: nil, wantDrops: 1},
+		{name: "SYN cookie ISS", open: acceptWithSynCookie, offset: 0, wantErr: nil, wantDrops: 1},
+		{name: "SYN cookie ISS+1", open: acceptWithSynCookie, offset: 1, wantErr: &tcpip.ErrHostUnreachable{}, wantDrops: 0},
+		{name: "SYN cookie ISS+2", open: acceptWithSynCookie, offset: 2, wantErr: nil, wantDrops: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			iss := test.open(t, c)
+
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, iss.Add(test.offset))
+			if d := cmp.Diff(test.wantErr, c.EP.LastError()); d != "" {
+				t.Errorf("c.EP.LastError() mismatch (-want +got):\n%s", d)
+			}
+			checkOutOfWindowICMPErrors(t, c, test.wantDrops)
+		})
+	}
+}
+
+// enterTimeWait connects c's endpoint, closes the connection in both
+// directions and returns the endpoint's SND.NXT once it is in TIME-WAIT.
+func enterTimeWait(t *testing.T, c *context.Context) seqnum.Value {
+	t.Helper()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	if err := c.EP.Shutdown(tcpip.ShutdownWrite); err != nil {
+		t.Fatalf("Shutdown failed: %s", err)
+	}
+	fin := c.GetPacket()
+	defer fin.Release()
+	checker.IPv4(t, fin, checker.TCP(
+		checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin),
+		checker.TCPSeqNum(uint32(c.IRS.Add(1)))))
+	peerSeq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck | header.TCPFlagFin,
+		SeqNum:  peerSeq,
+		AckNum:  c.IRS.Add(2),
+		RcvWnd:  30000,
+	})
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(
+		checker.TCPFlags(header.TCPFlagAck),
+		checker.TCPAckNum(uint32(peerSeq.Add(1)))))
+	deadline := time.Now().Add(5 * time.Second)
+	for tcp.EndpointState(c.EP.State()) != tcp.StateTimeWait {
+		if time.Now().After(deadline) {
+			t.Fatalf("got endpoint state %s, want %s", tcp.EndpointState(c.EP.State()), tcp.StateTimeWait)
+		}
+		runtime.Gosched()
+	}
+	// The peer has acknowledged the FIN, so SND.UNA and SND.NXT both follow it.
+	return c.IRS.Add(2)
+}
+
+// TCP ignores ICMP errors for listeners and for endpoints in TIME-WAIT, as
+// Linux delivers errors to neither.
+func TestICMPErrorIgnoredInState(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		// enter puts c's endpoint in the state under test and returns the
+		// sequence number for the error to quote.
+		enter     func(t *testing.T, c *context.Context) seqnum.Value
+		wantState tcp.EndpointState
+	}{
+		{
+			name: "LISTEN",
+			// A listener has sent nothing, so the error quotes zero.
+			enter: func(t *testing.T, c *context.Context) seqnum.Value {
+				listenForICMPTest(t, c)
+				return 0
+			},
+			wantState: tcp.StateListen,
+		},
+		{name: "TIME-WAIT", enter: enterTimeWait, wantState: tcp.StateTimeWait},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			seq := test.enter(t, c)
+
+			sendICMPQuotingSeq(c, header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, seq)
+			if err := c.EP.LastError(); err != nil {
+				t.Errorf("got c.EP.LastError() = %s, want nil", err)
+			}
+			if got := tcp.EndpointState(c.EP.State()); got != test.wantState {
+				t.Errorf("got endpoint state %s, want %s", got, test.wantState)
+			}
+			checkOutOfWindowICMPErrors(t, c, 0)
+		})
+	}
 }
 
 func TestConnectIncrementActiveConnection(t *testing.T) {

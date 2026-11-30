@@ -2331,6 +2331,11 @@ type TCPStats struct {
 	// dropped due to exceeding the maximum number of in-flight connection
 	// requests.
 	ForwardMaxInFlightDrop *StatCounter
+
+	// OutOfWindowICMPErrors is the number of ICMP errors dropped because the
+	// TCP header they quote carries a sequence number outside the endpoint's
+	// SND.UNA through SND.NXT.
+	OutOfWindowICMPErrors *StatCounter
 }
 
 // UDPStats collects UDP-specific stats.

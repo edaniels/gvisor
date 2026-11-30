@@ -17,6 +17,10 @@
 #ifdef __linux__
 #include <linux/capability.h>
 #include <linux/filter.h>
+#include <netinet/icmp6.h>
+#include <netinet/ip.h>
+#include <netinet/ip6.h>
+#include <netinet/ip_icmp.h>
 #include <sys/epoll.h>
 #include <sys/types.h>
 #endif  // __linux__
@@ -3043,6 +3047,427 @@ TEST_P(SimpleTcpSocketTest, SetUnsupportedPMTUDISC) {
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, SimpleTcpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));
+
+#ifdef __linux__
+// IcmpTarget is a TCP socket over loopback that ICMP errors are sent to.
+struct IcmpTarget {
+  FileDescriptor socket;
+  // peers holds the sockets, such as the listener and the other end of the
+  // connection, that keep socket in its TCP state.
+  std::vector<FileDescriptor> peers;
+  // local_addr is the address of socket and remote_addr the address of its
+  // peer.
+  sockaddr_storage local_addr;
+  sockaddr_storage remote_addr;
+  // snd_una is SND.UNA of socket, which an ICMP error may quote to reach it.
+  uint32_t snd_una;
+  // state is the TCP state, such as TCP_ESTABLISHED, that socket holds until an
+  // ICMP error reaches it.
+  int state;
+};
+
+// IcmpFamily holds the address family specific parts of an ICMP error test.
+struct IcmpFamily {
+  int family;
+  // tcp_offset returns the offset of the TCP header in a packet that a raw TCP
+  // socket of the family received.
+  size_t (*tcp_offset)(const char* packet);
+  // send_error sends the socket of target an ICMP network unreachable error
+  // that quotes a segment from the socket to its peer with sequence number seq.
+  PosixError (*send_error)(const IcmpTarget& target, uint32_t seq);
+};
+
+// Returns the offset of the TCP header in an IPv4 packet.
+size_t IPv4TcpOffset(const char* packet) {
+  struct iphdr ip;
+  memcpy(&ip, packet, sizeof(ip));
+  return ip.ihl * 4;
+}
+
+// Returns the offset of the TCP header in a packet that a raw IPv6 socket
+// received, which holds no IPv6 header.
+size_t IPv6TcpOffset(const char*) { return 0; }
+
+// kTcpQuoteSize is the number of TCP header bytes that an ICMP error quotes,
+// which hold the ports and the sequence number.
+constexpr size_t kTcpQuoteSize = 8;
+
+// Returns the quoted part of a TCP header from port src to port dst with
+// sequence number seq. The ports are in network byte order.
+std::array<char, kTcpQuoteSize> TcpQuote(uint16_t src, uint16_t dst,
+                                         uint32_t seq) {
+  struct tcphdr tcp = {};
+  tcp.source = src;
+  tcp.dest = dst;
+  tcp.seq = htonl(seq);
+  std::array<char, kTcpQuoteSize> quote = {};
+  memcpy(quote.data(), &tcp, quote.size());
+  return quote;
+}
+
+// Sends the socket of target an ICMPv4 network unreachable error that quotes a
+// segment from the socket to its peer with sequence number seq.
+PosixError SendNetUnreachableV4(const IcmpTarget& target, uint32_t seq) {
+  const auto* local = reinterpret_cast<const sockaddr_in*>(&target.local_addr);
+  const auto* remote =
+      reinterpret_cast<const sockaddr_in*>(&target.remote_addr);
+  struct iphdr ip = {};
+  ip.version = 4;
+  ip.ihl = sizeof(ip) / 4;
+  ip.tot_len = htons(sizeof(struct iphdr) + sizeof(struct tcphdr));
+  ip.ttl = 64;
+  ip.protocol = IPPROTO_TCP;
+  ip.saddr = local->sin_addr.s_addr;
+  ip.daddr = remote->sin_addr.s_addr;
+  ip.check = IPChecksum(ip);
+  const std::array<char, kTcpQuoteSize> tcp =
+      TcpQuote(local->sin_port, remote->sin_port, seq);
+  char quote[sizeof(ip) + kTcpQuoteSize];
+  memcpy(quote, &ip, sizeof(ip));
+  memcpy(quote + sizeof(ip), tcp.data(), tcp.size());
+
+  struct icmphdr icmp = {};
+  icmp.type = ICMP_DEST_UNREACH;
+  icmp.code = ICMP_NET_UNREACH;
+  icmp.checksum = ICMPChecksum(icmp, quote, sizeof(quote));
+  char packet[sizeof(icmp) + sizeof(quote)];
+  memcpy(packet, &icmp, sizeof(icmp));
+  memcpy(packet + sizeof(icmp), quote, sizeof(quote));
+
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor raw,
+                         Socket(AF_INET, SOCK_RAW, IPPROTO_ICMP));
+  sockaddr_in dst = *local;
+  dst.sin_port = 0;
+  RETURN_ERROR_IF_SYSCALL_FAIL(RetryEINTR(sendto)(
+      raw.get(), packet, sizeof(packet), 0, AsSockAddr(&dst), sizeof(dst)));
+  return NoError();
+}
+
+// Sends the socket of target an ICMPv6 no route error that quotes a segment
+// from the socket to its peer with sequence number seq.
+PosixError SendNetUnreachableV6(const IcmpTarget& target, uint32_t seq) {
+  const auto* local = reinterpret_cast<const sockaddr_in6*>(&target.local_addr);
+  const auto* remote =
+      reinterpret_cast<const sockaddr_in6*>(&target.remote_addr);
+  struct ip6_hdr ip = {};
+  ip.ip6_flow = htonl(6 << 28);
+  ip.ip6_plen = htons(sizeof(struct tcphdr));
+  ip.ip6_nxt = IPPROTO_TCP;
+  ip.ip6_hlim = 64;
+  ip.ip6_src = local->sin6_addr;
+  ip.ip6_dst = remote->sin6_addr;
+  const std::array<char, kTcpQuoteSize> tcp =
+      TcpQuote(local->sin6_port, remote->sin6_port, seq);
+
+  // The kernel fills in the checksum of a raw ICMPv6 socket's packets.
+  struct icmp6_hdr icmp = {};
+  icmp.icmp6_type = ICMP6_DST_UNREACH;
+  icmp.icmp6_code = ICMP6_DST_UNREACH_NOROUTE;
+  char packet[sizeof(icmp) + sizeof(ip) + kTcpQuoteSize];
+  memcpy(packet, &icmp, sizeof(icmp));
+  memcpy(packet + sizeof(icmp), &ip, sizeof(ip));
+  memcpy(packet + sizeof(icmp) + sizeof(ip), tcp.data(), tcp.size());
+
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor raw,
+                         Socket(AF_INET6, SOCK_RAW, IPPROTO_ICMPV6));
+  // A raw IPv6 socket reads a nonzero port as the protocol to send.
+  sockaddr_in6 dst = *local;
+  dst.sin6_port = 0;
+  RETURN_ERROR_IF_SYSCALL_FAIL(RetryEINTR(sendto)(
+      raw.get(), packet, sizeof(packet), 0, AsSockAddr(&dst), sizeof(dst)));
+  return NoError();
+}
+
+constexpr IcmpFamily kIcmpV4 = {AF_INET, IPv4TcpOffset, SendNetUnreachableV4};
+constexpr IcmpFamily kIcmpV6 = {AF_INET6, IPv6TcpOffset, SendNetUnreachableV6};
+
+// Returns the sequence number of the first segment from port src to port dst
+// whose SYN and ACK flags are syn_ack_flags, such as TH_SYN, that the raw TCP
+// socket sniffer of family f received. The ports are in network byte order.
+PosixErrorOr<uint32_t> ReadSegmentSequence(const IcmpFamily& f, int sniffer,
+                                           uint16_t src, uint16_t dst,
+                                           uint8_t syn_ack_flags) {
+  char packet[512];
+  for (;;) {
+    struct pollfd pfd = {.fd = sniffer, .events = POLLIN};
+    const int ready = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
+    if (ready != 1) {
+      return PosixError(ready < 0 ? errno : ETIMEDOUT,
+                        "no segment with the wanted flags");
+    }
+    const ssize_t n = RetryEINTR(recv)(sniffer, packet, sizeof(packet), 0);
+    if (n < 0) {
+      return PosixError(errno, "recv");
+    }
+    const size_t offset = f.tcp_offset(packet);
+    struct tcphdr tcp;
+    if (static_cast<size_t>(n) < offset + sizeof(tcp)) {
+      continue;
+    }
+    memcpy(&tcp, packet + offset, sizeof(tcp));
+    const uint8_t flags = (tcp.syn ? TH_SYN : 0) | (tcp.ack ? TH_ACK : 0);
+    if (tcp.source == src && tcp.dest == dst && flags == syn_ack_flags) {
+      return ntohl(tcp.seq);
+    }
+  }
+}
+
+// Binds fd to loopback, listens with backlog and returns the bound address.
+PosixErrorOr<sockaddr_storage> ListenOnLoopback(int fd, int family,
+                                                int backlog) {
+  sockaddr_storage addr = InetLoopbackAddr(family);
+  socklen_t len = sizeof(addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(bind(fd, AsSockAddr(&addr), len));
+  RETURN_ERROR_IF_SYSCALL_FAIL(listen(fd, backlog));
+  RETURN_ERROR_IF_SYSCALL_FAIL(getsockname(fd, AsSockAddr(&addr), &len));
+  return addr;
+}
+
+// Returns the address that fd is bound to.
+PosixErrorOr<sockaddr_storage> LocalAddr(int fd) {
+  sockaddr_storage addr;
+  socklen_t len = sizeof(addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(getsockname(fd, AsSockAddr(&addr), &len));
+  return addr;
+}
+
+// Returns the ISN of the socket of target, read from the first segment whose
+// SYN and ACK flags are syn_ack_flags that the raw TCP socket sniffer of family
+// f received from it.
+PosixErrorOr<uint32_t> ReadIsn(const IcmpFamily& f, int sniffer,
+                               const IcmpTarget& target,
+                               uint8_t syn_ack_flags) {
+  ASSIGN_OR_RETURN_ERRNO(uint16_t src, AddrPort(f.family, target.local_addr));
+  ASSIGN_OR_RETURN_ERRNO(uint16_t dst, AddrPort(f.family, target.remote_addr));
+  return ReadSegmentSequence(f, sniffer, src, dst, syn_ack_flags);
+}
+
+// Returns the TCP state of fd, such as TCP_ESTABLISHED.
+PosixErrorOr<int> TcpState(int fd) {
+  struct tcp_info info = {};
+  socklen_t len = sizeof(info);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len));
+  return info.tcpi_state;
+}
+
+// Returns an IcmpTarget whose socket is the connecting end of an established
+// connection that has sent no data.
+PosixErrorOr<IcmpTarget> NewEstablishedTarget(const IcmpFamily& f) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor sniffer,
+                         Socket(f.family, SOCK_RAW, IPPROTO_TCP));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor listener,
+                         Socket(f.family, SOCK_STREAM, IPPROTO_TCP));
+  IcmpTarget target;
+  ASSIGN_OR_RETURN_ERRNO(target.remote_addr,
+                         ListenOnLoopback(listener.get(), f.family, 1));
+  ASSIGN_OR_RETURN_ERRNO(target.socket,
+                         Socket(f.family, SOCK_STREAM, IPPROTO_TCP));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(connect)(target.socket.get(), AsSockAddr(&target.remote_addr),
+                          sizeof(target.remote_addr)));
+  ASSIGN_OR_RETURN_ERRNO(target.local_addr, LocalAddr(target.socket.get()));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor accepted,
+                         Accept(listener.get(), nullptr, nullptr));
+  ASSIGN_OR_RETURN_ERRNO(uint32_t isn,
+                         ReadIsn(f, sniffer.get(), target, TH_SYN));
+  // The socket's segments after its SYN carry ISN+1, which is both SND.UNA
+  // and SND.NXT while no data is in flight.
+  target.snd_una = isn + 1;
+  target.state = TCP_ESTABLISHED;
+  target.peers.push_back(std::move(listener));
+  target.peers.push_back(std::move(accepted));
+  return target;
+}
+
+// Returns an IcmpTarget whose socket is the accepted end of an established
+// connection that has sent no data.
+PosixErrorOr<IcmpTarget> NewAcceptedTarget(const IcmpFamily& f) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor sniffer,
+                         Socket(f.family, SOCK_RAW, IPPROTO_TCP));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor listener,
+                         Socket(f.family, SOCK_STREAM, IPPROTO_TCP));
+  ASSIGN_OR_RETURN_ERRNO(sockaddr_storage listen_addr,
+                         ListenOnLoopback(listener.get(), f.family, 1));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor connecting,
+                         Socket(f.family, SOCK_STREAM, IPPROTO_TCP));
+  RETURN_ERROR_IF_SYSCALL_FAIL(RetryEINTR(connect)(
+      connecting.get(), AsSockAddr(&listen_addr), sizeof(listen_addr)));
+  IcmpTarget target;
+  ASSIGN_OR_RETURN_ERRNO(target.remote_addr, LocalAddr(connecting.get()));
+  ASSIGN_OR_RETURN_ERRNO(target.socket,
+                         Accept(listener.get(), nullptr, nullptr));
+  ASSIGN_OR_RETURN_ERRNO(target.local_addr, LocalAddr(target.socket.get()));
+  ASSIGN_OR_RETURN_ERRNO(uint32_t isn,
+                         ReadIsn(f, sniffer.get(), target, TH_SYN | TH_ACK));
+  // The socket's segments after its SYN-ACK carry ISN+1, which is both SND.UNA
+  // and SND.NXT while no data is in flight.
+  target.snd_una = isn + 1;
+  target.state = TCP_ESTABLISHED;
+  target.peers.push_back(std::move(listener));
+  target.peers.push_back(std::move(connecting));
+  return target;
+}
+
+// Returns an IcmpTarget whose socket waits in SYN-SENT on a listener with a
+// full accept queue.
+PosixErrorOr<IcmpTarget> NewConnectingTarget(const IcmpFamily& f) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor sniffer,
+                         Socket(f.family, SOCK_RAW, IPPROTO_TCP));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor listener,
+                         Socket(f.family, SOCK_STREAM, IPPROTO_TCP));
+  IcmpTarget target;
+  // A zero backlog holds one connection in the accept queue, so the listener
+  // drops the socket's SYN once the filler connection takes it.
+  ASSIGN_OR_RETURN_ERRNO(target.remote_addr,
+                         ListenOnLoopback(listener.get(), f.family, 0));
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor filler,
+                         Socket(f.family, SOCK_STREAM, IPPROTO_TCP));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(connect)(filler.get(), AsSockAddr(&target.remote_addr),
+                          sizeof(target.remote_addr)));
+  // Wait for the filler connection to reach the accept queue.
+  struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
+  const int ready = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
+  if (ready != 1) {
+    return PosixError(ready < 0 ? errno : ETIMEDOUT,
+                      "filler connection not queued");
+  }
+  ASSIGN_OR_RETURN_ERRNO(
+      target.socket,
+      Socket(f.family, SOCK_STREAM | SOCK_NONBLOCK, IPPROTO_TCP));
+  const int ret =
+      RetryEINTR(connect)(target.socket.get(), AsSockAddr(&target.remote_addr),
+                          sizeof(target.remote_addr));
+  if (ret == 0) {
+    return PosixError(EISCONN, "connect succeeded on a full accept queue");
+  }
+  if (errno != EINPROGRESS) {
+    return PosixError(errno, "connect");
+  }
+  ASSIGN_OR_RETURN_ERRNO(target.local_addr, LocalAddr(target.socket.get()));
+  // The SYN carries the ISN, which is SND.UNA in SYN-SENT.
+  ASSIGN_OR_RETURN_ERRNO(target.snd_una,
+                         ReadIsn(f, sniffer.get(), target, TH_SYN));
+  target.state = TCP_SYN_SENT;
+  ASSIGN_OR_RETURN_ERRNO(int state, TcpState(target.socket.get()));
+  if (state != target.state) {
+    return PosixError(EISCONN, absl::StrCat("socket left SYN-SENT for state ",
+                                            state, " on a full accept queue"));
+  }
+  target.peers.push_back(std::move(listener));
+  target.peers.push_back(std::move(filler));
+  return target;
+}
+
+// Returns the first nonzero SO_ERROR of fd, waiting up to kTimeoutMillis for
+// one.
+PosixErrorOr<int> WaitForSocketError(int fd) {
+  const absl::Time deadline = absl::Now() + absl::Milliseconds(kTimeoutMillis);
+  for (;;) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len));
+    if (err != 0) {
+      return err;
+    }
+    if (absl::Now() > deadline) {
+      return PosixError(ETIMEDOUT, "no socket error");
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+}
+
+struct IcmpSeqCase {
+  const char* name;
+  const IcmpFamily* family;
+  PosixErrorOr<IcmpTarget> (*new_target)(const IcmpFamily& f);
+  // full_accept_queue is whether new_target relies on a listener whose accept
+  // queue is full to hold its socket in SYN-SENT.
+  bool full_accept_queue;
+};
+
+const IcmpSeqCase kIcmpSeqCases[] = {
+    {"IPv4 established", &kIcmpV4, NewEstablishedTarget, false},
+    {"IPv4 accepted", &kIcmpV4, NewAcceptedTarget, false},
+    {"IPv4 connecting", &kIcmpV4, NewConnectingTarget, true},
+    {"IPv6 established", &kIcmpV6, NewEstablishedTarget, false},
+    {"IPv6 accepted", &kIcmpV6, NewAcceptedTarget, false},
+    {"IPv6 connecting", &kIcmpV6, NewConnectingTarget, true},
+};
+
+// Returns the cases of kIcmpSeqCases that the network stack under test can set
+// up. Hostinet gives the host listener a backlog one larger than the one
+// passed to listen(2), so the host completes the connecting socket's handshake
+// instead of holding it in SYN-SENT behind a full accept queue.
+std::vector<IcmpSeqCase> SupportedIcmpSeqCases() {
+  std::vector<IcmpSeqCase> cases;
+  for (const IcmpSeqCase& tc : kIcmpSeqCases) {
+    if (!tc.full_accept_queue || !IsRunningWithHostinet()) {
+      cases.push_back(tc);
+    }
+  }
+  return cases;
+}
+
+// An ICMP error that quotes SND.UNA sets SO_ERROR.
+TEST(TcpIcmpSequenceTest, InWindowErrorSetsSocketError) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  for (const IcmpSeqCase& tc : SupportedIcmpSeqCases()) {
+    SCOPED_TRACE(tc.name);
+    IcmpTarget target = ASSERT_NO_ERRNO_AND_VALUE(tc.new_target(*tc.family));
+    ASSERT_NO_ERRNO(tc.family->send_error(target, target.snd_una));
+    const int err =
+        ASSERT_NO_ERRNO_AND_VALUE(WaitForSocketError(target.socket.get()));
+    EXPECT_EQ(err, ENETUNREACH);
+  }
+}
+
+// An ICMP error that quotes a sequence number outside SND.UNA to SND.NXT
+// leaves SO_ERROR unset and the connection or connection attempt intact, as
+// tcp_v4_err() and tcp_v6_err() drop it.
+TEST(TcpIcmpSequenceTest, OutOfWindowErrorIsIgnored) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_RAW)));
+  // Each quote is SND.UNA plus offset. SND.NXT is at most SND.UNA+1, since no
+  // socket under test has sent data.
+  const struct {
+    const char* name;
+    uint32_t offset;
+  } kQuotes[] = {
+      {"SND.UNA-1", UINT32_MAX},
+      {"far past SND.NXT", 0x40000000},
+  };
+  for (const IcmpSeqCase& tc : SupportedIcmpSeqCases()) {
+    for (const auto& quote : kQuotes) {
+      SCOPED_TRACE(absl::StrCat(tc.name, " quoting ", quote.name));
+      IcmpTarget target = ASSERT_NO_ERRNO_AND_VALUE(tc.new_target(*tc.family));
+      ASSERT_NO_ERRNO(
+          tc.family->send_error(target, target.snd_una + quote.offset));
+
+      // Wait for an in-window error on another connection, which the stack
+      // handles after the out-of-window one.
+      IcmpTarget barrier =
+          ASSERT_NO_ERRNO_AND_VALUE(NewEstablishedTarget(*tc.family));
+      ASSERT_NO_ERRNO(tc.family->send_error(barrier, barrier.snd_una));
+      ASSERT_NO_ERRNO(WaitForSocketError(barrier.socket.get()));
+
+      struct pollfd pfd = {.fd = target.socket.get()};
+      ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceeds());
+      EXPECT_EQ(pfd.revents & (POLLERR | POLLHUP), 0)
+          << "revents " << pfd.revents;
+      int err = 0;
+      socklen_t len = sizeof(err);
+      ASSERT_THAT(
+          getsockopt(target.socket.get(), SOL_SOCKET, SO_ERROR, &err, &len),
+          SyscallSucceeds());
+      EXPECT_EQ(err, 0);
+      EXPECT_THAT(TcpState(target.socket.get()),
+                  IsPosixErrorOkAndHolds(target.state));
+    }
+  }
+}
+#endif  // __linux__
 
 }  // namespace
 

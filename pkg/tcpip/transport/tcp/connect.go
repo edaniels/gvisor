@@ -218,6 +218,9 @@ func (h *handshake) resetState() {
 	h.ackNum = 0
 	h.mss = 0
 	h.iss = generateSecureISN(h.ep.TransportEndpointInfo.ID, h.ep.stack.Clock(), h.ep.protocol.seqnumSecret)
+	// An ICMP error in SYN-SENT may quote SND.UNA, which is the ISS, through
+	// SND.NXT.
+	storeICMPSeqRange(&h.ep.icmpSeqRange, h.iss, h.iss+1)
 }
 
 // generateSecureISN generates a secure Initial Sequence number based on the
@@ -269,6 +272,9 @@ func (h *handshake) resetToSynRcvd(iss seqnum.Value, irs seqnum.Value, opts head
 	h.state = handshakeSynRcvd
 	h.flags = header.TCPFlagSyn | header.TCPFlagAck
 	h.iss = iss
+	// An ICMP error for a passive open must quote the ISS, as tcp_req_err()
+	// requires.
+	storeICMPSeqRange(&h.ep.icmpSeqRange, iss, iss)
 	h.ackNum = irs + 1
 	h.mss = opts.MSS
 	h.sndWndScale = opts.WS
@@ -419,6 +425,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 		// This is a cookie that snuck its way in after we stopped using them.
 		h.mss = mssTable[data]
 		h.iss = iss
+		storeICMPSeqRange(&h.ep.icmpSeqRange, iss, iss)
 	}
 
 	// RFC 793, Section 3.9, page 69, states that in the SYN-RCVD state, a

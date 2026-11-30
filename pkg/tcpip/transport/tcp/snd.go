@@ -309,6 +309,7 @@ func initSender(ep *Endpoint, iss, irs seqnum.Value, sndWnd seqnum.Size, mss uin
 			set: make(map[*segment]struct{}),
 		},
 	}
+	storeICMPSeqRange(&ep.icmpSeqRange, ep.snd.SndUna, ep.snd.SndNxt)
 
 	if ep.snd.gso {
 		ep.snd.ep.gso.MSS = uint16(maxPayloadSize)
@@ -1041,6 +1042,7 @@ func (s *sender) maybeSendSegment(seg *segment, limit int, end seqnum.Value) (se
 	// retransmitting some previously sent data).
 	if s.SndNxt.LessThan(segEnd) {
 		s.SndNxt = segEnd
+		storeICMPSeqRange(&s.ep.icmpSeqRange, s.SndUna, s.SndNxt)
 		if seg.payloadSize()%s.MaxPayloadSize != 0 {
 			s.smallSegmentEnd = segEnd
 		}
@@ -1710,6 +1712,7 @@ func (s *sender) handleRcvdSegment(rcvdSeg *segment) {
 		// Remove all acknowledged data from the write list.
 		acked := s.SndUna.Size(ack)
 		s.SndUna = ack
+		storeICMPSeqRange(&s.ep.icmpSeqRange, s.SndUna, s.SndNxt)
 		ackLeft := acked
 		originalOutstanding := s.Outstanding
 		for ackLeft > 0 {
