@@ -140,6 +140,14 @@ func removeShardAndXMLEnvVars(env []string, tc *gtest.TestCase) []string {
 	return env
 }
 
+// removeGLIBCTunables removes GLIBC_TUNABLES from env. The race config sets it
+// for every test so that stubs forked by platforms in the test process start
+// without an rseq area, and syscall tests run without it so that glibc behaves
+// as it does in other configs.
+func removeGLIBCTunables(env []string) []string {
+	return filterEnv(env, []string{"GLIBC_TUNABLES"})
+}
+
 // addHostKernelVersionEnv adds the GVISOR_HOST_KERNEL_VERSION environment variable to env.
 func addHostKernelVersionEnv(env []string) []string {
 	if hostVer, err := hostos.KernelVersion(); err == nil {
@@ -176,6 +184,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 		env = append(env, newEnvVar)
 	}
 	env = removeShardAndXMLEnvVars(env, tc)
+	env = removeGLIBCTunables(env)
 	env = addHostKernelVersionEnv(env)
 
 	if *addHostUDS {
@@ -1064,7 +1073,7 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 		fuseVar     = "GVISOR_FUSE_TEST"
 		saveVar     = "GVISOR_SAVE_TEST"
 	)
-	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
+	env := append(removeGLIBCTunables(os.Environ()), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
 	env = addHostKernelVersionEnv(env)
 	if *platformSupport != "" {
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))

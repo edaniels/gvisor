@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/bpf"
 	"gvisor.dev/gvisor/pkg/hosttid"
 	"gvisor.dev/gvisor/pkg/log"
@@ -65,7 +66,14 @@ func createStub() (*thread, error) {
 	//
 	// In addition, we set the PTRACE_O_TRACEEXIT option to log more
 	// information about a stub process when it receives a fatal signal.
-	return attachedThread(uintptr(unix.SIGKILL)|unix.CLONE_FILES, defaultAction)
+	t, err := attachedThread(uintptr(unix.SIGKILL)|unix.CLONE_FILES, defaultAction)
+	if err != nil {
+		return nil, err
+	}
+	if err := t.unregisterRSeq(); err != nil {
+		return nil, err
+	}
+	return t, nil
 }
 
 // attachedThread returns a new attached thread.
@@ -164,7 +172,40 @@ func forkStub(flags uintptr, instrs []bpf.Instruction) (*thread, error) {
 	panic("unreachable")
 }
 
+// unregisterRSeq unregisters the rseq area that a stub forked by the sentry
+// inherited from the forking thread, so that the kernel does not raise SIGSEGV
+// in the stub when it updates the area after the stub unmaps it. Glibc
+// registers an area for every thread in a process that links with cgo.
+//
+// It does nothing on kernels that lack PTRACE_GET_RSEQ_CONFIGURATION.
+//
+// The runtime OS thread must be locked and own t, and t.initRegs must be set.
+func (t *thread) unregisterRSeq() error {
+	var conf linux.PtraceRSeqConfiguration
+	if err := t.getRSeqConfiguration(&conf); err != nil {
+		if err == unix.EIO {
+			return nil
+		}
+		return fmt.Errorf("ptrace get rseq configuration failed: %w", err)
+	}
+	if conf.RSeqABIPointer == 0 {
+		return nil
+	}
+	if _, err := t.syscallIgnoreInterrupt(
+		&t.initRegs,
+		unix.SYS_RSEQ,
+		arch.SyscallArgument{Value: uintptr(conf.RSeqABIPointer)},
+		arch.SyscallArgument{Value: uintptr(conf.RSeqABISize)},
+		arch.SyscallArgument{Value: linux.RSEQ_FLAG_UNREGISTER},
+		arch.SyscallArgument{Value: uintptr(conf.Signature)}); err != nil {
+		return fmt.Errorf("unregistering stub rseq area %#x: %w", conf.RSeqABIPointer, err)
+	}
+	return nil
+}
+
 // createStub creates a stub processes as a child of an existing subprocesses.
+// The child inherits no rseq area, since the thread that forks it is a thread
+// of the existing subprocess and the kernel clears the area of a new thread.
 //
 // Precondition: the runtime OS thread must be locked.
 func (s *subprocess) createStub() (*thread, error) {
@@ -225,6 +266,7 @@ func (s *subprocess) createStub() (*thread, error) {
 		cpu:  ^uint32(0),
 	}
 	childT.attach()
+	childT.grabInitRegs()
 
 	return childT, nil
 }

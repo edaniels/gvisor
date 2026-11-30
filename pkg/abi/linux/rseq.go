@@ -134,3 +134,24 @@ const (
 	// OffsetOfRSeqCriticalSection is the offset of RSeqCriticalSection in RSeq.
 	OffsetOfRSeqCriticalSection = 8
 )
+
+// PtraceRSeqConfiguration is the rseq registration of a thread, as returned by
+// PTRACE_GET_RSEQ_CONFIGURATION. It is equivalent to struct
+// ptrace_rseq_configuration, defined in include/uapi/linux/ptrace.h.
+type PtraceRSeqConfiguration struct {
+	_ structs.HostLayout
+	// RSeqABIPointer is the address of the registered RSeq, or 0 if the
+	// thread has none.
+	RSeqABIPointer uint64
+
+	// RSeqABISize is the length passed to rseq(2) at registration.
+	RSeqABISize uint32
+
+	// Signature is the abort signature passed to rseq(2) at registration.
+	Signature uint32
+
+	// Flags is always zero.
+	Flags uint32
+
+	_ uint32
+}

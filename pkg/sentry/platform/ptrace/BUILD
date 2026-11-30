@@ -62,7 +62,17 @@ go_library(
 go_test(
     name = "ptrace_test",
     size = "small",
-    srcs = ["stubfilter_test.go"],
+    srcs = [
+        "stubfilter_test.go",
+        "subprocess_unsafe_test.go",
+    ],
     embed = [":ptrace"],
-    deps = ["//pkg/sentry/platform/ptrace/stubfilter"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/bpf",
+        "//pkg/seccomp",
+        "//pkg/sentry/arch",
+        "//pkg/sentry/platform/ptrace/stubfilter",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

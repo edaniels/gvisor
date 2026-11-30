@@ -22,6 +22,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 )
@@ -79,6 +80,13 @@ func Program(defaultAction seccomp.Action) *seccomp.Program {
 				// Injected to support the address space operations.
 				unix.SYS_MMAP:   seccomp.MatchAll{},
 				unix.SYS_MUNMAP: seccomp.MatchAll{},
+
+				// Injected to drop the rseq area inherited from the sentry.
+				unix.SYS_RSEQ: seccomp.PerArg{
+					seccomp.AnyValue{},
+					seccomp.AnyValue{},
+					seccomp.EqualTo(linux.RSEQ_FLAG_UNREGISTER),
+				},
 			}),
 			Action: seccomp.Allow,
 		}}

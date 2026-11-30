@@ -115,6 +115,24 @@ func (t *thread) getSignalInfo(si *linux.SignalInfo) error {
 	return nil
 }
 
+// getRSeqConfiguration retrieves the rseq registration of the thread.
+//
+// It returns EIO if the kernel lacks PTRACE_GET_RSEQ_CONFIGURATION, which
+// Linux added in 5.13.
+func (t *thread) getRSeqConfiguration(conf *linux.PtraceRSeqConfiguration) error {
+	_, _, errno := unix.RawSyscall6(
+		unix.SYS_PTRACE,
+		unix.PTRACE_GET_RSEQ_CONFIGURATION,
+		uintptr(t.tid),
+		unsafe.Sizeof(*conf),
+		uintptr(unsafe.Pointer(conf)),
+		0, 0)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
 // clone creates a new thread from this one.
 //
 // The returned thread will be stopped and available for any system thread to

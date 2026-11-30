@@ -162,7 +162,8 @@ type subprocess struct {
 //
 // This will either be a newly created subprocess, or one from the global pool.
 // The create function will be called in the latter case, which is guaranteed
-// to happen with the runtime thread locked.
+// to happen with the runtime thread locked. The create function returns an
+// attached thread whose initRegs are set.
 func newSubprocess(create func() (*thread, error)) (*subprocess, error) {
 	// See Release.
 	globalPool.mu.Lock()
@@ -190,7 +191,6 @@ func newSubprocess(create func() (*thread, error)) (*subprocess, error) {
 			errChan <- err
 			return
 		}
-		firstThread.grabInitRegs()
 
 		// Ready to handle requests.
 		errChan <- nil
@@ -467,6 +467,7 @@ func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
 		} else {
 			// Some other signal caused a thread stop; ignore.
 			if sig != unix.SIGSTOP && sig != unix.SIGCHLD {
+				t.panicOnFault(sig)
 				log.Warningf("The thread %d:%d has been interrupted by %d", t.tgid, t.tid, sig)
 			}
 			continue
@@ -479,6 +480,45 @@ func (t *thread) syscall(regs *arch.Registers) (uintptr, error) {
 	}
 
 	return syscallReturnValue(regs)
+}
+
+// panicOnFault panics with the thread's registers if the kernel raised sig
+// because the thread faulted. syscall resumes the thread without delivering
+// sig, so the thread would fault again at the same instruction forever.
+//
+// It returns if the signal information cannot be read, as when the thread was
+// killed in the stop, so that syscall handles the dead thread as it handles
+// any other.
+func (t *thread) panicOnFault(sig unix.Signal) {
+	if !isFaultSignal(sig) {
+		return
+	}
+	var info linux.SignalInfo
+	if err := t.getSignalInfo(&info); err != nil {
+		return
+	}
+	if !isFault(sig, info.Code) {
+		return
+	}
+	t.dumpAndPanic(fmt.Sprintf("stub thread %d:%d faulted during an injected syscall: signal %d, code %d, addr %#x", t.tgid, t.tid, sig, info.Code, info.Addr()))
+}
+
+// isFaultSignal returns true if sig is a signal that the kernel raises when a
+// thread faults.
+func isFaultSignal(sig unix.Signal) bool {
+	return sig == unix.SIGSEGV || sig == unix.SIGBUS || sig == unix.SIGILL
+}
+
+// isFault returns true if the kernel raised sig, with the given signal code,
+// because the thread faulted.
+func isFault(sig unix.Signal, code int32) bool {
+	if !isFaultSignal(sig) {
+		return false
+	}
+	// Processes send signals with a code of zero or less. The kernel sends
+	// SIGBUS with BUS_MCEERR_AO to report a memory error in a page that the
+	// thread has not accessed.
+	return code > 0 && !(sig == unix.SIGBUS && code == linux.BUS_MCEERR_AO)
 }
 
 // syscallIgnoreInterrupt ignores interrupts on the system call thread and

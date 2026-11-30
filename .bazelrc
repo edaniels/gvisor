@@ -40,6 +40,12 @@ build --stamp --workspace_status_command tools/workspace_status.sh
 
 build:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 test:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
+# Race builds link glibc, which registers an rseq area for every thread, and
+# stub processes inherit it. The ptrace platform drops the area only on Linux
+# 5.13 and later and systrap never drops it, so race tests start without one,
+# as runsc does for a sentry linked with cgo. The syscall test runner removes
+# it from the environment of the tests it runs.
+test:race --test_env=GLIBC_TUNABLES=glibc.pthread.rseq=0
 
 # Build with the runtime lock-order checker (the "lockdep" go build tag).
 build:lockdep --define=lockdep=true
