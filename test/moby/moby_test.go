@@ -67,8 +67,12 @@ func TestMain(m *testing.M) {
 	proctorSettings := lib.ProctorSettings{
 		Runner: "test/moby/runner",
 		// Docker in Docker requires privileged mode.
-		Privileged:        !isGVisor,
-		CapAdd:            mobyutil.DockerInGvisorCapabilities(),
+		Privileged: !isGVisor,
+		CapAdd:     mobyutil.DockerInGvisorCapabilities(),
+		// Docker in gVisor runs without a seccomp profile, since gVisor
+		// applies the container's profile and Docker's default profile
+		// denies the keyctl call that runc makes to start each container.
+		SecurityOpts:      []string{"seccomp=unconfined"},
 		PerTestTimeout:    5 * time.Minute,
 		RunsPerTest:       1,
 		FlakyIsError:      true,

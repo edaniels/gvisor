@@ -77,6 +77,10 @@ const (
 	quiesceSamples  = 4
 	quiesceMaxCPU   = 0.005
 	quiesceTimeout  = 60 * time.Second
+
+	// runtimeDetectTimeout bounds how long the benchmark waits to learn
+	// whether the runtime is gVisor, which may take a probe container.
+	runtimeDetectTimeout = 30 * time.Second
 )
 
 // BenchmarkCheckpointFile reports various benchmark metrics about a
@@ -98,7 +102,9 @@ func BenchmarkCheckpointFile(b *testing.B) {
 		if !testutil.IsCheckpointSupported() {
 			b.Skip("Checkpoint is not supported on this runtime.")
 		}
-		gvisor, err := dockerutil.IsGVisorRuntime(ctx)
+		detectCtx, cancelDetect := context.WithTimeout(ctx, runtimeDetectTimeout)
+		gvisor, err := dockerutil.IsGVisorRuntime(detectCtx)
+		cancelDetect()
 		if err != nil {
 			b.Fatalf("failed to check runtime: %v", err)
 		}

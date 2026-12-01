@@ -182,8 +182,17 @@ func RuntimeArgs() ([]string, error) {
 	return args, nil
 }
 
+// gVisorBootLine matches the first line of gVisor's kernel log as dmesg prints
+// it. A line logged on a host after boot never has the 0.000000 timestamp.
+var gVisorBootLine = regexp.MustCompile(`^\[\s*0\.000000\] Starting gVisor\.\.\.$`)
+
 // IsGVisorRuntime returns whether the default container runtime used by
-// `dockerutil` is gVisor-based or not.
+// `dockerutil` is gVisor-based or not. The runtime named runc is not, and a
+// runtime whose name contains runsc is. Any other runtime is gVisor if the
+// binary that the Docker configuration gives it reports a runsc version.
+// Otherwise, as when there is no binary path or the binary does not run or
+// reports another version, it is gVisor if a container's kernel log starts
+// with gVisor's boot line.
 func IsGVisorRuntime(ctx context.Context) (bool, error) {
 	if *runtime == "runc" {
 		return false, nil
@@ -191,15 +200,63 @@ func IsGVisorRuntime(ctx context.Context) (bool, error) {
 	if strings.Contains(*runtime, "runsc") {
 		return true, nil
 	}
+	if path, err := RuntimePath(); err == nil && isRunscBinary(ctx, path) {
+		return true, nil
+	}
+	return isGVisorKernel(ctx)
+}
+
+// isRunscBinary returns whether the runtime binary at path runs and prints a
+// line that starts with "runsc version " for --version. It stops waiting for
+// the output a second after the binary exits or ctx is done, even if a child
+// process of the binary keeps the output open.
+func isRunscBinary(ctx context.Context, path string) bool {
+	cmd := exec.CommandContext(ctx, path, "--version")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		if strings.HasPrefix(line, "runsc version ") {
+			return true
+		}
+	}
+	return false
+}
+
+// isGVisorKernel returns whether a container of the default runtime runs on
+// gVisor's kernel. The container reads its kernel log without a seccomp
+// profile, since gVisor applies the container's seccomp profile and Docker's
+// default profile denies syslog.
+func isGVisorKernel(ctx context.Context) (bool, error) {
 	logger := testutil.DefaultLogger("is-gvisor-runtime")
-	output, err := MakeContainer(ctx, logger).Run(ctx, RunOpts{Image: "basic/alpine"}, "dmesg")
+	c := MakeContainer(ctx, logger)
+	// Remove the container with a context of its own, so that it is removed
+	// even after ctx is done.
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		c.CleanUp(cleanupCtx)
+	}()
+	output, err := c.Run(ctx, RunOpts{
+		Image:        "basic/alpine",
+		SecurityOpts: []string{"seccomp=unconfined"},
+	}, "dmesg")
 	if err != nil {
 		if strings.Contains(output, "dmesg: klogctl: Operation not permitted") {
 			return false, nil
 		}
 		return false, fmt.Errorf("failed to run dmesg: %v (output: %q)", err, output)
 	}
-	return strings.Contains(output, "gVisor"), nil
+	return startsWithGVisorBootLine(output), nil
+}
+
+// startsWithGVisorBootLine returns whether kernelLog, as printed by dmesg,
+// starts with gVisor's boot line.
+func startsWithGVisorBootLine(kernelLog string) bool {
+	firstLine, _, _ := strings.Cut(kernelLog, "\n")
+	return gVisorBootLine.MatchString(firstLine)
 }
 
 // IsPGO returns true if the test is a PGO benchmark run.

@@ -46,6 +46,13 @@ go_library(
 )
 
 go_test(
+    name = "dockerutil_test",
+    size = "small",
+    srcs = ["dockerutil_test.go"],
+    embed = [":dockerutil"],
+)
+
+go_test(
     name = "exec_test",
     size = "small",
     srcs = ["exec_test.go"],

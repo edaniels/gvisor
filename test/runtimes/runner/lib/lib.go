@@ -43,6 +43,8 @@ type ProctorSettings struct {
 	Privileged bool
 	// CapAdd is the list of capabilities to add to the container.
 	CapAdd []string
+	// SecurityOpts are the security options to set on the container.
+	SecurityOpts []string
 	// PerTestTimeout is the timeout for each individual test.
 	PerTestTimeout time.Duration
 	// RunsPerTest is the number of times to run each test.
@@ -146,9 +148,10 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 
 	// Start the container.
 	opts := dockerutil.RunOpts{
-		Image:      image,
-		Privileged: proctorSettings.Privileged,
-		CapAdd:     proctorSettings.CapAdd,
+		Image:        image,
+		Privileged:   proctorSettings.Privileged,
+		CapAdd:       proctorSettings.CapAdd,
+		SecurityOpts: proctorSettings.SecurityOpts,
 	}
 	if localArtifactsDir != "" {
 		opts.Mounts = append(opts.Mounts, mount.Mount{

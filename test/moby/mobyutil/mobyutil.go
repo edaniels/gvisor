@@ -100,6 +100,10 @@ func StartContainer(ctx context.Context, logger testutil.Logger, machine harness
 		Image:      "moby",
 		Privileged: !isGVisor,
 		CapAdd:     DockerInGvisorCapabilities(),
+		// Docker in gVisor runs without a seccomp profile, since gVisor
+		// applies the container's profile and Docker's default profile
+		// denies the keyctl call that runc makes to start each container.
+		SecurityOpts: []string{"seccomp=unconfined"},
 	}
 	// Mount tmpfs on /tmp for --data-root because overlay2 cannot use the
 	// container's overlay root as an upperdir for nested overlay mounts.
