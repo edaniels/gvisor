@@ -25,6 +25,7 @@ go_library(
         "//pkg/cleanup",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
+        "//pkg/sentry/devices/nvproxy/nvconf",
         "//pkg/sentry/hostmm",
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sighandling",

@@ -64,16 +64,14 @@ const (
 
 // Minor device numbers for DRM_MAJOR. Render nodes have minor numbers from
 // 128 to 191. From Linux 6.12, once those are taken, they also get minor
-// numbers from 192 up, which they share with primary nodes. Linux registers
-// the DRM character device only for minor numbers up to 255, so a node with a
-// larger minor number fails to open. See drm_minor_alloc() and
-// drm_core_init() in drivers/gpu/drm/drm_drv.c.
+// numbers from 192 up to the 20-bit minor limit, which they share with primary
+// nodes. See drm_minor_alloc() and drm_core_init() in drivers/gpu/drm/drm_drv.c.
 const (
 	// DRM_RENDER_MINOR_MIN is the smallest minor number of a DRM render node.
 	DRM_RENDER_MINOR_MIN = 128
 
-	// DRM_MINOR_MAX is the largest minor number of a DRM device that opens.
-	DRM_MINOR_MAX = 255
+	// DRM_MINOR_MAX is the largest minor number of a DRM device.
+	DRM_MINOR_MAX = (1 << 20) - 1
 )
 
 // Minor device numbers for TTYAUX_MAJOR.

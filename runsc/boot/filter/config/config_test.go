@@ -217,6 +217,160 @@ func TestPrecompiledProgramsDeterministic(t *testing.T) {
 	}
 }
 
+// precompiledOptionKeys returns the exact option keys selected for precompilation.
+func precompiledOptionKeys(t *testing.T) map[string]bool {
+	t.Helper()
+	opts, err := optionsToPrecompile()
+	if err != nil {
+		t.Fatalf("optionsToPrecompile() failed: %v", err)
+	}
+	keys := make(map[string]bool, len(opts))
+	for _, opt := range opts {
+		keys[opt.ConfigKey()] = true
+	}
+	return keys
+}
+
+// TestOptionsToPrecompileRenderNodeDisplay checks exact precompile coverage for
+// render-only display configurations and unchanged unrelated combinations.
+func TestOptionsToPrecompileRenderNodeDisplay(t *testing.T) {
+	keys := precompiledOptionKeys(t)
+	for _, tc := range []struct {
+		name string
+		opt  Options
+		want bool
+	}{
+		{
+			name: "render-only read-only",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay},
+			want: true,
+		},
+		{
+			name: "render-only readwriteexistingfiles",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay},
+			want: true,
+		},
+		{
+			name: "render-only readwrite remains covered",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWrite, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay},
+			want: true,
+		},
+		{
+			name: "display with TPUProxy",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, TPUProxy: true},
+			want: true,
+		},
+		{
+			name: "display with RDMAProxy",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, RDMAProxy: true},
+			want: true,
+		},
+		{
+			name: "display with TPUProxy and RDMAProxy read-only",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, TPUProxy: true, RDMAProxy: true},
+			want: true,
+		},
+		{
+			name: "display with TPUProxy and RDMAProxy readwriteexistingfiles",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, TPUProxy: true, RDMAProxy: true},
+			want: true,
+		},
+		{
+			name: "ordinary NVProxy without display excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps},
+		},
+		{
+			name: "ordinary TPUProxy intermediate excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, TPUProxy: true},
+		},
+		{
+			name: "ordinary RDMAProxy intermediate excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, RDMAProxy: true},
+		},
+		{
+			name: "ordinary TPUProxy and RDMAProxy intermediate excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, TPUProxy: true, RDMAProxy: true},
+		},
+		{
+			name: "TPUProxy readwrite remains covered",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWrite, TPUProxy: true},
+			want: true,
+		},
+		{
+			name: "non-proxy intermediate unchanged",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly},
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := keys[tc.opt.ConfigKey()]; got != tc.want {
+				t.Errorf("precompiled lookup for %v = %t, want %t", tc.opt.ConfigKey(), got, tc.want)
+			}
+		})
+	}
+}
+
+// TestPrecompiledRenderNodeDisplayMatchesDynamic checks that the rendered
+// render-only programs match dynamically built rules at both intermediate levels.
+func TestPrecompiledRenderNodeDisplayMatchesDynamic(t *testing.T) {
+	programs, err := precompiledPrograms(1)
+	if err != nil {
+		t.Fatalf("precompiledPrograms(1) failed: %v", err)
+	}
+	byName := make(map[string]precompiledseccomp.Program, len(programs))
+	for _, program := range programs {
+		byName[program.Name] = program
+	}
+	for _, hostFS := range []HostFSAccess{HostFSReadOnly, HostFSReadWriteExistingFiles} {
+		for _, proxy := range []struct {
+			name      string
+			tpuProxy  bool
+			rdmaProxy bool
+		}{
+			{name: "nvidia_only"},
+			{name: "TPUProxy", tpuProxy: true},
+			{name: "RDMAProxy", rdmaProxy: true},
+			{name: "TPUProxy_and_RDMAProxy", tpuProxy: true, rdmaProxy: true},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", hostFS, proxy.name), func(t *testing.T) {
+				opt := Options{
+					Platform:     (&systrap.Systrap{}).SeccompInfo(),
+					HostFS:       hostFS,
+					NVProxy:      true,
+					NVProxyCaps:  nvconf.AllContainerDriverCaps | nvconf.CapDisplay,
+					TPUProxy:     proxy.tpuProxy,
+					RDMAProxy:    proxy.rdmaProxy,
+					ControllerFD: 42,
+					ProcSelfFD:   43,
+				}
+				precompiled, ok := byName[opt.ConfigKey()]
+				if !ok {
+					t.Fatalf("no precompiled program for %v", opt.ConfigKey())
+				}
+				rendered, err := precompiled.RenderInstructions(opt.Vars())
+				if err != nil {
+					t.Fatalf("RenderInstructions() failed: %v", err)
+				}
+				rules, denyRules := Rules(opt)
+				dynamic := seccomp.Program{
+					RuleSets: []seccomp.RuleSet{
+						{Rules: denyRules},
+						{Rules: rules, Action: seccomp.Allow},
+					},
+					Options: SeccompOptions(opt),
+				}
+				want, _, err := dynamic.Build()
+				if err != nil {
+					t.Fatalf("dynamic Build() failed: %v", err)
+				}
+				if !reflect.DeepEqual(rendered, want) {
+					t.Errorf("rendered precompiled instructions differ from dynamic rules for %v", opt.ConfigKey())
+				}
+			})
+		}
+	}
+}
+
 // compileFilter returns the compiled seccomp program for opt.
 func compileFilter(t *testing.T, opt Options) bpf.Program {
 	t.Helper()

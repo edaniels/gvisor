@@ -16,6 +16,7 @@ package cmd
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -80,6 +81,12 @@ type goferSyncFDs struct {
 	// chrootFD synchronizes filestore creation and NVIDIA hook mounts with runsc.
 	chrootFD int
 
+	// chrootFile remains open through prepared device synchronization.
+	chrootFile *os.File
+
+	// chrootEncoder frames the final prepared-device list.
+	chrootEncoder *json.Encoder
+
 	// usernsFD is a file descriptor that is used to wait until
 	// user namespace ID mappings are established in the Gofer's userns.
 	usernsFD int
@@ -100,6 +107,7 @@ type Gofer struct {
 	bundleDir  string
 	ioFDs      sandboxsetup.IntFlags
 	devIoFD    int
+	devRootFD  int
 	applyCaps  bool
 	setUpRoot  bool
 	mountConfs specutils.GoferMountConfFlags
@@ -142,6 +150,7 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 	f.Var(&g.ioFDs, "io-fds", "list of FDs to connect gofer servers. Follows the same order as --gofer-mount-confs. FDs are only donated if the mount is backed by lisafs.")
 	f.Var(&g.mountConfs, "gofer-mount-confs", "information about how the gofer mounts have been configured. They must follow this order: root first, then mounts as defined in the spec.")
 	f.IntVar(&g.devIoFD, "dev-io-fd", -1, "optional FD to connect /dev gofer server")
+	f.IntVar(&g.devRootFD, "dev-root-fd", -1, "optional FD for the private dev gofer root")
 	f.IntVar(&g.specFD, "spec-fd", -1, "required fd with the container spec")
 	f.IntVar(&g.mountsFD, "mounts-fd", -1, "mountsFD is the file descriptor to write list of mounts after they have been resolved (direct paths, no symlinks).")
 	f.IntVar(&g.goferToHostRPCFD, "rpc-fd", -1, "gofer-to-host RPC file descriptor.")
@@ -159,9 +168,14 @@ func (g *Gofer) SetFlags(f *flag.FlagSet) {
 	extension.SetFlags(f)
 }
 
+// hasIOFDs reports whether a mount or device connection was donated.
+func (g *Gofer) hasIOFDs() bool {
+	return len(g.ioFDs) > 0 || g.devIoFD >= 0
+}
+
 // Execute implements subcommands.Command.
 func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
-	if g.bundleDir == "" || len(g.ioFDs) < 1 || g.specFD < 0 {
+	if g.bundleDir == "" || !g.hasIOFDs() || g.specFD < 0 {
 		f.Usage()
 		return subcommands.ExitUsageError
 	}
@@ -209,9 +223,17 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		if spawnUnmounter {
 			umounter = openProcUmounter()
 		}
-		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, mountOpener, g.syncFDs.syncChroot, containerID, g.bundleDir); err != nil {
+		devRoot := sandboxsetup.DevGoferRoot{FD: -1}
+		if err := sandboxsetup.SetupRootFS(spec, conf, g.mountConfs, g.devIoFD, &devRoot, mountOpener, g.syncFDs.syncChroot, g.syncFDs.syncPreparedDevices, containerID, g.bundleDir); err != nil {
 			util.Fatalf("Error setting up root FS: %v", err)
 		}
+		if err := g.syncFDs.finishChrootSync(); err != nil {
+			util.Fatalf("Error finishing root FS synchronization: %v", err)
+		}
+		g.devRootFD = devRoot.FD
+	}
+	if g.devRootFD >= 0 {
+		defer unix.Close(g.devRootFD)
 	}
 	// No longer needed past rootfs setup.
 	if goferToHostRPC != nil {
@@ -235,12 +257,19 @@ func (g *Gofer) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomm
 		capsToApply = specutils.MergeCapabilities(capsToApply, goferUdsOpenCaps)
 	}
 	if g.applyCaps && willReexec {
+		if g.devRootFD >= 0 {
+			// The dev gofer root survives re-exec along with its socket.
+			if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, uintptr(g.devRootFD), unix.F_SETFD, 0); errno != 0 {
+				util.Fatalf("error clearing dev gofer root CLOEXEC: %v", errno)
+			}
+		}
 		if config.CgoEnabled {
 			log.Warningf("PERF: Need to re-exec in order to drop capabilities, due to cgo build. This slows down gVisor startup. Use a pure-Go gVisor build for faster startup.")
 		} else {
 			log.Infof("PERF: Re-execing. FYI, this step isn't necessary when running with root. gVisor will start up faster (and is just as secure) when started as root, as it has to do fewer hoops to get to its as-sandboxed-as-possible state.")
 		}
 		overrides := g.syncFDs.flags()
+		overrides["dev-root-fd"] = fmt.Sprintf("%d", g.devRootFD)
 		overrides["apply-caps"] = "false"
 		overrides["setup-root"] = "false"
 		overrides["rpc-fd"] = "-1" // Skip the `goferToHostRPCFD >= 0` branch on re-exec.
@@ -441,6 +470,9 @@ func hostFSAccess(cfgs []connectionConfig, hasExtensions bool) filter.HostFSAcce
 			continue
 		}
 		if cfg.devGofer {
+			if cfg.suppressDirectFS {
+				continue
+			}
 			return filter.HostFSReadWrite
 		}
 		// The lisafs server makes, renames and removes files only in a
@@ -553,9 +585,10 @@ func (g *Gofer) connectionConfigs(spec *specs.Spec, root string) []connectionCon
 
 	if g.devIoFD >= 0 {
 		cfgs = append(cfgs, connectionConfig{
-			ioFD:      g.devIoFD,
-			mountPath: "/dev",
-			devGofer:  true,
+			ioFD:             g.devIoFD,
+			mountPath:        "/dev",
+			suppressDirectFS: g.devRootFD >= 0,
+			devGofer:         true,
 		})
 		log.Infof("Serving /dev mapped on FD %d (ro: false)", g.devIoFD)
 	}
@@ -588,9 +621,17 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 	// allowed here.
 	devGoferConf := *fsgoferConf
 	devGoferConf.CharDevicePolicy = config.CharDevPassthrough
+	if g.devRootFD >= 0 {
+		ordinaryDirectFS, err := sandboxsetup.DevGoferNeedsOrdinaryDirectFS(spec, conf)
+		if err != nil {
+			util.Fatalf("checking ordinary dev gofer DirectFS: %v", err)
+		}
+		devGoferConf.DonateMountPointFD = conf.DirectFS && ordinaryDirectFS
+	}
 
 	// Create the server and start connections.
 	server := lisafs.NewServer()
+	var privateDevServer *lisafs.Server
 	for _, cfg := range cfgs {
 		var connImpl lisafs.ConnectionImpl
 		var connOpts lisafs.ConnectionOpts
@@ -616,17 +657,32 @@ func (g *Gofer) serve(spec *specs.Spec, conf *config.Config, cfgs []connectionCo
 			} else if rejectDirOrSymlinkRoot(cfg, conf.DirectFS, hostFS, udsCreateNarrowed) {
 				connConf = &narrowFsgoferConf
 			}
-			connImpl = fsgofer.NewConnectionImpl(connConf)
+			if cfg.devGofer && g.devRootFD >= 0 {
+				connImpl = fsgofer.NewConnectionImplWithRootFD(connConf, g.devRootFD)
+			} else {
+				connImpl = fsgofer.NewConnectionImpl(connConf)
+			}
 			connOpts = fsgofer.ConnectionOpts(cfg.readonly)
 		}
+		connServer := server
+		if cfg.devGofer && g.devRootFD >= 0 {
+			if privateDevServer == nil {
+				privateDevServer = lisafs.NewServer()
+			}
+			connServer = privateDevServer
+		}
 		sock := sandboxsetup.NewSocket(cfg.ioFD)
-		conn, err := server.CreateConnection(sock, cfg.mountPath, connOpts, connImpl)
+		conn, err := connServer.CreateConnection(sock, cfg.mountPath, connOpts, connImpl)
 		if err != nil {
 			util.Fatalf("starting connection on FD %d for gofer mount failed: %v", cfg.ioFD, err)
 		}
-		server.StartConnection(conn)
+		connServer.StartConnection(conn)
 	}
 	server.Wait()
+	if privateDevServer != nil {
+		privateDevServer.Wait()
+		privateDevServer.Destroy()
+	}
 	server.Destroy()
 	log.Infof("All lisafs servers exited.")
 	if g.stopProfiling != nil {
@@ -730,14 +786,26 @@ func (g *goferSyncFDs) syncUsernsForRootless(uid, gid uint32) {
 }
 
 // syncChroot signals when the rootfs is ready for the NVIDIA toolkit, if
-// requested, and waits for runsc to finish opening the filestores.
+// requested, and waits for runsc to finish opening the filestores. It retains
+// the socket for any prepared device synchronization.
 func (g *goferSyncFDs) syncChroot(gpuHook bool) error {
 	if g.chrootFD < 0 {
 		return nil
 	}
-	f := os.NewFile(uintptr(g.chrootFD), "chroot sync FD")
-	defer f.Close()
+	g.chrootFile = os.NewFile(uintptr(g.chrootFD), "chroot sync FD")
 	g.chrootFD = -1
+	f := g.chrootFile
+	flags, _, errno := unix.RawSyscall(unix.SYS_FCNTL, f.Fd(), unix.F_GETFD, 0)
+	if errno != 0 {
+		g.chrootFile = nil
+		_ = f.Close()
+		return fmt.Errorf("getting chroot sync descriptor flags: %v", errno)
+	}
+	if _, _, errno := unix.RawSyscall(unix.SYS_FCNTL, f.Fd(), unix.F_SETFD, flags|unix.FD_CLOEXEC); errno != 0 {
+		g.chrootFile = nil
+		_ = f.Close()
+		return fmt.Errorf("setting chroot sync close-on-exec: %v", errno)
+	}
 	var msg [1]byte
 	if gpuHook {
 		if _, err := f.Write(msg[:]); err != nil {
@@ -747,5 +815,31 @@ func (g *goferSyncFDs) syncChroot(gpuHook bool) error {
 	if _, err := io.ReadFull(f, msg[:]); err != nil {
 		return fmt.Errorf("waiting for runsc to finish filesystem setup: %w", err)
 	}
+	return nil
+}
+
+// syncPreparedDevices reports the final prepared device numbers after
+// successful rootfs setup.
+func (g *goferSyncFDs) syncPreparedDevices(devices []sandboxsetup.PreparedDevice) error {
+	if g.chrootFile == nil {
+		return fmt.Errorf("prepared device synchronization is unavailable")
+	}
+	if g.chrootEncoder == nil {
+		g.chrootEncoder = json.NewEncoder(g.chrootFile)
+	}
+	if err := g.chrootEncoder.Encode(devices); err != nil {
+		return fmt.Errorf("reporting prepared devices: %w", err)
+	}
+	return nil
+}
+
+// finishChrootSync closes the startup synchronization socket.
+func (g *goferSyncFDs) finishChrootSync() error {
+	if g.chrootFile == nil {
+		return nil
+	}
+	f := g.chrootFile
+	g.chrootFile = nil
+	defer f.Close()
 	return nil
 }

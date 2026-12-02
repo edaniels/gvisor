@@ -135,16 +135,27 @@ func ConnectionOpts(readonly bool) lisafs.ConnectionOpts {
 
 // NewConnectionImpl returns a new lisafs.ConnectionImpl for fsgofer.
 func NewConnectionImpl(config *Config) lisafs.ConnectionImpl {
-	return &connectionImpl{config: config}
+	return &connectionImpl{config: config, mountRootFD: -1}
 }
 
 // connectionImpl implements lisafs.ConnectionImpl for fsgofer.
 type connectionImpl struct {
 	// config is the global configuration for the gofer.
 	config *Config
+
+	// mountRootFD is a directory to serve instead of the connection mount path.
+	// It is -1 for path-backed connections and remains owned by the caller.
+	mountRootFD int
 }
 
 var _ lisafs.ConnectionImpl = (*connectionImpl)(nil)
+
+// NewConnectionImplWithRootFD returns a connection implementation that serves
+// rootFD instead of opening the connection mount path. It does not take
+// ownership of rootFD.
+func NewConnectionImplWithRootFD(config *Config, rootFD int) lisafs.ConnectionImpl {
+	return &connectionImpl{config: config, mountRootFD: rootFD}
+}
 
 // Mount implements lisafs.ConnectionImpl.Mount.
 //
@@ -152,9 +163,15 @@ var _ lisafs.ConnectionImpl = (*connectionImpl)(nil)
 // +checklocksexclude:c.fdsMu
 func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
 	mountPath := mountNode.FilePath()
-	rootHostFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Open(mountPath, flags, 0)
-	})
+	var rootHostFD int
+	var err error
+	if i.mountRootFD >= 0 {
+		rootHostFD, err = unix.Dup(i.mountRootFD)
+	} else {
+		rootHostFD, err = tryOpen(func(flags int) (int, error) {
+			return unix.Open(mountPath, flags, 0)
+		})
+	}
 	if err != nil {
 		return nil, lisafs.Statx{}, -1, err
 	}
@@ -183,7 +200,20 @@ func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*l
 
 	clientHostFD := -1
 	if i.config.DonateMountPointFD {
-		clientHostFD, err = unix.Dup(rootHostFD)
+		if i.mountRootFD < 0 {
+			clientHostFD, err = unix.Dup(rootHostFD)
+		} else {
+			// A private root FD is not donated because FD-relative lookup is not
+			// confined to that directory. Existing proxies still use the
+			// ordinary mount path directly.
+			clientHostFD, err = tryOpen(func(flags int) (int, error) {
+				return unix.Open(mountPath, flags, 0)
+			})
+			if err != nil {
+				err = nil
+				clientHostFD = -1
+			}
+		}
 		if err != nil {
 			return nil, lisafs.Statx{}, -1, err
 		}
@@ -207,6 +237,22 @@ func (i *connectionImpl) MaxMessageSize() uint32 {
 
 // SupportedMessages implements lisafs.ConnectionImpl.SupportedMessages.
 func (i *connectionImpl) SupportedMessages() []lisafs.MID {
+	if i.mountRootFD >= 0 {
+		return []lisafs.MID{
+			lisafs.Mount,
+			lisafs.Channel,
+			lisafs.FStat,
+			lisafs.Walk,
+			lisafs.WalkStat,
+			lisafs.OpenAt,
+			lisafs.Close,
+			lisafs.FSync,
+			lisafs.PRead,
+			lisafs.FStatFS,
+			lisafs.ReadLinkAt,
+			lisafs.Getdents64,
+		}
+	}
 	// Note that Flush is not supported.
 	msgs := []lisafs.MID{
 		lisafs.Mount,
@@ -485,9 +531,16 @@ func (fd *controlFDLisa) SetStat(stat lisafs.SetStatReq) (failureMask uint32, fa
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
 func (fd *controlFDLisa) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
-	childHostFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(fd.hostFD, name, flags, 0)
-	})
+	var childHostFD int
+	var err error
+	if fd.Conn().Impl().(*connectionImpl).mountRootFD >= 0 {
+		// Use inert FDs for the private dev root so cached walks do not hold devices open.
+		childHostFD, err = unix.Openat(fd.hostFD, name, unix.O_PATH|openFlags, 0)
+	} else {
+		childHostFD, err = tryOpen(func(flags int) (int, error) {
+			return unix.Openat(fd.hostFD, name, flags, 0)
+		})
+	}
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
@@ -632,7 +685,7 @@ func (fd *controlFDLisa) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 
 	case ftype == unix.S_IFIFO,
 		ftype == unix.S_IFCHR,
-		fd.isMountPoint && impl.config.DonateMountPointFD:
+		fd.isMountPoint && impl.config.DonateMountPointFD && impl.mountRootFD < 0:
 
 		// Pipes and character devices (which only get here when
 		// --character-device-policy allows passthrough) can block indefinitely

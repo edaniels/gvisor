@@ -159,6 +159,7 @@ go_library(
         "//runsc/boot/pprof",
         "//runsc/boot/procfs",
         "//runsc/boot/sentryapi",
+        "//runsc/cmd/sandboxsetup",
         "//runsc/config",
         "//runsc/profile",
         "//runsc/specutils",

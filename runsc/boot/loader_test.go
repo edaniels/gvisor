@@ -15,11 +15,13 @@
 package boot
 
 import (
+	"context"
 	"fmt"
 	"math"
 	"math/rand"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -47,6 +49,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/filter"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
 	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
@@ -1032,6 +1035,62 @@ func TestPrepareSeccompFilters(t *testing.T) {
 	})
 }
 
+const tpuSeccompChildEnv = "BOOT_TPU_SECCOMP_CHILD"
+
+// TestPrepareMountsTPUAcceleratorSeccomp checks that accelerator classification
+// performs no host sysfs read after the TPU-enabled Sentry filter is installed.
+func TestPrepareMountsTPUAcceleratorSeccomp(t *testing.T) {
+	if os.Getenv(tpuSeccompChildEnv) == "1" {
+		runPrepareMountsTPUAcceleratorSeccompChild(t)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "/proc/self/exe", "-test.run=^TestPrepareMountsTPUAcceleratorSeccomp$", "-test.v")
+	cmd.Env = append(os.Environ(), tpuSeccompChildEnv+"=1")
+	output, err := cmd.CombinedOutput()
+	t.Logf("TPU seccomp child output:\n%s", output)
+	if ctx.Err() != nil {
+		t.Fatalf("TPU seccomp child did not finish: %v", ctx.Err())
+	}
+	if err != nil {
+		t.Fatalf("TPU seccomp child failed: %v", err)
+	}
+}
+
+func runPrepareMountsTPUAcceleratorSeccompChild(t *testing.T) {
+	conf := testConfig()
+	conf.DisableSeccomp = false
+	conf.DirectFS = true
+	conf.TPUProxy = true
+	spec := testSpec()
+	spec.Linux = &specs.Linux{Devices: []specs.LinuxDevice{{
+		Path: "/dev/accel0", Type: "c", Major: 10, Minor: 0,
+	}}}
+	l, _, err := createLoader(conf, spec)
+	if err != nil {
+		t.Fatalf("createLoader() failed: %v", err)
+	}
+	l.root.devGoferFD = fd.New(-1)
+	l.hostFS = filter.HostFSReadWrite
+	if err := l.installSeccompFilters(filter.HostFSReadWrite); err != nil {
+		t.Fatalf("installSeccompFilters() failed: %v", err)
+	}
+	ordinary, err := sandboxsetup.DevGoferNeedsOrdinaryDirectFS(spec, conf)
+	if err != nil {
+		t.Fatalf("DevGoferNeedsOrdinaryDirectFS() failed: %v", err)
+	}
+	if !ordinary {
+		t.Error("DevGoferNeedsOrdinaryDirectFS() = false for /dev/accel0, want true")
+	}
+	mntr := l.newContainerMounter(&l.root)
+	_, err = mntr.prepareMounts(conf)
+	if err == nil {
+		t.Fatal("prepareMounts() succeeded with an inert dev gofer FD")
+	}
+	t.Logf("ordinary DirectFS = %t, prepareMounts rejected the inert FD after classification: %v", ordinary, err)
+}
+
 // Gofer mount configurations: lisafs mounts of a directory and of a file, with
 // and without an overlay, and mounts that do not use lisafs.
 var (
@@ -1265,17 +1324,28 @@ func TestContainerHostFSAccess(t *testing.T) {
 			want:       filter.HostFSReadOnly,
 		},
 		{
-			name:        "dev gofer with erofs root",
+			name:        "render-only dev gofer with erofs root",
 			directFS:    true,
 			hasDevGofer: true,
 			mountConfs:  []specutils.GoferMountConf{erofsConf},
-			want:        filter.HostFSReadWrite,
+			want:        filter.HostFSNone,
 		},
 		{
-			name:        "dev gofer with overlaid root",
+			name:        "render-only dev gofer with overlaid root",
 			directFS:    true,
 			hasDevGofer: true,
 			mountConfs:  []specutils.GoferMountConf{overlayDirConf},
+			want:        filter.HostFSReadOnly,
+		},
+		{
+			name:     "ordinary proxy dev gofer",
+			directFS: true,
+			mutate: func(conf *config.Config, spec *specs.Spec) {
+				conf.NVProxy = true
+				spec.Linux = &specs.Linux{Devices: []specs.LinuxDevice{{Path: "/dev/nvidia1", Type: "c", Major: 195, Minor: 1}}}
+			},
+			hasDevGofer: true,
+			mountConfs:  []specutils.GoferMountConf{erofsConf},
 			want:        filter.HostFSReadWrite,
 		},
 		{
@@ -1743,13 +1813,12 @@ func TestMountHostFSAccess(t *testing.T) {
 			wantErr:      "needs readwrite access",
 		},
 		{
-			name:       "dev gofer rejected under HostFSReadOnly",
+			name:       "render-only dev gofer allowed under HostFSReadOnly",
 			sourceKind: "dir",
 			overlay:    true,
 			directFS:   true,
 			devGofer:   true,
 			hostFS:     filter.HostFSReadOnly,
-			wantErr:    "device gofer needs readwrite access",
 		},
 		{
 			name:            "bind mount with Erofs Lower rejected",
@@ -1841,16 +1910,12 @@ func TestMountHostFSAccess(t *testing.T) {
 				l.root.goferMountConfs[1].Lower = specutils.Erofs
 			}
 			if tc.devGofer {
-				r, w, err := os.Pipe()
+				devGoferFD, cleanup, err := startGofer(root, conf)
 				if err != nil {
-					t.Fatalf("os.Pipe() failed: %v", err)
+					t.Fatalf("startGofer() failed: %v", err)
 				}
-				defer w.Close()
-				devFD, err := fd.NewFromFile(r)
-				r.Close()
-				if err != nil {
-					t.Fatalf("fd.NewFromFile() failed: %v", err)
-				}
+				defer cleanup()
+				devFD := fd.New(devGoferFD)
 				defer devFD.Close()
 				l.root.devGoferFD = devFD
 			}
@@ -2189,11 +2254,53 @@ func TestRootHostFSAccess(t *testing.T) {
 			want:       filter.HostFSNone,
 		},
 		{
-			name:        "single container with dev gofer",
+			name:        "single container with render-only dev gofer",
 			directFS:    true,
 			hasDevGofer: true,
 			mountConfs:  []specutils.GoferMountConf{erofsConf},
-			want:        filter.HostFSReadWrite,
+			want:        filter.HostFSNone,
+		},
+		{
+			name:        "render-only dev gofer with nvproxy stays readonly",
+			directFS:    true,
+			hasDevGofer: true,
+			mutate:      func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			mountConfs:  []specutils.GoferMountConf{overlayDirConf},
+			want:        filter.HostFSReadOnly,
+		},
+		{
+			name:        "render-only dev gofer with nvproxy and tpuproxy stays readonly",
+			directFS:    true,
+			hasDevGofer: true,
+			mutate: func(conf *config.Config, _ *specs.Spec) {
+				conf.NVProxy = true
+				conf.TPUProxy = true
+			},
+			mountConfs: []specutils.GoferMountConf{overlayDirConf},
+			want:       filter.HostFSReadOnly,
+		},
+		{
+			name:        "render-only dev gofer with nvproxy and rdma proxy stays readonly",
+			directFS:    true,
+			hasDevGofer: true,
+			mutate: func(conf *config.Config, _ *specs.Spec) {
+				conf.NVProxy = true
+				conf.RDMAProxy = true
+			},
+			mountConfs: []specutils.GoferMountConf{overlayDirConf},
+			want:       filter.HostFSReadOnly,
+		},
+		{
+			name:        "render-only dev gofer with nvproxy tpuproxy and rdma proxy stays readonly",
+			directFS:    true,
+			hasDevGofer: true,
+			mutate: func(conf *config.Config, _ *specs.Spec) {
+				conf.NVProxy = true
+				conf.TPUProxy = true
+				conf.RDMAProxy = true
+			},
+			mountConfs: []specutils.GoferMountConf{overlayDirConf},
+			want:       filter.HostFSReadOnly,
 		},
 		{
 			name:     "single container with suppressed submount hint",
@@ -2403,6 +2510,7 @@ func TestCheckSubcontainerHostFSAccess(t *testing.T) {
 		subPrecedesProc bool
 		subHasDevGofer  bool
 		subDisableSec   bool
+		subDevices      []specs.LinuxDevice
 		rootHostFS      filter.HostFSAccess
 		wantErr         string
 		wantNoErrSubstr string
@@ -2572,21 +2680,29 @@ func TestCheckSubcontainerHostFSAccess(t *testing.T) {
 			wantErr:       "needs readwriteexistingfiles access",
 		},
 		{
-			name:           "goferless EROFS with devGofer rejected under HostFSNone",
+			name:           "render-only EROFS with devGofer allowed under HostFSNone",
 			rootDirectFS:   false,
 			subDirectFS:    true,
 			subMountConfs:  []specutils.GoferMountConf{{Lower: specutils.NoneLower}},
 			subHasDevGofer: true,
 			rootHostFS:     filter.HostFSNone,
-			wantErr:        "directfs is disabled for the sandbox",
 		},
 		{
-			name:           "goferless EROFS with devGofer rejected under HostFSReadOnly",
+			name:           "render-only EROFS with devGofer allowed under HostFSReadOnly",
 			rootDirectFS:   true,
 			subDirectFS:    true,
 			subMountConfs:  []specutils.GoferMountConf{{Lower: specutils.NoneLower}},
 			subHasDevGofer: true,
 			rootHostFS:     filter.HostFSReadOnly,
+		},
+		{
+			name:           "ordinary proxy with devGofer rejected under HostFSReadOnly",
+			rootDirectFS:   true,
+			subDirectFS:    true,
+			subMountConfs:  []specutils.GoferMountConf{{Lower: specutils.NoneLower}},
+			subHasDevGofer: true,
+			rootHostFS:     filter.HostFSReadOnly,
+			subDevices:     []specs.LinuxDevice{{Path: "/dev/nvidia1", Type: "c", Major: 195, Minor: 1}},
 			wantErr:        "needs readwrite access",
 		},
 		{
@@ -2650,7 +2766,9 @@ func TestCheckSubcontainerHostFSAccess(t *testing.T) {
 			subConf := testConfig()
 			subConf.DirectFS = tc.subDirectFS
 			subConf.DisableSeccomp = tc.subDisableSec
+			subConf.NVProxy = len(tc.subDevices) != 0
 			subSpec := testSpec()
+			subSpec.Linux = &specs.Linux{Devices: tc.subDevices}
 			var mountHints *sentryapi.PodMountHints
 			if tc.subRootAnnot != "" {
 				if subSpec.Annotations == nil {
@@ -2992,12 +3110,12 @@ func TestRestoreHostFSAccess(t *testing.T) {
 			want:         filter.HostFSReadWrite,
 		},
 		{
-			name:          "root with dev gofer widens to readwrite",
+			name:          "root with render-only dev gofer",
 			rootDirectFS:  true,
 			rootHasDevGof: true,
 			rootConfs:     []specutils.GoferMountConf{erofsConf},
 			saved:         "none",
-			want:          filter.HostFSReadWrite,
+			want:          filter.HostFSNone,
 		},
 		{
 			name:         "single container overlaid with saved readonly",
@@ -3141,12 +3259,23 @@ func TestRestoreHostFSAccess(t *testing.T) {
 			want:      filter.HostFSReadWrite,
 		},
 		{
-			name:           "other container with dev gofer widens to readwrite",
+			name:           "other container with render-only dev gofer",
 			rootDirectFS:   true,
 			othersDirectFS: true,
 			otherHasDevGof: true,
 			rootConfs:      []specutils.GoferMountConf{overlayDirConf},
 			otherConfs:     [][]specutils.GoferMountConf{{erofsConf}},
+			saved:          "readonly",
+			want:           filter.HostFSReadOnly,
+		},
+		{
+			name:           "other render-only dev gofer preserves root nvproxy access",
+			rootDirectFS:   true,
+			othersDirectFS: true,
+			otherHasDevGof: true,
+			mutateRoot:     func(conf *config.Config, _ *specs.Spec) { conf.NVProxy = true },
+			rootConfs:      []specutils.GoferMountConf{erofsConf},
+			otherConfs:     [][]specutils.GoferMountConf{{overlayDirConf}},
 			saved:          "readonly",
 			want:           filter.HostFSReadWrite,
 		},

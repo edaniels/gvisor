@@ -190,6 +190,9 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 		}
 	}
 
+	if err := ValidateSpecDeviceTypes(spec); err != nil {
+		return err
+	}
 	if spec.Linux != nil && spec.Linux.RootfsPropagation != "" {
 		if err := validateRootfsPropagation(spec.Linux.RootfsPropagation); err != nil {
 			return err
@@ -237,6 +240,22 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 	default:
 	}
 
+	return nil
+}
+
+// ValidateSpecDeviceTypes rejects device types that cannot be represented
+// safely in device cgroup rules.
+func ValidateSpecDeviceTypes(spec *specs.Spec) error {
+	if spec.Linux == nil {
+		return nil
+	}
+	for _, dev := range spec.Linux.Devices {
+		switch dev.Type {
+		case "c", "b", "u", "p":
+		default:
+			return fmt.Errorf("device %q has invalid type %q, want c, b, u or p", dev.Path, dev.Type)
+		}
+	}
 	return nil
 }
 

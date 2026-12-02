@@ -82,7 +82,11 @@ func ResolveSymlinks(root, rel string) (string, error) {
 // resolveSymlinks is like ResolveSymlinks. It also returns the Lstat result of
 // the resolved path, or nil if the path does not exist or is root.
 func resolveSymlinks(root, rel string) (string, os.FileInfo, error) {
-	return resolveSymlinksImpl(root, root, rel, 255)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", nil, err
+	}
+	return resolveSymlinksImpl(resolvedRoot, resolvedRoot, rel, 255)
 }
 
 func resolveSymlinksImpl(root, base, rel string, followCount uint) (string, os.FileInfo, error) {

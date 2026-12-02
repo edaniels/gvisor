@@ -67,7 +67,7 @@ func TestSupportedMessagesNeedSetgroups(t *testing.T) {
 		{name: "setgroups denied", canSetGroups: false, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			impl := &connectionImpl{config: &Config{CanSetGroups: tc.canSetGroups}}
+			impl := &connectionImpl{config: &Config{CanSetGroups: tc.canSetGroups}, mountRootFD: -1}
 			if got := slices.Contains(impl.SupportedMessages(), lisafs.ConnectWithGroups); got != tc.want {
 				t.Errorf("ConnectWithGroups offered = %t, want %t", got, tc.want)
 			}

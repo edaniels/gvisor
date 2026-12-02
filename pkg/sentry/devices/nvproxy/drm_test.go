@@ -659,9 +659,10 @@ func TestRegisterDRMRenderNode(t *testing.T) {
 	}{
 		{name: "render node", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 128, want: true},
 		{name: "extended minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 200, want: true},
-		{name: "largest minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 255, want: true},
+		{name: "minor above 8-bit range", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 256, want: true},
+		{name: "largest minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 1<<20 - 1, want: true},
 		{name: "primary node", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 1},
-		{name: "minor too large", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 256},
+		{name: "minor too large", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 1 << 20},
 		{name: "other major", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 195, minor: 128},
 		{name: "without display", caps: nvconf.CapGraphics, major: 226, minor: 128},
 	} {

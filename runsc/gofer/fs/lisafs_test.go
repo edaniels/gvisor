@@ -18,9 +18,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/lisafs/testsuite"
 	"gvisor.dev/gvisor/pkg/log"
@@ -71,6 +73,84 @@ func TestFSGofer(t *testing.T) {
 		t.Run(mode.String(), func(t *testing.T) {
 			testsuite.RunAllLocalFSTests(t, tester{inodeNumbers: mode})
 		})
+	}
+}
+
+// TestDevGoferRootFDMessages checks that a private dev-gofer connection
+// advertises only the operations needed to enumerate, open and read devices.
+func TestDevGoferRootFDMessages(t *testing.T) {
+	impl := fs.NewConnectionImplWithRootFD(&fs.Config{}, 0)
+	got := impl.SupportedMessages()
+	for _, tc := range []struct {
+		name string
+		mid  lisafs.MID
+		want bool
+	}{
+		{name: "open", mid: lisafs.OpenAt, want: true},
+		{name: "walk", mid: lisafs.Walk, want: true},
+		{name: "getdents", mid: lisafs.Getdents64, want: true},
+		{name: "open create", mid: lisafs.OpenCreateAt},
+		{name: "set stat", mid: lisafs.SetStat},
+		{name: "write", mid: lisafs.PWrite},
+		{name: "mkdir", mid: lisafs.MkdirAt},
+		{name: "allocate", mid: lisafs.FAllocate},
+		{name: "connect", mid: lisafs.Connect},
+		{name: "bind", mid: lisafs.BindAt},
+		{name: "set xattr", mid: lisafs.FSetXattr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := slices.Contains(got, tc.mid); got != tc.want {
+				t.Errorf("SupportedMessages contains %v = %t, want %t", tc.mid, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestRootFDDoesNotDonateHostFD checks that a private root connection uses
+// RPCs even when path-backed connections enable DirectFS donation.
+func TestRootFDDoesNotDonateHostFD(t *testing.T) {
+	rootFD, err := unix.Open(t.TempDir(), unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("opening private root failed: %v", err)
+	}
+	defer unix.Close(rootFD)
+	serverSock, clientSock, err := unet.SocketPair(false)
+	if err != nil {
+		t.Fatalf("unet.SocketPair() failed: %v", err)
+	}
+	server := lisafs.NewServer()
+	impl := fs.NewConnectionImplWithRootFD(&fs.Config{DonateMountPointFD: true}, rootFD)
+	conn, err := server.CreateConnection(serverSock, "/missing", fs.ConnectionOpts(false), impl)
+	if err != nil {
+		clientSock.Close()
+		serverSock.Close()
+		t.Fatalf("CreateConnection() failed: %v", err)
+	}
+	server.StartConnection(conn)
+	client, devInode, hostFD, err := lisafs.NewClient(clientSock)
+	if err != nil {
+		t.Fatalf("NewClient() failed: %v", err)
+	}
+	rootClientFD := client.NewFD(devInode.ControlFD)
+	openFDID, openHostFD, openErr := rootClientFD.OpenAt(context.Background(), unix.O_RDONLY)
+	if openHostFD >= 0 {
+		unix.Close(openHostFD)
+	}
+	if openErr == nil {
+		client.CloseFD(context.Background(), openFDID, false /* flush */)
+	}
+	client.Close()
+	server.Wait()
+	server.Destroy()
+	if hostFD >= 0 {
+		unix.Close(hostFD)
+		t.Errorf("NewClient() donated hostFD=%d for a private root, want -1", hostFD)
+	}
+	if openErr != nil {
+		t.Fatalf("OpenAt(private root) failed: %v", openErr)
+	}
+	if openHostFD >= 0 {
+		t.Errorf("OpenAt(private root) donated hostFD=%d, want -1", openHostFD)
 	}
 }
 

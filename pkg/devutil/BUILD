@@ -18,7 +18,6 @@ go_library(
         "//pkg/fspath",
         "//pkg/fsutil",
         "//pkg/lisafs",
-        "//pkg/log",
         "//pkg/unet",
         "@org_golang_x_sys//unix:go_default_library",
     ],

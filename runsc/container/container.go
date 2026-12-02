@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/donation"
@@ -1695,7 +1696,11 @@ func (c *Container) waitForStopped() error {
 // shouldCreateDeviceGofer indicates whether a device gofer connection should
 // be created.
 func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
-	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf)
+	return shouldCreateDeviceGoferWithRenderNodeCheck(spec, conf, sandboxsetup.IsHostNvidiaRenderNode)
+}
+
+func shouldCreateDeviceGoferWithRenderNodeCheck(spec *specs.Spec, conf *config.Config, isNvidiaRenderNode func(major, minor int64) bool) bool {
+	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf) || nvproxyRenderNodesRequested(conf, spec, isNvidiaRenderNode)
 }
 
 // shouldSpawnGofer indicates whether the gofer process should be spawned.
@@ -2093,7 +2098,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		}
 	}
 
-	// runsc and the gofer share this socket for two parts of startup.
+	// runsc and the gofer share this socket for three parts of startup.
 	//
 	//   - Only the NVIDIA hook needs a readiness signal. The gofer sends it
 	//     when the toolkit can mount driver libraries and devices at
@@ -2101,6 +2106,9 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	//   - runsc opens overlay filestores through /proc/<gofer-pid>/root while
 	//     the mount sources are reachable and writable. It then releases the
 	//     gofer to install the OCI mounts and call pivot_root(2).
+	//   - The gofer sends its final prepared-device list after rootfs setup.
+	//     runsc validates it and installs exact device rules before handing
+	//     the connection to the Sentry.
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -2167,6 +2175,12 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 	if _, err := chrootSync.Write(msg[:]); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("releasing gofer after filestore setup: %w", err)
+	}
+	runCreateHooks := c.GoferMountConfs[0].ShouldUseLisafs() && c.Spec.Hooks != nil && len(c.Spec.Hooks.CreateContainer) > 0
+	if devSandEnd != nil && runCreateHooks {
+		if err := synchronizePreparedDevices(conf, cg, c.Spec, chrootSync); err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 	cu.Release()
 	return sandEnds, goferFilestores, devSandEnd, mountsSand, nil

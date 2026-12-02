@@ -17,6 +17,8 @@ package devutil
 
 import (
 	"fmt"
+	"strings"
+	"sync"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
@@ -24,7 +26,6 @@ import (
 	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/fsutil"
 	"gvisor.dev/gvisor/pkg/lisafs"
-	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/unet"
 )
 
@@ -32,7 +33,13 @@ import (
 type GoferClient struct {
 	clientFD lisafs.ClientFD
 	hostFD   int
+	direntFD int
 	contName string
+
+	channelsMu sync.Mutex
+
+	// +checklocks:channelsMu
+	channelsStarted bool
 }
 
 // NewGoferClient establishes the LISAFS connection to the dev gofer server.
@@ -51,9 +58,17 @@ func NewGoferClient(ctx context.Context, contName string, fd int) (*GoferClient,
 		ctx.Warningf("failed to create dev gofer client: %v", err)
 		return nil, err
 	}
+	direntFD := -1
+	if devHostFD >= 0 {
+		var st unix.Stat_t
+		if err := unix.Fstat(devHostFD, &st); err == nil && st.Ino == devInode.Stat.Ino && uint32(unix.Major(st.Dev)) == devInode.Stat.DevMajor && uint32(unix.Minor(st.Dev)) == devInode.Stat.DevMinor {
+			direntFD = devHostFD
+		}
+	}
 	return &GoferClient{
 		clientFD: client.NewFD(devInode.ControlFD),
 		hostFD:   devHostFD,
+		direntFD: direntFD,
 		contName: contName,
 	}, nil
 }
@@ -72,15 +87,40 @@ func (g *GoferClient) ContainerName() string {
 	return g.contName
 }
 
+// startChannels initializes channels on the first RPC rather than for clients
+// that only open devices through a donated host FD. Every caller sleeps while
+// initialization or another caller's wait blocks. Failed initialization can be
+// retried by a later caller while successful initialization is cached.
+func (g *GoferClient) startChannels(ctx context.Context) error {
+	ctx.UninterruptibleSleepStart()
+	defer ctx.UninterruptibleSleepFinish()
+	g.channelsMu.Lock()
+	defer g.channelsMu.Unlock()
+	if g.channelsStarted {
+		return nil
+	}
+	if err := g.clientFD.Client().StartChannels(); err != nil {
+		return err
+	}
+	g.channelsStarted = true
+	return nil
+}
+
 // DirentNames returns names of all the dirents for /dev on the gofer.
 func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
-	if g.hostFD >= 0 {
-		return fsutil.DirentNames(g.hostFD)
+	if g.direntFD >= 0 {
+		return fsutil.DirentNames(g.direntFD)
+	}
+	if err := g.startChannels(ctx); err != nil {
+		return nil, fmt.Errorf("starting dev gofer channels: %w", err)
 	}
 	client := g.clientFD.Client()
-	openFDID, _, err := g.clientFD.OpenAt(ctx, unix.O_RDONLY)
+	openFDID, donatedFD, err := g.clientFD.OpenAt(ctx, unix.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open dev from gofer: %v", err)
+	}
+	if donatedFD >= 0 {
+		_ = unix.Close(donatedFD)
 	}
 	defer client.CloseFD(ctx, openFDID, true /* flush */)
 	openFD := client.NewFD(openFDID)
@@ -101,25 +141,21 @@ func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
 	return names, nil
 }
 
-// OpenAt opens the device file at /dev/{relpath} on the gofer.
-func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) (int, error) {
-	flags &= unix.O_ACCMODE
-	if g.hostFD >= 0 {
-		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+// controlFDForPath returns an inert control FD for relpath.
+func (g *GoferClient) controlFDForPath(ctx context.Context, relpath string) (lisafs.ClientFD, error) {
+	if err := g.startChannels(ctx); err != nil {
+		return lisafs.ClientFD{}, fmt.Errorf("starting dev gofer channels: %w", err)
 	}
-
 	pathComponents := make([]string, 0, 1)
 	for pit := fspath.Parse(relpath).Begin; pit.Ok(); pit = pit.Next() {
 		pathComponents = append(pathComponents, pit.String())
 	}
 	status, inodes, err := g.clientFD.WalkMultiple(ctx, pathComponents)
 	if err != nil {
-		log.Infof("failed to walk %q from dev gofer FD", relpath)
-		return 0, err
+		return lisafs.ClientFD{}, err
 	}
 	client := g.clientFD.Client()
 	numInodes := len(inodes)
-	// Close intermediate FDs.
 	for i := range numInodes - 1 {
 		tmpFD := client.NewFD(inodes[i].ControlFD)
 		tmpFD.Close(ctx, false /* flush */)
@@ -129,20 +165,58 @@ func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) 
 			lastFD := client.NewFD(inodes[numInodes-1].ControlFD)
 			lastFD.Close(ctx, true /* flush */)
 		}
-		log.Infof("failed to walk %q from dev gofer FD: after %d path components: %v", relpath, numInodes, status)
-		return 0, linuxerr.ENOENT
+		return lisafs.ClientFD{}, linuxerr.ENOENT
 	}
 	childFD := client.NewFD(inodes[numInodes-1].ControlFD)
+	return childFD, nil
+}
 
+// OpenAt opens the device file at /dev/{relpath} on the gofer.
+func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) (int, error) {
+	flags &= unix.O_ACCMODE
+	if g.hostFD >= 0 && !strings.HasPrefix(relpath, "dri/renderD") {
+		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+	}
+	childFD, err := g.controlFDForPath(ctx, relpath)
+	if err != nil {
+		return 0, err
+	}
+	client := g.clientFD.Client()
 	childOpenFD, childHostFD, err := childFD.OpenAt(ctx, flags)
 	if err != nil {
-		log.Infof("failed to open %q from child FD", relpath)
 		client.CloseFD(ctx, childFD.ID(), true /* flush */)
 		return 0, err
 	}
 	client.CloseFD(ctx, childFD.ID(), false /* flush */)
 	client.CloseFD(ctx, childOpenFD, true /* flush */)
 	return childHostFD, nil
+}
+
+// OpenAtWithDeferredClose opens the device file at /dev/{relpath} on the
+// gofer and queues its server-side close for a later batch flush.
+func (g *GoferClient) OpenAtWithDeferredClose(ctx context.Context, relpath string, flags uint32) (int, error) {
+	flags &= unix.O_ACCMODE
+	if g.hostFD >= 0 && !strings.HasPrefix(relpath, "dri/renderD") {
+		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+	}
+	childFD, err := g.controlFDForPath(ctx, relpath)
+	if err != nil {
+		return 0, err
+	}
+	client := g.clientFD.Client()
+	childOpenFD, childHostFD, err := childFD.OpenAt(ctx, flags)
+	if err != nil {
+		client.CloseFD(ctx, childFD.ID(), true /* flush */)
+		return 0, err
+	}
+	client.CloseFD(ctx, childFD.ID(), false /* flush */)
+	client.CloseFD(ctx, childOpenFD, false /* flush */)
+	return childHostFD, nil
+}
+
+// FlushCloses closes server-side FDs queued by OpenAtWithDeferredClose.
+func (g *GoferClient) FlushCloses(ctx context.Context) error {
+	return g.clientFD.Client().FlushCloses(ctx)
 }
 
 // GoferClientProvider provides a GoferClient for a given container.

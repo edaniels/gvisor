@@ -68,6 +68,7 @@ import (
 	"gvisor.dev/gvisor/pkg/timing"
 	"gvisor.dev/gvisor/runsc/boot/filter"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
@@ -470,6 +471,7 @@ type containerMounter struct {
 	l *Loader
 
 	root *specs.Root
+	spec *specs.Spec
 
 	// mounts is the set of submounts for the container. It's a copy from the spec
 	// that may be freely modified without affecting the original spec.
@@ -523,6 +525,7 @@ func (l *Loader) newContainerMounter(info *containerInfo) *containerMounter {
 	return &containerMounter{
 		l:                 l,
 		root:              info.spec.Root,
+		spec:              info.spec,
 		mounts:            compileMounts(info.spec, info.conf, info.procArgs.ContainerID),
 		goferFDs:          fdDispenser{fds: info.goferFDs},
 		goferFilestoreFDs: fdDispenser{fds: info.goferFilestoreFDs},
@@ -978,8 +981,14 @@ type mountInfo struct {
 func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, error) {
 	// If device gofer exists, connect to it.
 	if c.devGoferFD != nil {
-		if conf != nil && conf.DirectFS && !c.l.root.conf.DisableSeccomp && c.hostFS < filter.HostFSReadWrite {
-			return nil, fmt.Errorf("device gofer needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", filter.HostFSReadWrite, c.hostFS)
+		if conf != nil && conf.DirectFS && !c.l.root.conf.DisableSeccomp {
+			ordinary, err := sandboxsetup.DevGoferNeedsOrdinaryDirectFS(c.spec, conf)
+			if err != nil {
+				return nil, err
+			}
+			if ordinary && c.hostFS < filter.HostFSReadWrite {
+				return nil, fmt.Errorf("device gofer needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", filter.HostFSReadWrite, c.hostFS)
+			}
 		}
 		if err := c.l.k.AddDevGofer(c.containerName, c.devGoferFD.Release()); err != nil {
 			return nil, err

@@ -103,6 +103,7 @@ import (
 	pf "gvisor.dev/gvisor/runsc/boot/portforward"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/profile"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -1377,11 +1378,18 @@ func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*conta
 		}
 	}
 	if access > filter.HostFSNone && access < filter.HostFSReadWrite {
-		// Precompiled seccomp programs only exist for HostFSNone and
-		// HostFSReadWrite when a device proxy is enabled.
+		// Precompiled seccomp programs cover HostFSNone and HostFSReadWrite
+		// for device proxies and intermediate levels for NVProxy with display.
 		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
 			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
 			specutils.RDMAEnabled(l.root.spec, l.root.conf)
+		if l.root.devGoferFD != nil {
+			ordinary, err := sandboxsetup.DevGoferNeedsOrdinaryDirectFS(l.root.spec, l.root.conf)
+			if err != nil {
+				return filter.HostFSReadWrite
+			}
+			hasDeviceProxy = ordinary
+		}
 		if hasDeviceProxy {
 			return filter.HostFSReadWrite
 		}
@@ -1463,7 +1471,13 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 		return filter.HostFSNone, fmt.Errorf("missing root gofer mount config")
 	}
 	if hasDevGofer {
-		return filter.HostFSReadWrite, nil
+		ordinary, err := sandboxsetup.DevGoferNeedsOrdinaryDirectFS(spec, conf)
+		if err != nil {
+			return filter.HostFSNone, err
+		}
+		if ordinary {
+			return filter.HostFSReadWrite, nil
+		}
 	}
 	need := filter.HostFSNone
 	if mountConfs[0].ShouldUseLisafs() {
