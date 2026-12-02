@@ -316,6 +316,19 @@ void __export_sighandler(int signo, siginfo_t* siginfo, void* _ucontext) {
     case SIGSYS: {
       ctx_state = CONTEXT_STATE_SYSCALL;
 
+      // The host kernel rolls rax back to the syscall number before it
+      // delivers SIGSYS, and then treats a number that is also a restart error
+      // as the syscall's return value, as handle_signal() does. It sets rax to
+      // -EINTR or moves rip back to the syscall instruction. Restore the
+      // number and the return address from siginfo.
+      if (ctx->ptregs.rax == (unsigned long)-EINTR &&
+          siginfo->si_syscall != -EINTR) {
+        ctx->ptregs.rax = (long)siginfo->si_syscall;
+      }
+      if (ctx->ptregs.rip + 2 == (uintptr_t)siginfo->si_call_addr) {
+        ctx->ptregs.rip = (uintptr_t)siginfo->si_call_addr;
+      }
+
       // Check whether this syscall can be replaced on a function call or not.
       // If a syscall instruction set is "mov sysno, %eax, syscall", it can be
       // replaced on a function call which works much faster.

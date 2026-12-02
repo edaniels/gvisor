@@ -2434,6 +2434,68 @@ TEST(PtraceTest, ERESTART) {
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
       << " status " << status;
 }
+
+// A syscall whose number is also one of Linux's internal restart errors is
+// made once with that number, so a tracer sees one syscall-enter-stop for it.
+TEST(PtraceTest, RestartErrorSyscallNumberEntersOnce) {
+  std::vector<long> const numbers = {-512, -513, -514, -516};
+  pid_t const child_pid = fork();
+  if (child_pid == 0) {
+    TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
+    RaiseSignal(SIGSTOP);
+    for (long const nr : numbers) {
+      syscall(nr);
+    }
+    _exit(0);
+  }
+  ASSERT_THAT(child_pid, SyscallSucceeds());
+  int status;
+  ASSERT_THAT(waitpid(child_pid, &status, 0),
+              SyscallSucceedsWithValue(child_pid));
+  ASSERT_TRUE(WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP)
+      << " status " << status;
+  ASSERT_THAT(ptrace(PTRACE_SETOPTIONS, child_pid, 0,
+                     PTRACE_O_TRACESYSGOOD | PTRACE_O_EXITKILL),
+              SyscallSucceeds());
+
+  // Syscall-enter-stops and syscall-exit-stops alternate, and the first stop
+  // after the SIGSTOP is a syscall-enter-stop. The child makes no syscall with
+  // a negative number other than those in numbers.
+  std::vector<long> entered;
+  bool entering = true;
+  // The child makes only a few syscalls, so a bound on the stops fails a child
+  // that never exits.
+  for (int stops = 0; stops < 1000; stops++) {
+    ASSERT_THAT(ptrace(PTRACE_SYSCALL, child_pid, 0, 0), SyscallSucceeds());
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+    if (!WIFSTOPPED(status)) {
+      break;
+    }
+    if (WSTOPSIG(status) != (SIGTRAP | 0x80)) {
+      ADD_FAILURE() << "unexpected stop, status " << status;
+      break;
+    }
+    if (entering) {
+      struct user_regs_struct regs = {};
+      ASSERT_THAT(ptrace(PTRACE_GETREGS, child_pid, 0, &regs),
+                  SyscallSucceeds());
+      long const nr = static_cast<long>(regs.orig_rax);
+      if (nr < 0) {
+        entered.push_back(nr);
+      }
+    }
+    entering = !entering;
+  }
+  if (WIFSTOPPED(status)) {
+    ASSERT_THAT(kill(child_pid, SIGKILL), SyscallSucceeds());
+    ASSERT_THAT(waitpid(child_pid, &status, 0),
+                SyscallSucceedsWithValue(child_pid));
+  }
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << " status " << status;
+  EXPECT_THAT(entered, ::testing::ElementsAreArray(numbers));
+}
 #endif  // defined(__x86_64__)
 
 TEST(PtraceTest, Seize_Interrupt_Listen) {

@@ -423,3 +423,45 @@ func TestFatalSignalPending(t *testing.T) {
 		})
 	}
 }
+
+// TestSendExternalSignalProcessGroupCopiesSignalInfo tests that each thread
+// group in a process group queues its own copy of a signal sent from outside
+// the sandbox, so that delivery in one cannot change the signal pending in
+// another.
+func TestSendExternalSignalProcessGroupCopiesSignalInfo(t *testing.T) {
+	k := &Kernel{}
+	k.cgroupRegistry = sharedFakeRegistry
+	ts := &TaskSet{}
+	k.tasks = ts
+	pidns := &PIDNamespace{owner: ts, tgids: make(map[*ThreadGroup]ThreadID)}
+	ts.Root = pidns
+	pg := &ProcessGroup{}
+	var tgs []*ThreadGroup
+	for id := ThreadID(1); id <= 2; id++ {
+		tg := &ThreadGroup{signalHandlers: NewSignalHandlers()}
+		tg.pidns = pidns
+		tg.processGroup = pg
+		tg.leader = newSignalTestTask(k, tg)
+		// Block every signal so that the signal stays queued for the thread
+		// group.
+		tg.leader.signalMask.Store(^uint64(0))
+		pidns.tgids[tg] = id
+		tgs = append(tgs, tg)
+	}
+
+	info := &linux.SignalInfo{Signo: int32(linux.SIGUSR1), Code: linux.SI_KERNEL}
+	if err := k.SendExternalSignalProcessGroup(pg, info); err != nil {
+		t.Fatalf("SendExternalSignalProcessGroup: %v", err)
+	}
+	var queued []*linux.SignalInfo
+	for _, tg := range tgs {
+		ps := tg.pendingSignals.signals[linux.SIGUSR1.Index()].Front()
+		if ps == nil {
+			t.Fatalf("SIGUSR1 is not pending in a thread group of the process group")
+		}
+		queued = append(queued, ps.SignalInfo)
+	}
+	if queued[0] == queued[1] {
+		t.Errorf("both thread groups queued the same SignalInfo %p", queued[0])
+	}
+}

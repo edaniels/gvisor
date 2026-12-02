@@ -204,12 +204,16 @@ func (app *runApp) execute(t *Task) taskRunState {
 			return (*runExit)(nil)
 		}
 
-		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok && sre == linuxerr.ERESTART_RESTARTBLOCK {
+		sre, restart := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return())
+		if syscallRestartCanceled(t.Arch()) {
+			restart = false
+		}
+		if restart && sre == linuxerr.ERESTART_RESTARTBLOCK {
 			t.Debugf("Restarting syscall %d with restart block: not interrupted by handled signal", t.Arch().SyscallNo())
 			t.Arch().RestartSyscallWithRestartBlock()
 		} else {
 			t.bypassSeccompRestartSyscall = false
-			if ok {
+			if restart {
 				t.Debugf("Restarting syscall %d: not interrupted by handled signal", t.Arch().SyscallNo())
 				t.Arch().RestartSyscall()
 			}

@@ -181,6 +181,23 @@ func (t *Task) dequeueSignalLocked(mask linux.SignalSet) *linux.SignalInfo {
 	return t.tg.pendingSignals.dequeue(mask)
 }
 
+// dequeueSignalToDeliverLocked returns the pending signal not included in mask
+// that the task delivers next, or nil if there is none. A signal that the
+// execution of one of the task's instructions generated comes before every
+// signal but SIGKILL, as in Linux's get_signal(), so that its handler's signal
+// frame holds the registers of that instruction.
+//
+// +checklocks:t.tg.signalHandlers.mu
+func (t *Task) dequeueSignalToDeliverLocked(mask linux.SignalSet) *linux.SignalInfo {
+	pending := linux.SignalSet(t.pendingSignals.pendingSet.RacyLoad() | t.tg.pendingSignals.pendingSet.RacyLoad())
+	if pending&linux.SignalSetOf(linux.SIGKILL) == 0 {
+		if info := t.pendingSignals.dequeueSynchronous(mask); info != nil {
+			return info
+		}
+	}
+	return t.dequeueSignalLocked(mask)
+}
+
 // discardSpecificLocked removes all instances of the given signal from all
 // signal queues in tg.
 //
@@ -208,6 +225,12 @@ func (tg *ThreadGroup) PendingSignals() linux.SignalSet {
 	return linux.SignalSet(tg.pendingSignals.pendingSet.Load())
 }
 
+// syscallRestartCanceled reports whether amd64 orig_rax holds the ptrace
+// sentinel that suppresses syscall restart.
+func syscallRestartCanceled(ac *arch.Context64) bool {
+	return ac.Arch() == arch.AMD64 && int32(ac.SyscallNo()) == -1
+}
+
 // deliverSignal delivers the given signal and returns the following run state.
 func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRunState {
 	sig := linux.Signal(info.Signo)
@@ -219,7 +242,7 @@ func (t *Task) deliverSignal(info *linux.SignalInfo, act linux.SigAction) taskRu
 	}
 
 	if t.haveSyscallReturn {
-		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok {
+		if sre, ok := linuxerr.SyscallRestartErrorFromReturn(t.Arch().Return()); ok && !syscallRestartCanceled(t.Arch()) {
 			// Signals that are ignored, cause a thread group stop, or
 			// terminate the thread group do not interact with interrupted
 			// syscalls; in Linux terms, they are never returned to the signal
@@ -1324,7 +1347,7 @@ func (*runInterrupt) execute(t *Task) taskRunState {
 			anyFatalPending(t.tg.pendingSignals.pendingSet.RacyLoad(), mask, actions)
 	}
 	if canDeliver {
-		if info := t.dequeueSignalLocked(mask); info != nil {
+		if info := t.dequeueSignalToDeliverLocked(mask); info != nil {
 			if err := t.p.PullFullState(t.MemoryManager().AddressSpace(), t.Arch()); err != nil {
 				t.prepareGroupExitLocked(linux.WaitStatusTerminationSignal(linux.SIGILL))
 				t.tg.signalHandlers.mu.Unlock()

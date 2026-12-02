@@ -24,6 +24,7 @@ import (
 type savedPendingSignal struct {
 	si    *linux.SignalInfo
 	timer *IntervalTimer
+	seq   uint64
 }
 
 // saveSignals is invoked by stateify.
@@ -34,6 +35,7 @@ func (p *pendingSignals) saveSignals() []savedPendingSignal {
 			pending = append(pending, savedPendingSignal{
 				si:    ps.SignalInfo,
 				timer: ps.timer,
+				seq:   ps.seq,
 			})
 		}
 	}
@@ -44,5 +46,7 @@ func (p *pendingSignals) saveSignals() []savedPendingSignal {
 func (p *pendingSignals) loadSignals(_ context.Context, pending []savedPendingSignal) {
 	for _, sps := range pending {
 		p.enqueue(sps.si, sps.timer)
+		p.signals[linux.Signal(sps.si.Signo).Index()].Back().seq = sps.seq
+		p.nextSeq = max(p.nextSeq, sps.seq+1)
 	}
 }

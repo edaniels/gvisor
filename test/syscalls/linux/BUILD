@@ -4870,6 +4870,27 @@ cc_binary(
 )
 
 cc_binary(
+    name = "syscall_user_dispatch_test",
+    testonly = 1,
+    srcs = select_arch(
+        amd64 = ["syscall_user_dispatch.cc"],
+        arm64 = ["syscall_user_dispatch_arm64.cc"],
+        default = [],
+    ),
+    linkstatic = 1,
+    malloc = "//test/util:errno_safe_allocator",
+    deps = select_gtest() + [
+        "//test/util:cleanup",
+        "//test/util:logging",
+        "//test/util:multiprocess_util",
+        "//test/util:posix_error",
+        "//test/util:save_util",
+        "//test/util:test_main",
+        "//test/util:test_util",
+    ],
+)
+
+cc_binary(
     name = "sysfs_cpu_topology_test",
     testonly = 1,
     srcs = ["sysfs_cpu_topology.cc"],

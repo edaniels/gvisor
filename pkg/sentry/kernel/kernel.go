@@ -2064,7 +2064,10 @@ func (k *Kernel) SendExternalSignalProcessGroup(pg *ProcessGroup, info *linux.Si
 		if tg.ProcessGroup() != pg {
 			continue
 		}
-		if err := tg.SendForcedSignal(info); err != nil && firstErr == nil {
+		// Give each thread group its own copy, since delivery can rewrite the
+		// signal number of a queued SignalInfo.
+		infoCopy := *info
+		if err := tg.SendForcedSignal(&infoCopy); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}
