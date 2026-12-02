@@ -25,13 +25,17 @@ go_library(
 
 go_test(
     name = "devutil_test",
-    srcs = ["directfs_test.go"],
+    srcs = [
+        "devutil_test.go",
+        "directfs_test.go",
+    ],
     embed = [":devutil"],
     deps = [
         "//pkg/atomicbitops",
         "//pkg/context",
         "//pkg/lisafs",
         "//pkg/unet",
+        "//runsc/config",
         "//runsc/gofer/fs",
         "@org_golang_x_sys//unix:go_default_library",
     ],

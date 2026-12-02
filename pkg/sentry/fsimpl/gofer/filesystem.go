@@ -929,28 +929,15 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 
 // MknodAt implements vfs.FilesystemImpl.MknodAt.
 func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
-	return fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
+	createSynthetic := func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
 		creds := rp.Credentials()
-		if child, err := parent.mknod(ctx, name, creds, &opts); err == nil { // +checklocksforce: fs.renameMu is locked by doCreateAt.
-			return child, nil
-		} else if !linuxerr.Equals(linuxerr.EPERM, err) {
-			return nil, err
-		}
-
-		// EPERM means that gofer does not allow creating a socket or pipe. Fallback
-		// to creating a synthetic one, i.e. one that is kept entirely in memory.
-
-		// Check that we're not overriding an existing file with a synthetic one.
 		_, _, err := fs.stepLocked(ctx, resolvingPathFull(rp), parent, false /* mayFollowSymlinks */, ds) // +checklocksforce: parent.opMu taken by doCreateAt.
 		switch {
 		case err == nil:
-			// Step succeeded, another file exists.
 			return nil, linuxerr.EEXIST
 		case !linuxerr.Equals(linuxerr.ENOENT, err):
-			// Schrödinger. File/Cat may or may not exist.
 			return nil, err
 		}
-
 		switch opts.Mode.FileType() {
 		case linux.S_IFSOCK:
 			return fs.newSyntheticDentry(&createSyntheticOpts{
@@ -968,10 +955,50 @@ func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 				kgid: creds.FilesystemKGID,
 				pipe: pipe.NewVFSPipe(true /* isNamed */, pipe.DefaultPipeSize),
 			}), nil
+		case linux.S_IFCHR:
+			if !opts.ForSyntheticDevice {
+				return nil, linuxerr.EPERM
+			}
+			kuid, kgid := opts.SyntheticDeviceOwnership(creds)
+			return fs.newSyntheticDentry(&createSyntheticOpts{
+				name:     name,
+				mode:     opts.Mode,
+				kuid:     kuid,
+				kgid:     kgid,
+				devMajor: opts.DevMajor,
+				devMinor: opts.DevMinor,
+			}), nil
 		}
-		// Retain error from gofer if synthetic file cannot be created internally.
 		return nil, linuxerr.EPERM
-	}, nil)
+	}
+	return fs.doCreateAt(ctx, rp, false /* dir */, func(parent *dentry, name string, ds **[]*dentry) (*dentry, error) {
+		if opts.ForSyntheticDevice && opts.Mode.FileType() != linux.S_IFCHR {
+			return nil, linuxerr.EPERM
+		}
+		if !opts.ForSyntheticDevice {
+			creds := rp.Credentials()
+			if child, err := parent.mknod(ctx, name, creds, &opts); err == nil { // +checklocksforce: fs.renameMu is locked by doCreateAt.
+				return child, nil
+			} else if !linuxerr.Equals(linuxerr.EPERM, err) {
+				return nil, err
+			}
+		}
+		return createSynthetic(parent, name, ds)
+	}, func(parent *dentry, name string) (*dentry, error) {
+		if !opts.ForSyntheticDevice || opts.Mode.FileType() != linux.S_IFCHR {
+			return nil, linuxerr.EPERM
+		}
+		creds := rp.Credentials()
+		kuid, kgid := opts.SyntheticDeviceOwnership(creds)
+		return fs.newSyntheticDentry(&createSyntheticOpts{
+			name:     name,
+			mode:     opts.Mode,
+			kuid:     kuid,
+			kgid:     kgid,
+			devMajor: opts.DevMajor,
+			devMinor: opts.DevMinor,
+		}), nil
+	})
 }
 
 // OpenAt implements vfs.FilesystemImpl.OpenAt.
@@ -1218,7 +1245,7 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 			return nil, linuxerr.EPERM
 		}
 	case linux.S_IFCHR:
-		emulate := false
+		emulate := d.inode.isSynthetic()
 		switch d.inode.fs.opts.charDevicePolicy {
 		case charDevEmulatedOnly:
 			if !rp.VirtualFilesystem().IsDeviceRegistered(vfs.CharDevice, d.inode.rdevMajor, d.inode.rdevMinor) {

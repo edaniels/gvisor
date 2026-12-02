@@ -36,6 +36,7 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/coverage"
 	"gvisor.dev/gvisor/pkg/cpuid"
+	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/gomaxprocs"
 	"gvisor.dev/gvisor/pkg/log"
@@ -332,6 +333,12 @@ type Loader struct {
 	// Mapping: name -> spec.
 	// +checklocks:mu
 	containerSpecs map[string]*specs.Spec
+
+	// containerConfigs stores container configs for each container in sandbox.
+	//
+	// Mapping: name -> config.
+	// +checklocks:mu
+	containerConfigs map[string]*config.Config
 
 	// nextUnnamed is the number added to the name of the next container
 	// registered without a name.
@@ -738,6 +745,7 @@ func New(args Args) (*Loader, error) {
 		hostTHP:               args.HostTHP,
 		containerIDs:          make(map[string]string),
 		containerSpecs:        make(map[string]*specs.Spec),
+		containerConfigs:      make(map[string]*config.Config),
 		failedToStart:         make(map[string]struct{}),
 		saveFDs:               args.SaveFDs,
 		saveCheckpointGofer:   args.SaveCheckpointGofer,
@@ -771,7 +779,7 @@ func New(args Args) (*Loader, error) {
 		l.fsRestore = fsr
 	}
 
-	containerName := l.registerContainer(args.Spec, args.ID)
+	containerName := l.registerContainer(args.Spec, args.ID, args.Conf)
 	l.root = containerInfo{
 		cid:                      args.ID,
 		containerName:            containerName,
@@ -1579,6 +1587,103 @@ func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.
 	return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", cid, need, l.hostFS)
 }
 
+// unregisterDRMRenderNodeClient revokes authorization for one dev-gofer
+// client instance. Tests replace it to capture the instance.
+var unregisterDRMRenderNodeClient = nvproxy.UnregisterDRMRenderNodeClient
+
+// rootNvproxyDisplayAllowed reports whether the installed root filter permits
+// display validation ioctls, using root allowed rather than requested caps.
+func (l *Loader) rootNvproxyDisplayAllowed() (bool, error) {
+	if l.root.conf.DisableSeccomp {
+		return true, nil
+	}
+	if !specutils.NVProxyEnabled(l.root.spec, l.root.conf) {
+		return false, nil
+	}
+	caps, err := specutils.NVProxyDriverCapsAllowed(l.root.conf)
+	if err != nil {
+		return false, fmt.Errorf("NVIDIA capabilities: %w", err)
+	}
+	return caps&nvconf.CapDisplay != 0, nil
+}
+
+// checkSubcontainerNvproxyDisplayAccess rejects display-render containers
+// whose validation ioctls are not permitted by the sandbox's installed seccomp
+// filter. The root filter uses the root's allowed capabilities, not its
+// requested capabilities. devClient supplies the dev gofer's advertised root.
+func (l *Loader) checkSubcontainerNvproxyDisplayAccess(spec *specs.Spec, conf *config.Config, cid string, devClient *devutil.GoferClient) error {
+	if len(renderNodeDevicesInSpec(spec)) == 0 {
+		return nil
+	}
+	rootDisplay, err := l.rootNvproxyDisplayAllowed()
+	if err != nil {
+		return err
+	}
+	if rootDisplay {
+		return nil
+	}
+	displayRequested, err := nvproxyDisplayRequested(spec, conf)
+	if err != nil {
+		return fmt.Errorf("checking display access for container %q: %w", cid, err)
+	}
+	if !displayRequested {
+		return nil
+	}
+	if devClient != nil && devClient.HasVerifiedRenderRoot() {
+		return fmt.Errorf("container %q requests NVIDIA display render nodes, but the sandbox seccomp filters do not allow NVIDIA display", cid)
+	}
+	return nil
+}
+
+// checkRestoredNvproxyDisplayAccess rejects current or checkpointed render
+// discovery when current specs request display but the root filter cannot
+// permit it. Checkpointed specs supply only potential discovery, never permission.
+func (l *Loader) checkRestoredNvproxyDisplayAccess(currentSpecs, checkpointedSpecs map[string]*specs.Spec, containerConfigs map[string]*config.Config) error {
+	rootDisplay, err := l.rootNvproxyDisplayAllowed()
+	if err != nil {
+		return err
+	}
+	if rootDisplay {
+		return nil
+	}
+	containerNames := make(map[string]struct{}, len(currentSpecs)+len(checkpointedSpecs))
+	for contName := range currentSpecs {
+		containerNames[contName] = struct{}{}
+	}
+	for contName := range checkpointedSpecs {
+		containerNames[contName] = struct{}{}
+	}
+	for contName := range containerNames {
+		currentSpec, ok := currentSpecs[contName]
+		checkpointedSpec := checkpointedSpecs[contName]
+		if !ok || currentSpec == nil {
+			if len(renderNodeDevicesInSpec(checkpointedSpec)) != 0 {
+				return fmt.Errorf("checking restored render nodes for container %q: current spec not found", contName)
+			}
+			continue
+		}
+		if len(renderNodeDevicesInSpec(currentSpec)) == 0 && len(renderNodeDevicesInSpec(checkpointedSpec)) == 0 {
+			continue
+		}
+		conf, ok := containerConfigs[contName]
+		if !ok || conf == nil {
+			return fmt.Errorf("checking restored render nodes for container %q: container config not found", contName)
+		}
+		displayRequested, err := nvproxyDisplayRequested(currentSpec, conf)
+		if err != nil {
+			return fmt.Errorf("checking restored render nodes for container %q: %w", contName, err)
+		}
+		if !displayRequested {
+			continue
+		}
+		devClient := l.k.GetDevGoferClient(contName)
+		if devClient != nil && devClient.HasVerifiedRenderRoot() {
+			return fmt.Errorf("container %q requests NVIDIA display with current or checkpointed render nodes, but the sandbox seccomp filters do not allow NVIDIA display", contName)
+		}
+	}
+	return nil
+}
+
 func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
 	if hostFS < filter.HostFSNone || hostFS > filter.HostFSReadWrite {
 		return fmt.Errorf("invalid host filesystem access level: %v", hostFS)
@@ -1934,7 +2039,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		pidns = l.k.RootPIDNamespace()
 	}
 
-	containerName := l.registerContainerLocked(spec, cid)
+	containerName := l.registerContainerLocked(spec, cid, conf)
 	l.k.RegisterContainerName(cid, containerName)
 	info := &containerInfo{
 		cid:                      cid,
@@ -1975,7 +2080,8 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 			// createContainerProcess() will consume devGoferFD and initialize a gofer
 			// connection. This connection is owned by l.k. In case of failure, we want
 			// to clean up this gofer connection so that the gofer process can exit.
-			l.k.RemoveDevGofer(containerName)
+			unregisterDRMRenderNodeClient(l.k.VFS(), l.k.GetDevGoferClientByCID(cid))
+			l.k.RemoveDevGofer(cid)
 		})
 	}
 
@@ -2218,8 +2324,9 @@ func (l *Loader) destroySubcontainer(cid string) error {
 			delete(l.processes, key)
 		}
 	}
-	// Cleanup the device gofer.
-	l.k.RemoveDevGofer(l.k.ContainerName(cid))
+	// Cleanup the device gofer and container-specific device authorization.
+	unregisterDRMRenderNodeClient(l.k.VFS(), l.k.GetDevGoferClientByCID(cid))
+	l.k.RemoveDevGofer(cid)
 	l.unregisterContainerLocked(cid)
 
 	if l.root.conf.InSandboxCgroup == config.InSandboxCgroupV2 {
@@ -3054,11 +3161,11 @@ func (l *Loader) findProcessLocked(key execID) (*execProcess, error) {
 }
 
 // +checklocksexclude:l.mu
-func (l *Loader) registerContainer(spec *specs.Spec, cid string) string {
+func (l *Loader) registerContainer(spec *specs.Spec, cid string, conf *config.Config) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	return l.registerContainerLocked(spec, cid)
+	return l.registerContainerLocked(spec, cid, conf)
 }
 
 // unnamedContainerPrefix starts the names given to containers that have none.
@@ -3066,24 +3173,25 @@ func (l *Loader) registerContainer(spec *specs.Spec, cid string) string {
 const unnamedContainerPrefix = "__no_name_"
 
 // +checklocks:l.mu
-func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string) string {
+func (l *Loader) registerContainerLocked(spec *specs.Spec, cid string, conf *config.Config) string {
 	containerName := specutils.ContainerName(spec)
 	if len(containerName) == 0 {
 		containerName = unnamedContainerPrefix + strconv.Itoa(l.nextUnnamed)
 	}
-	l.registerContainerNameLocked(spec, cid, containerName)
+	l.registerContainerNameLocked(spec, cid, containerName, conf)
 	return containerName
 }
 
 // registerContainerNameLocked registers container cid under containerName.
 //
 // +checklocks:l.mu
-func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerName string) {
+func (l *Loader) registerContainerNameLocked(spec *specs.Spec, cid, containerName string, conf *config.Config) {
 	if n, ok := unnamedContainerNumber(containerName); ok && n >= l.nextUnnamed {
 		l.nextUnnamed = n + 1
 	}
 	l.containerIDs[containerName] = cid
 	l.containerSpecs[containerName] = spec
+	l.containerConfigs[containerName] = conf
 }
 
 // unregisterContainerLocked forgets container cid, unless its name already
@@ -3095,6 +3203,7 @@ func (l *Loader) unregisterContainerLocked(cid string) {
 	if l.containerIDs[containerName] == cid {
 		delete(l.containerIDs, containerName)
 		delete(l.containerSpecs, containerName)
+		delete(l.containerConfigs, containerName)
 	}
 }
 
@@ -3144,6 +3253,15 @@ func (l *Loader) GetContainerSpecs() map[string]*specs.Spec {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return maps.Clone(l.containerSpecs)
+}
+
+// GetContainerConfigs returns a copy of the container configs map.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) GetContainerConfigs() map[string]*config.Config {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return maps.Clone(l.containerConfigs)
 }
 
 // signalUnkillablePolicy maps the runsc config signal-unkillable policy

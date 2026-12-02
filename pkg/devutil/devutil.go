@@ -88,6 +88,13 @@ func (g *GoferClient) ContainerName() string {
 	return g.contName
 }
 
+// HasVerifiedRenderRoot reports whether the gofer serves the private root
+// selected for verified NVIDIA render nodes. That root excludes OpenCreateAt
+// from its advertised operations, unlike an ordinary dev-gofer root.
+func (g *GoferClient) HasVerifiedRenderRoot() bool {
+	return !g.clientFD.Client().IsSupported(lisafs.OpenCreateAt)
+}
+
 // startChannels initializes channels on the first RPC rather than for clients
 // that only open devices through a donated host FD. Every caller sleeps while
 // initialization or another caller's wait blocks. Initialization is best-effort
@@ -115,8 +122,67 @@ func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
 	if err := g.startChannels(ctx); err != nil {
 		return nil, fmt.Errorf("starting dev gofer channels: %w", err)
 	}
+	return readDirentNames(ctx, g.clientFD)
+}
+
+// DirentNamesAt returns names of all the dirents for /dev/{relpath} on the
+// gofer. It returns EINVAL for an absolute path or a path containing "..",
+// ENOENT if relpath cannot be walked, and ENOTDIR if the final inode is not a
+// directory.
+func (g *GoferClient) DirentNamesAt(ctx context.Context, relpath string) ([]string, error) {
+	if relpath == "" {
+		return g.DirentNames(ctx)
+	}
+	parsedPath := fspath.Parse(relpath)
+	if parsedPath.Absolute {
+		return nil, linuxerr.EINVAL
+	}
+	pathComponents := make([]string, 0, 1)
+	for pit := parsedPath.Begin; pit.Ok(); pit = pit.Next() {
+		component := pit.String()
+		if component == ".." {
+			return nil, linuxerr.EINVAL
+		}
+		if component == "." {
+			continue
+		}
+		pathComponents = append(pathComponents, component)
+	}
+	if len(pathComponents) == 0 {
+		return g.DirentNames(ctx)
+	}
+	if err := g.startChannels(ctx); err != nil {
+		return nil, fmt.Errorf("starting dev gofer channels: %w", err)
+	}
+	status, inodes, err := g.clientFD.WalkMultiple(ctx, pathComponents)
+	if err != nil {
+		return nil, fmt.Errorf("failed to walk %q from dev gofer FD: %w", relpath, err)
+	}
 	client := g.clientFD.Client()
-	openFDID, donatedFD, err := g.clientFD.OpenAt(ctx, unix.O_RDONLY)
+	for i := range len(inodes) - 1 {
+		tmpFD := client.NewFD(inodes[i].ControlFD)
+		tmpFD.Close(ctx, false /* flush */)
+	}
+	if status != lisafs.WalkSuccess {
+		if len(inodes) != 0 {
+			lastFD := client.NewFD(inodes[len(inodes)-1].ControlFD)
+			lastFD.Close(ctx, true /* flush */)
+		}
+		return nil, linuxerr.ENOENT
+	}
+	lastInode := inodes[len(inodes)-1]
+	childFD := client.NewFD(lastInode.ControlFD)
+	defer client.CloseFD(ctx, childFD.ID(), false /* flush */)
+	if lastInode.Stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil, linuxerr.ENOTDIR
+	}
+	return readDirentNames(ctx, childFD)
+}
+
+// readDirentNames returns the names of all dirents in clientFD.
+func readDirentNames(ctx context.Context, clientFD lisafs.ClientFD) ([]string, error) {
+	client := clientFD.Client()
+	openFDID, donatedFD, err := clientFD.OpenAt(ctx, unix.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open dev from gofer: %v", err)
 	}
@@ -144,9 +210,6 @@ func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
 
 // controlFDForPath returns an inert control FD and the RPC identity for relpath.
 func (g *GoferClient) controlFDForPath(ctx context.Context, relpath string) (lisafs.ClientFD, lisafs.Statx, error) {
-	if err := g.startChannels(ctx); err != nil {
-		return lisafs.ClientFD{}, lisafs.Statx{}, fmt.Errorf("starting dev gofer channels: %w", err)
-	}
 	pathComponents := make([]string, 0, 1)
 	for pit := fspath.Parse(relpath).Begin; pit.Ok(); pit = pit.Next() {
 		pathComponents = append(pathComponents, pit.String())
@@ -207,7 +270,7 @@ func openDirectFSIfCompatible(hostFD int, relpath string, flags uint32, rpcStat 
 	if err := unix.Fstatat(hostFD, relpath, &pathStat, unix.AT_SYMLINK_NOFOLLOW); err != nil || !deviceIdentityMatchesRPC(&pathStat, &rpcStat) {
 		return -1, false
 	}
-	fd, err := unix.Openat(hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+	fd, err := unix.Openat(hostFD, relpath, int(flags&unix.O_ACCMODE|unix.O_NOFOLLOW), 0)
 	if err != nil {
 		return -1, false
 	}
@@ -235,7 +298,7 @@ func openUnpreparedDirectFS(hostFD int, relpath string, flags uint32) (int, erro
 	if st.Mode&unix.S_IFMT == unix.S_IFCHR && st.Attributes&unix.STATX_ATTR_MOUNT_ROOT == 0 {
 		return 0, linuxerr.ENOENT
 	}
-	fd, err := unpreparedDirectFSOpenat(hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+	fd, err := unpreparedDirectFSOpenat(hostFD, relpath, int(flags&unix.O_ACCMODE|unix.O_NOFOLLOW), 0)
 	if err != nil {
 		return 0, err
 	}
@@ -263,50 +326,32 @@ func isDRMRenderNodePath(relpath string) bool {
 
 // OpenAt opens the device file at /dev/{relpath} on the gofer.
 func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) (int, error) {
-	flags &= unix.O_ACCMODE
-	directFS := g.hostFD >= 0 && !isDRMRenderNodePath(relpath)
-	if directFS && g.direntFD >= 0 {
-		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
-	}
-	if directFS {
-		rpcStat, err := g.statPathForDirectFS(ctx, relpath)
-		if err != nil {
-			if linuxerr.Equals(linuxerr.ENOENT, err) {
-				return openUnpreparedDirectFS(g.hostFD, relpath, flags)
-			}
-			return 0, err
-		}
-		if hostFD, ok := openDirectFSIfCompatible(g.hostFD, relpath, flags, rpcStat); ok {
-			return hostFD, nil
-		}
-	}
-	childFD, _, err := g.controlFDForPath(ctx, relpath)
-	if err != nil {
-		if directFS && linuxerr.Equals(linuxerr.ENOENT, err) {
-			return openUnpreparedDirectFS(g.hostFD, relpath, flags)
-		}
-		return 0, err
-	}
-	client := g.clientFD.Client()
-	childOpenFD, childHostFD, err := childFD.OpenAt(ctx, flags)
-	if err != nil {
-		client.CloseFD(ctx, childFD.ID(), true /* flush */)
-		return 0, err
-	}
-	client.CloseFD(ctx, childFD.ID(), false /* flush */)
-	client.CloseFD(ctx, childOpenFD, true /* flush */)
-	return childHostFD, nil
+	return g.openAt(ctx, relpath, flags, true /* flushFinalClose */)
 }
 
 // OpenAtWithDeferredClose opens the device file at /dev/{relpath} on the
 // gofer and queues its server-side close for a later batch flush.
 func (g *GoferClient) OpenAtWithDeferredClose(ctx context.Context, relpath string, flags uint32) (int, error) {
+	return g.openAt(ctx, relpath, flags, false /* flushFinalClose */)
+}
+
+// openAt opens the device file at /dev/{relpath} on the gofer and flushes its
+// final server-side close when flushFinalClose is true.
+func (g *GoferClient) openAt(ctx context.Context, relpath string, flags uint32, flushFinalClose bool) (int, error) {
 	flags &= unix.O_ACCMODE
-	directFS := g.hostFD >= 0 && !isDRMRenderNodePath(relpath)
-	if directFS && g.direntFD >= 0 {
-		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
+	renderNode := isDRMRenderNodePath(relpath)
+	if renderNode {
+		flags |= unix.O_NONBLOCK
 	}
-	if directFS {
+	directFS := g.hostFD >= 0 && !renderNode
+	if directFS && g.direntFD >= 0 {
+		return unix.Openat(g.hostFD, relpath, int(flags&unix.O_ACCMODE|unix.O_NOFOLLOW), 0)
+	}
+	if !directFS {
+		if err := g.startChannels(ctx); err != nil {
+			return 0, fmt.Errorf("starting dev gofer channels: %w", err)
+		}
+	} else {
 		rpcStat, err := g.statPathForDirectFS(ctx, relpath)
 		if err != nil {
 			if linuxerr.Equals(linuxerr.ENOENT, err) {
@@ -314,8 +359,11 @@ func (g *GoferClient) OpenAtWithDeferredClose(ctx context.Context, relpath strin
 			}
 			return 0, err
 		}
-		if hostFD, ok := openDirectFSIfCompatible(g.hostFD, relpath, flags, rpcStat); ok {
+		if hostFD, ok := openDirectFSIfCompatible(g.hostFD, relpath, flags&unix.O_ACCMODE, rpcStat); ok {
 			return hostFD, nil
+		}
+		if err := g.startChannels(ctx); err != nil {
+			return 0, fmt.Errorf("starting dev gofer channels: %w", err)
 		}
 	}
 	childFD, _, err := g.controlFDForPath(ctx, relpath)
@@ -332,7 +380,7 @@ func (g *GoferClient) OpenAtWithDeferredClose(ctx context.Context, relpath strin
 		return 0, err
 	}
 	client.CloseFD(ctx, childFD.ID(), false /* flush */)
-	client.CloseFD(ctx, childOpenFD, false /* flush */)
+	client.CloseFD(ctx, childOpenFD, flushFinalClose)
 	return childHostFD, nil
 }
 

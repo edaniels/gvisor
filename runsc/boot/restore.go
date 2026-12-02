@@ -284,7 +284,7 @@ type restorer struct {
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
 func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, ordinaryDirectFS bool, goferMountConfs []specutils.GoferMountConf) (bool, error) {
-	containerName := r.registerContainer(l, spec, cid)
+	containerName := r.registerContainer(l, spec, cid, conf)
 	info := &containerInfo{
 		cid:                      cid,
 		containerName:            containerName,
@@ -304,12 +304,12 @@ func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l 
 // the lowest unnamed container name in the checkpoint that is not yet taken.
 //
 // +checklocksexclude:l.mu
-func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) string {
+func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string, conf *config.Config) string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
 	if specutils.ContainerName(spec) != "" {
-		return l.registerContainerLocked(spec, cid)
+		return l.registerContainerLocked(spec, cid, conf)
 	}
 	var free []int
 	for name := range r.checkpointedSpecs {
@@ -320,10 +320,10 @@ func (r *restorer) registerContainer(l *Loader, spec *specs.Spec, cid string) st
 		}
 	}
 	if len(free) == 0 {
-		return l.registerContainerLocked(spec, cid)
+		return l.registerContainerLocked(spec, cid, conf)
 	}
 	containerName := unnamedContainerPrefix + strconv.Itoa(slices.Min(free))
-	l.registerContainerNameLocked(spec, cid, containerName)
+	l.registerContainerNameLocked(spec, cid, containerName, conf)
 	return containerName
 }
 
@@ -556,6 +556,15 @@ func (r *restorer) restore(l *Loader) error {
 		// Now that private memory files are known, kick off their loading in the
 		// background goroutine.
 		r.asyncMFLoader.KickoffPrivate(ctx, restoreMnts.mfmap)
+	}
+	if err := l.checkRestoredNvproxyDisplayAccess(l.containerSpecs, r.checkpointedSpecs, l.containerConfigs); err != nil {
+		return err
+	}
+	if err := rejectRestoredNvproxyRenderNodeSpecs(ctx, l.k, l.containerConfigs, l.containerSpecs, l.containerSpecs); err != nil {
+		return err
+	}
+	if err := rejectRestoredNvproxyRenderNodeSpecs(ctx, l.k, l.containerConfigs, l.containerSpecs, r.checkpointedSpecs); err != nil {
+		return err
 	}
 	cleanMnts.Release()
 

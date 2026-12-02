@@ -321,17 +321,21 @@ func (fs *filesystem) MkdirAt(ctx context.Context, rp *vfs.ResolvingPath, opts v
 func (fs *filesystem) MknodAt(ctx context.Context, rp *vfs.ResolvingPath, opts vfs.MknodOptions) error {
 	return fs.doCreateAt(ctx, rp, false /* dir */, func(parentDir *directory, name string) error {
 		creds := rp.Credentials()
+		kuid, kgid := creds.FilesystemKUID, creds.FilesystemKGID
+		if opts.ForSyntheticDevice {
+			kuid, kgid = opts.SyntheticDeviceOwnership(creds)
+		}
 		var childInode *inode
 		var err error
 		switch opts.Mode.FileType() {
 		case linux.S_IFREG:
-			childInode, err = fs.newRegularFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
+			childInode, err = fs.newRegularFile(kuid, kgid, opts.Mode, parentDir)
 		case linux.S_IFIFO:
-			childInode, err = fs.newNamedPipe(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, parentDir)
+			childInode, err = fs.newNamedPipe(kuid, kgid, opts.Mode, parentDir)
 		case linux.S_IFBLK, linux.S_IFCHR:
-			childInode, err = fs.newDeviceFileLocked(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.DevMajor, opts.DevMinor, parentDir)
+			childInode, err = fs.newDeviceFileLocked(kuid, kgid, opts.Mode, opts.DevMajor, opts.DevMinor, parentDir)
 		case linux.S_IFSOCK:
-			childInode, err = fs.newSocketFile(creds.FilesystemKUID, creds.FilesystemKGID, opts.Mode, opts.Endpoint, parentDir)
+			childInode, err = fs.newSocketFile(kuid, kgid, opts.Mode, opts.Endpoint, parentDir)
 		default:
 			return linuxerr.EINVAL
 		}

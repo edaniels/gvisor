@@ -108,10 +108,12 @@ func (d *dentry) cacheNegativeLookupLocked(name string) {
 }
 
 type createSyntheticOpts struct {
-	name string
-	mode linux.FileMode
-	kuid auth.KUID
-	kgid auth.KGID
+	name     string
+	mode     linux.FileMode
+	kuid     auth.KUID
+	kgid     auth.KGID
+	devMajor uint32
+	devMinor uint32
 
 	// The endpoint for a synthetic socket. endpoint should be nil if the file
 	// being created is not a socket.
@@ -131,6 +133,8 @@ func (fs *filesystem) newSyntheticDentry(opts *createSyntheticOpts) *dentry {
 			fs:         fs,
 			ino:        fs.nextIno(),
 			devMinor:   fs.devMinor,
+			rdevMajor:  opts.devMajor,
+			rdevMinor:  opts.devMinor,
 			mode:       atomicbitops.FromUint32(uint32(opts.mode)),
 			uid:        atomicbitops.FromUint32(uint32(opts.kuid)),
 			gid:        atomicbitops.FromUint32(uint32(opts.kgid)),
@@ -149,6 +153,8 @@ func (fs *filesystem) newSyntheticDentry(opts *createSyntheticOpts) *dentry {
 	switch opts.mode.FileType() {
 	case linux.S_IFDIR:
 		// Nothing else needs to be done.
+	case linux.S_IFCHR:
+		child.inode.nlink.Store(1)
 	case linux.S_IFSOCK:
 		child.inode.endpoint = opts.endpoint
 	case linux.S_IFIFO:

@@ -19,21 +19,27 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/unet"
 	"gvisor.dev/gvisor/pkg/usermem"
+	"gvisor.dev/gvisor/runsc/config"
+	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
 )
 
 // drmFakeHost is a host nvidia-drm render node that tests put in place of the
@@ -57,6 +63,8 @@ func (h *drmFakeHost) ioctl(hostFD int32, cmd uint32, buf []byte) (uintptr, erro
 		return 0, unix.EFAULT
 	}
 	switch {
+	case cmd == drmIoctlModeGetResources:
+		return 0, unix.EACCES
 	case cmd == drmIoctlVersion:
 		if h.versionErr != nil {
 			return 0, h.versionErr
@@ -91,7 +99,7 @@ const drmTestMinor = 128
 
 // useDRMFakeHost makes host stand in for every host render node until the test
 // ends and creates a host render node file for nvproxy to open.
-func useDRMFakeHost(t *testing.T, host *drmFakeHost) {
+func useDRMFakeHost(t *testing.T, host *drmFakeHost) string {
 	t.Helper()
 	dir := t.TempDir()
 	if err := os.Mkdir(filepath.Join(dir, "dri"), 0755); err != nil {
@@ -100,11 +108,75 @@ func useDRMFakeHost(t *testing.T, host *drmFakeHost) {
 	if err := os.WriteFile(filepath.Join(dir, "dri", fmt.Sprintf("renderD%d", drmTestMinor)), nil, 0644); err != nil {
 		t.Fatalf("WriteFile failed: %v", err)
 	}
-	prevIoctl, prevDir := drmHostIoctl, drmHostDevDir
+	prevIoctl, prevDir, prevFstat := drmHostIoctl, drmHostDevDir, drmHostFstat
 	drmHostIoctl, drmHostDevDir = host.ioctl, dir
+	drmHostFstat = func(fd int, stat *unix.Stat_t) error {
+		stat.Mode = unix.S_IFCHR | 0600
+		stat.Rdev = unix.Mkdev(linux.DRM_MAJOR, drmTestMinor)
+		return nil
+	}
 	t.Cleanup(func() {
-		drmHostIoctl, drmHostDevDir = prevIoctl, prevDir
+		drmHostIoctl, drmHostDevDir, drmHostFstat = prevIoctl, prevDir, prevFstat
 	})
+	return dir
+}
+
+// startDRMTestGofer serves root over a new lisafs connection and returns the
+// client socket and a cleanup function.
+func startDRMTestGofer(t *testing.T, root string) (int, func()) {
+	t.Helper()
+	return startDRMTestGoferWithHostFIFO(t, root, config.HostFifoNone)
+}
+
+// startDRMTestGoferWithHostFIFO serves root with hostFifo as its FIFO policy.
+func startDRMTestGoferWithHostFIFO(t *testing.T, root string, hostFifo config.HostFifo) (int, func()) {
+	t.Helper()
+	if err := fsgofer.OpenProcSelfFD("/proc/self/fd"); err != nil {
+		t.Fatalf("OpenProcSelfFD() failed: %v", err)
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair() failed: %v", err)
+	}
+	socket, err := unet.NewSocket(fds[1])
+	if err != nil {
+		unix.Close(fds[0])
+		unix.Close(fds[1])
+		t.Fatalf("NewSocket() failed: %v", err)
+	}
+	server := lisafs.NewServer()
+	connImpl := fsgofer.NewConnectionImpl(&fsgofer.Config{HostFifo: hostFifo})
+	conn, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(false), connImpl)
+	if err != nil {
+		socket.Close()
+		server.Destroy()
+		unix.Close(fds[0])
+		t.Fatalf("CreateConnection() failed: %v", err)
+	}
+	server.StartConnection(conn)
+	return fds[0], func() {
+		socket.Close()
+		server.Wait()
+		server.Destroy()
+	}
+}
+
+// countDRMOpenFDsToPath returns the number of this process's FDs that point to
+// path. The test gofer server runs in this process.
+func countDRMOpenFDsToPath(t *testing.T, path string) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("ReadDir(/proc/self/fd) failed: %v", err)
+	}
+	count := 0
+	for _, entry := range entries {
+		target, err := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
+		if err == nil && target == path {
+			count++
+		}
+	}
+	return count
 }
 
 func drmNvidiaHost() *drmFakeHost {
@@ -121,6 +193,15 @@ func newDRMTestNvproxy(t *testing.T, version nvconf.DriverVersion) *nvproxy {
 	return &nvproxy{abi: entry.cons(), capsEnabled: nvconf.CapGraphics | nvconf.CapDisplay}
 }
 
+// setDRMRenderClientForTest authorizes devClient for minor in a test device.
+func setDRMRenderClientForTest(nvp *nvproxy, minor uint32, devClient *devutil.GoferClient) {
+	nvp.fdsMu.Lock()
+	defer nvp.fdsMu.Unlock()
+	nvp.renderClients = map[uint32]map[*devutil.GoferClient]struct{}{
+		minor: {devClient: {}},
+	}
+}
+
 func openDRMRenderNodeFile(t *testing.T, ctx context.Context, nvp *nvproxy, minor, flags uint32) (*vfs.FileDescription, error) {
 	t.Helper()
 	vfsObj := &vfs.VirtualFilesystem{}
@@ -130,6 +211,9 @@ func openDRMRenderNodeFile(t *testing.T, ctx context.Context, nvp *nvproxy, mino
 	vd := vfsObj.NewAnonVirtualDentry("drm_test")
 	defer vd.DecRef(ctx)
 	dev := &drmRenderDevice{nvp: nvp, minor: minor}
+	if devClient := devutil.GoferClientFromContext(ctx); devClient != nil {
+		setDRMRenderClientForTest(nvp, minor, devClient)
+	}
 	return dev.Open(ctx, vd.Mount(), vd.Dentry(), vfs.OpenOptions{Flags: flags})
 }
 
@@ -161,6 +245,7 @@ func TestDRMIoctlNumbers(t *testing.T) {
 		want uint32
 	}{
 		{"DRM_IOCTL_VERSION", drmIoctlVersion, drmIOC(rw, 0x00, 64)},
+		{"DRM_IOCTL_MODE_GETRESOURCES", drmIoctlModeGetResources, drmIOC(rw, 0xa0, 64)},
 		{"DRM_IOCTL_GET_CAP", drmIoctlGetCap, drmIOC(rw, 0x0c, 16)},
 		{"DRM_IOCTL_NVIDIA_GET_DEV_INFO", (&drmABI{devInfoSize: 36}).getDevInfoCmd(), drmIOC(rw, 0x43, 36)},
 	} {
@@ -205,8 +290,12 @@ func TestDRMOpensOnlyNvidiaDRM(t *testing.T) {
 			if err != c.want {
 				t.Fatalf("Open() of driver %q = %v, want %v", c.driver, err, c.want)
 			}
-			if len(host.hostFDs) != 1 {
-				t.Fatalf("host got %d ioctls, want 1", len(host.hostFDs))
+			wantHostIoctls := 1
+			if c.driver == drmNvidiaDriverName && c.versionErr == nil {
+				wantHostIoctls = 2
+			}
+			if len(host.hostFDs) != wantHostIoctls {
+				t.Fatalf("host got %d ioctls, want %d", len(host.hostFDs), wantHostIoctls)
 			}
 			hostFD := host.hostFDs[0]
 			if _, err := unix.FcntlInt(uintptr(hostFD), unix.F_GETFD, 0); err != unix.EBADF {
@@ -216,8 +305,131 @@ func TestDRMOpensOnlyNvidiaDRM(t *testing.T) {
 	}
 }
 
+// TestDRMRejectedGoferOpenClosesHostFDs checks that a post-open rejection
+// closes the donated FD and its gofer copy.
+func TestDRMRejectedGoferOpenClosesHostFDs(t *testing.T) {
+	host := drmNvidiaHost()
+	root := useDRMFakeHost(t, host)
+	ctx := contexttest.Context(t)
+	serverFD, stopGofer := startDRMTestGofer(t, root)
+	devClient, err := devutil.NewGoferClient(ctx, "drm-rejected-open-test", serverFD)
+	if err != nil {
+		stopGofer()
+		t.Fatalf("NewGoferClient() failed: %v", err)
+	}
+	defer func() {
+		devClient.Close()
+		stopGofer()
+	}()
+	ctx = context.WithValue(ctx, devutil.CtxDevGoferClient, devClient)
+	nvp := newDRMTestNvproxy(t, nvconf.NewDriverVersion(570, 195, 3))
+	nvp.useDevGofer = true
+	renderPath := filepath.Join(root, "dri", "renderD128")
+	if got := countDRMOpenFDsToPath(t, renderPath); got != 0 {
+		t.Fatalf("%d render FDs are open before Open(), want 0", got)
+	}
+	file, err := openDRMRenderNodeFile(t, ctx, nvp, drmTestMinor, linux.O_RDWR|linux.O_DIRECT)
+	if file != nil {
+		file.DecRef(ctx)
+		t.Fatal("Open(O_DIRECT) returned a file, want EINVAL")
+	}
+	if err != linuxerr.EINVAL {
+		t.Fatalf("Open(O_DIRECT) = %v, want EINVAL", err)
+	}
+	if len(host.hostFDs) != 2 {
+		t.Fatalf("host got %d ioctls, want 2", len(host.hostFDs))
+	}
+	if got := countDRMOpenFDsToPath(t, renderPath); got != 0 {
+		t.Errorf("%d render FDs remain after rejected Open(), want 0", got)
+	}
+}
+
+// TestAnyDRMRenderDevicesOpen checks live render-FD accounting through open
+// and close without relying on a container spec.
+func TestAnyDRMRenderDevicesOpen(t *testing.T) {
+	Init()
+	host := drmNvidiaHost()
+	useDRMFakeHost(t, host)
+	ctx := contexttest.Context(t)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init failed: %v", err)
+	}
+	if _, err := Register(vfsObj, &Options{
+		DriverVersion: nvconf.NewDriverVersion(570, 195, 3),
+		DriverCaps:    nvconf.CapGraphics | nvconf.CapDisplay,
+		HostSettings:  &nvconf.HostSettings{},
+	}); err != nil {
+		t.Fatalf("Register() failed: %v", err)
+	}
+	if AnyDRMRenderDevicesOpen(vfsObj) {
+		t.Fatal("AnyDRMRenderDevicesOpen() = true before open, want false")
+	}
+	vd := vfsObj.NewAnonVirtualDentry("drm_live_fd_test")
+	defer vd.DecRef(ctx)
+	nvp := nvproxyFromVFS(vfsObj)
+	dev := &drmRenderDevice{nvp: nvp, minor: drmTestMinor}
+	file, err := dev.Open(ctx, vd.Mount(), vd.Dentry(), vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("Open() failed: %v", err)
+	}
+	if !AnyDRMRenderDevicesOpen(vfsObj) {
+		t.Fatal("AnyDRMRenderDevicesOpen() = false after open, want true")
+	}
+	file.DecRef(ctx)
+	if AnyDRMRenderDevicesOpen(vfsObj) {
+		t.Fatal("AnyDRMRenderDevicesOpen() = true after close, want false")
+	}
+}
+
+// TestDRMGoferDriverChangeRejected checks that every dev-gofer open validates
+// the driver bound to its new host file description.
+func TestDRMGoferDriverChangeRejected(t *testing.T) {
+	host := drmNvidiaHost()
+	root := useDRMFakeHost(t, host)
+	ctx := contexttest.Context(t)
+	serverFD, stopGofer := startDRMTestGofer(t, root)
+	devClient, err := devutil.NewGoferClient(ctx, "drm-driver-check-cache-test", serverFD)
+	if err != nil {
+		stopGofer()
+		t.Fatalf("NewGoferClient() failed: %v", err)
+	}
+	defer func() {
+		devClient.Close()
+		stopGofer()
+	}()
+	ctx = context.WithValue(ctx, devutil.CtxDevGoferClient, devClient)
+	nvp := newDRMTestNvproxy(t, nvconf.NewDriverVersion(570, 195, 3))
+	nvp.useDevGofer = true
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init failed: %v", err)
+	}
+	vd := vfsObj.NewAnonVirtualDentry("drm_driver_check_cache_test")
+	defer vd.DecRef(ctx)
+	dev := &drmRenderDevice{nvp: nvp, minor: drmTestMinor}
+	setDRMRenderClientForTest(nvp, drmTestMinor, devClient)
+	file, err := dev.Open(ctx, vd.Mount(), vd.Dentry(), vfs.OpenOptions{Flags: linux.O_RDWR})
+	if err != nil {
+		t.Fatalf("first Open() failed: %v", err)
+	}
+	file.DecRef(ctx)
+	host.strs[0] = "amdgpu"
+	file, err = dev.Open(ctx, vd.Mount(), vd.Dentry(), vfs.OpenOptions{Flags: linux.O_RDWR})
+	if file != nil {
+		file.DecRef(ctx)
+		t.Fatal("second Open() after backing driver change succeeded, want ENXIO")
+	}
+	if !linuxerr.Equals(linuxerr.ENXIO, err) {
+		t.Fatalf("second Open() after backing driver change = %v, want ENXIO", err)
+	}
+	if len(host.hostFDs) != 3 {
+		t.Errorf("host got %d validation ioctls, want 3", len(host.hostFDs))
+	}
+}
+
 func TestDRMRenderNodeHostOpenFlags(t *testing.T) {
-	const otherFlags = unix.O_APPEND | unix.O_NONBLOCK | unix.O_DSYNC
+	const otherFlags = unix.O_APPEND | unix.O_DSYNC
 	for _, c := range []struct {
 		name  string
 		flags uint32
@@ -242,6 +454,9 @@ func TestDRMRenderNodeHostOpenFlags(t *testing.T) {
 			}
 			if got, want := hostFlags&unix.O_ACCMODE, int(c.flags&unix.O_ACCMODE); got != want {
 				t.Errorf("host access mode = %#o, want %#o", got, want)
+			}
+			if hostFlags&unix.O_NONBLOCK == 0 {
+				t.Error("host file is not nonblocking")
 			}
 			if got := hostFlags & otherFlags; got != 0 {
 				t.Errorf("host file has flags %#o of the application's open", got)
@@ -425,6 +640,7 @@ func TestDRMHostIoctlsAreOnlyQueries(t *testing.T) {
 	rw := uint32(linux.IOC_READ | linux.IOC_WRITE)
 	want := []uintptr{
 		uintptr(drmIOC(rw, 0x00, 64)),
+		uintptr(drmIOC(rw, 0xa0, 64)),
 		uintptr(drmIOC(rw, 0x43, 20)),
 		uintptr(drmIOC(rw, 0x43, 28)),
 		uintptr(drmIOC(rw, 0x43, 32)),
@@ -681,7 +897,7 @@ func TestRegisterDRMRenderNode(t *testing.T) {
 				t.Fatalf("Register failed: %v", err)
 			}
 			for range 2 {
-				if err := RegisterDRMRenderNode(vfsObj, c.major, c.minor); err != nil {
+				if err := RegisterDRMRenderNode(vfsObj, c.major, c.minor, nil); err != nil {
 					t.Fatalf("RegisterDRMRenderNode failed: %v", err)
 				}
 			}
@@ -691,6 +907,51 @@ func TestRegisterDRMRenderNode(t *testing.T) {
 				t.Errorf("render node registered = %t, want %t", got, c.want)
 			}
 		})
+	}
+}
+
+// TestDRMRenderNodeClientsConcurrent checks that client registration and
+// removal remain serialized across independent dev-gofer clients.
+func TestDRMRenderNodeClientsConcurrent(t *testing.T) {
+	ctx := contexttest.Context(t)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		t.Fatalf("VFS init failed: %v", err)
+	}
+	Init()
+	if _, err := Register(vfsObj, &Options{
+		DriverVersion: nvconf.NewDriverVersion(570, 195, 3),
+		DriverCaps:    nvconf.CapGraphics | nvconf.CapDisplay,
+		HostSettings:  &nvconf.HostSettings{},
+	}); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	var writers sync.WaitGroup
+	for range 4 {
+		client := &devutil.GoferClient{}
+		writers.Add(1)
+		go func() {
+			defer writers.Done()
+			for range 32 {
+				if err := RegisterDRMRenderNode(vfsObj, linux.DRM_MAJOR, drmTestMinor, client); err != nil {
+					t.Errorf("RegisterDRMRenderNode failed: %v", err)
+					return
+				}
+				if !IsDRMRenderNodeClientAuthorized(vfsObj, linux.DRM_MAJOR, drmTestMinor, client) {
+					t.Error("registered client is unauthorized")
+					return
+				}
+				UnregisterDRMRenderNodeClient(vfsObj, client)
+				if IsDRMRenderNodeClientAuthorized(vfsObj, linux.DRM_MAJOR, drmTestMinor, client) {
+					t.Error("unregistered client remains authorized")
+					return
+				}
+			}
+		}()
+	}
+	writers.Wait()
+	if AnyDRMRenderNodeClientsAuthorized(vfsObj) {
+		t.Error("unregistered clients remain authorized")
 	}
 }
 

@@ -108,6 +108,7 @@ go_library(
 go_test(
     name = "nvproxy_test",
     srcs = [
+        "drm_identity_test.go",
         "drm_test.go",
         "modeset_test.go",
         "nvproxy_test.go",
@@ -116,17 +117,24 @@ go_test(
     deps = [
         "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
+        "//pkg/bpf",
         "//pkg/context",
+        "//pkg/devutil",
         "//pkg/errors/linuxerr",
+        "//pkg/lisafs",
         "//pkg/seccomp",
         "//pkg/sentry/arch",
         "//pkg/sentry/contexttest",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/kernel",
         "//pkg/sentry/kernel/auth",
         "//pkg/sentry/memmap",
         "//pkg/sentry/vfs",
+        "//pkg/unet",
         "//pkg/usermem",
         "//pkg/waiter",
+        "//runsc/config",
+        "//runsc/gofer/fs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

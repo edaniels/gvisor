@@ -12,6 +12,7 @@ go_library(
     ],
     visibility = [
         "//pkg/devutil:__pkg__",
+        "//pkg/sentry/devices/nvproxy:__pkg__",
         "//runsc:__subpackages__",
     ],
     deps = [

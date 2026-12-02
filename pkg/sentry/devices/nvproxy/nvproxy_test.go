@@ -15,13 +15,24 @@
 package nvproxy
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/devutil"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/seccomp"
+	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/unet"
+	"gvisor.dev/gvisor/runsc/config"
+	fsgofer "gvisor.dev/gvisor/runsc/gofer/fs"
 )
 
 func TestInit(t *testing.T) {
@@ -401,5 +412,115 @@ func TestPopularCapabilitySetsHaveDistinctFilters(t *testing.T) {
 			continue
 		}
 		capsByFilters[filters] = caps
+	}
+}
+
+// TestFrontendDirectFSHostFDIsBlocking checks frontend host flags after the
+// guest clears nonblocking mode on a descriptor from a donated dev directory.
+func TestFrontendDirectFSHostFDIsBlocking(t *testing.T) {
+	for _, c := range []struct {
+		name         string
+		donate       bool
+		wantNonblock uint32
+	}{
+		{name: "DirectFS", donate: true, wantNonblock: 0},
+		{name: "RPC", donate: false, wantNonblock: linux.O_NONBLOCK},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := t.TempDir()
+			if err := unix.Mkfifo(filepath.Join(root, "nvidiactl"), 0600); err != nil {
+				t.Fatalf("Mkfifo(nvidiactl) failed: %v", err)
+			}
+			serverFD, stopGofer := startFrontendFlagTestGofer(t, root, c.donate)
+			ctx := contexttest.Context(t)
+			devClient, err := devutil.NewGoferClient(ctx, "frontend-flags-test", serverFD)
+			if err != nil {
+				stopGofer()
+				t.Fatalf("NewGoferClient() failed: %v", err)
+			}
+			defer func() {
+				devClient.Close()
+				stopGofer()
+			}()
+			ctx = context.WithValue(ctx, devutil.CtxDevGoferClient, devClient)
+			vfsObj := &vfs.VirtualFilesystem{}
+			if err := vfsObj.Init(ctx); err != nil {
+				t.Fatalf("VFS init failed: %v", err)
+			}
+			Init()
+			if _, err := Register(vfsObj, &Options{
+				DriverVersion: nvconf.NewDriverVersion(570, 195, 3),
+				DriverCaps:    nvconf.DefaultDriverCaps,
+				HostSettings:  &nvconf.HostSettings{},
+				UseDevGofer:   true,
+			}); err != nil {
+				t.Fatalf("nvproxy.Register failed: %v", err)
+			}
+			registered := vfsObj.GetRegisteredDevice(vfs.CharDevice, nvgpu.NV_MAJOR_DEVICE_NUMBER, nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE)
+			dev, ok := registered.(*frontendDevice)
+			if !ok {
+				t.Fatalf("registered frontend = %T, want frontendDevice", registered)
+			}
+			vd := vfsObj.NewAnonVirtualDentry("frontend_flags_test")
+			defer vd.DecRef(ctx)
+			file, err := dev.Open(ctx, vd.Mount(), vd.Dentry(), vfs.OpenOptions{Flags: linux.O_RDWR | linux.O_NONBLOCK})
+			if err != nil {
+				t.Fatalf("frontend Open() failed: %v", err)
+			}
+			defer file.DecRef(ctx)
+			if err := file.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), file.StatusFlags()&^linux.O_NONBLOCK); err != nil {
+				t.Fatalf("SetStatusFlags() failed: %v", err)
+			}
+			guestNonblock := file.StatusFlags() & linux.O_NONBLOCK
+			frontend := file.Impl().(*frontendFD)
+			hostFlags, err := unix.FcntlInt(uintptr(frontend.hostFD), unix.F_GETFL, 0)
+			if err != nil {
+				t.Fatalf("F_GETFL failed: %v", err)
+			}
+			hostNonblock := uint32(hostFlags) & linux.O_NONBLOCK
+			t.Logf("frontend flags after clearing guest nonblocking: guest O_NONBLOCK=%#o host O_NONBLOCK=%#o", guestNonblock, hostNonblock)
+			if guestNonblock != 0 || hostNonblock != c.wantNonblock {
+				t.Fatalf("frontend nonblocking flags = guest %#o host %#o, want 0/%#o", guestNonblock, hostNonblock, c.wantNonblock)
+			}
+		})
+	}
+}
+
+// startFrontendFlagTestGofer serves root through an ordinary gofer that donates
+// its mount directory and permits FIFO opens.
+func startFrontendFlagTestGofer(t *testing.T, root string, donate bool) (int, func()) {
+	t.Helper()
+	if fsgofer.ProcSelfFD() < 0 {
+		if err := fsgofer.OpenProcSelfFD("/proc/self/fd"); err != nil {
+			t.Fatalf("OpenProcSelfFD() failed: %v", err)
+		}
+	}
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair() failed: %v", err)
+	}
+	socket, err := unet.NewSocket(fds[1])
+	if err != nil {
+		unix.Close(fds[0])
+		unix.Close(fds[1])
+		t.Fatalf("NewSocket() failed: %v", err)
+	}
+	server := lisafs.NewServer()
+	connImpl := fsgofer.NewConnectionImpl(&fsgofer.Config{
+		HostFifo:           config.HostFifoOpen,
+		DonateMountPointFD: donate,
+	})
+	conn, err := server.CreateConnection(socket, root, fsgofer.ConnectionOpts(false), connImpl)
+	if err != nil {
+		socket.Close()
+		server.Destroy()
+		unix.Close(fds[0])
+		t.Fatalf("CreateConnection() failed: %v", err)
+	}
+	server.StartConnection(conn)
+	return fds[0], func() {
+		_ = socket.Close()
+		server.Wait()
+		server.Destroy()
 	}
 }

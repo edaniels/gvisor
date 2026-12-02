@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/state"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 const (
@@ -92,6 +93,9 @@ func getTPUDeviceRemapIDs(ctx context.Context, k *kernel.Kernel, specs map[strin
 	for _, spec := range specs {
 		if spec.Linux != nil {
 			for _, dev := range spec.Linux.Devices {
+				if specutils.IsDRMCharDevice(dev) {
+					continue
+				}
 				if strings.HasPrefix(dev.Path, "/dev/vfio/") {
 					groupStr := strings.TrimPrefix(dev.Path, "/dev/vfio/")
 					if groupNum, err := strconv.ParseUint(groupStr, 10, 32); err == nil {

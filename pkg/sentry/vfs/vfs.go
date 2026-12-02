@@ -474,6 +474,9 @@ func (vfs *VirtualFilesystem) MknodAt(ctx context.Context, creds *auth.Credentia
 		// This method does not support scoped path resolution.
 		return linuxerr.EINVAL
 	}
+	if opts.OwnershipMask&^(linux.STATX_UID|linux.STATX_GID) != 0 || opts.OwnershipMask != 0 && !opts.ForSyntheticDevice {
+		return linuxerr.EINVAL
+	}
 
 	if !pop.Path.Begin.Ok() {
 		// pop.Path should not be empty in operations that create/delete files.

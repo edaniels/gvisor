@@ -111,7 +111,7 @@ func (t *Task) contextValue(key any, isTaskGoroutine bool) any {
 		t.mountNamespace.IncRef()
 		return t.mountNamespace
 	case devutil.CtxDevGoferClient:
-		return t.k.GetDevGoferClient(t.k.ContainerName(t.containerID))
+		return t.k.GetDevGoferClientByCID(t.containerID)
 	case inet.CtxStack:
 		return t.NetworkContext()
 	case inet.CtxNamespaceByFD:

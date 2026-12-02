@@ -1245,6 +1245,30 @@ func TestTPUProxyEnabled(t *testing.T) {
 			conf: config.Config{},
 			want: false,
 		},
+		{
+			name: "device-drm-at-accel-path-false",
+			spec: specs.Spec{
+				Linux: &specs.Linux{
+					Devices: []specs.LinuxDevice{
+						{Path: "/dev/accelerator/render", Type: "c", Major: 226, Minor: 128},
+					},
+				},
+			},
+			conf: config.Config{},
+			want: false,
+		},
+		{
+			name: "device-drm-at-vfio-path-false",
+			spec: specs.Spec{
+				Linux: &specs.Linux{
+					Devices: []specs.LinuxDevice{
+						{Path: "/dev/vfio/12", Type: "c", Major: 226, Minor: 128},
+					},
+				},
+			},
+			conf: config.Config{},
+			want: false,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := TPUProxyEnabled(&tc.spec, &tc.conf)

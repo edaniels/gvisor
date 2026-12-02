@@ -139,13 +139,13 @@ func CreateDeviceFile(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds 
 			return fmt.Errorf("failed to set UID/GID for device file %q: %w", pathname, err)
 		}
 	}
-	return createDeviceNumberSymlink(ctx, vfsObj, creds, root, pathname, major, minor, mode)
+	return CreateDeviceNumberSymlink(ctx, vfsObj, creds, root, pathname, major, minor, mode)
 }
 
-// createDeviceNumberSymlink creates a /dev/{char,block}/<major>:<minor>
+// CreateDeviceNumberSymlink creates a /dev/{char,block}/<major>:<minor>
 // symlink to the device special file at pathname. On Linux, udev maintains
 // these symlinks for all device nodes it manages (systemd: src/udev/udev-node.c).
-func createDeviceNumberSymlink(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, pathname string, major, minor uint32, mode linux.FileMode) error {
+func CreateDeviceNumberSymlink(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, root vfs.VirtualDentry, pathname string, major, minor uint32, mode linux.FileMode) error {
 	var subdir string
 	switch mode.FileType() {
 	case linux.S_IFCHR:

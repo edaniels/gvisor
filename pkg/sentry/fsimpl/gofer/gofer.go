@@ -1109,8 +1109,8 @@ type inode struct {
 	// impl is immutable.
 	//
 	// If impl is nil, this inode represents a synthetic file, i.e. a
-	// file that does not exist on the host filesystem. As of this writing, the
-	// only files that can be synthetic are sockets, pipes, and directories.
+	// file that does not exist on the host filesystem. Synthetic files can be
+	// sockets, pipes, directories, and character devices.
 	impl any // immutable
 }
 

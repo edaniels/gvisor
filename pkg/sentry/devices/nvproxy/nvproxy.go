@@ -255,6 +255,12 @@ type nvproxy struct {
 
 	fdsMu       fdsMutex `state:"nosave"`
 	frontendFDs map[*frontendFD]struct{}
+	// +checklocks:fdsMu
+	renderFDs map[*drmRenderFD]struct{} `state:"nosave"`
+	// renderClients holds the dev-gofer clients authorized for each render node.
+	//
+	// +checklocks:fdsMu
+	renderClients map[uint32]map[*devutil.GoferClient]struct{} `state:"nosave"`
 
 	clientsMu sync.RWMutex `state:"nosave"`
 	clients   map[nvgpu.Handle]*rootClient

@@ -16,6 +16,7 @@ package vfs
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 )
 
@@ -71,9 +72,35 @@ type MknodOptions struct {
 	DevMajor uint32
 	DevMinor uint32
 
+	// ForSyntheticDevice requests an in-memory character device without creating
+	// a host device node. Filesystems that cannot provide one return EPERM.
+	ForSyntheticDevice bool
+
+	// OwnershipMask contains STATX_UID and STATX_GID bits that select explicit
+	// ownership for a synthetic device.
+	OwnershipMask uint32
+
+	// UID and GID are the synthetic device ownership values selected by
+	// OwnershipMask.
+	UID uint32
+	GID uint32
+
 	// Endpoint is the endpoint to bind to the created file, if a socket file is
 	// being created for bind(2) on a Unix domain socket.
 	Endpoint transport.BoundEndpoint
+}
+
+// SyntheticDeviceOwnership returns the requested synthetic device ownership,
+// defaulting each unspecified ID to the filesystem credentials.
+func (opts *MknodOptions) SyntheticDeviceOwnership(creds *auth.Credentials) (auth.KUID, auth.KGID) {
+	kuid, kgid := creds.FilesystemKUID, creds.FilesystemKGID
+	if opts.OwnershipMask&linux.STATX_UID != 0 {
+		kuid = auth.KUID(opts.UID)
+	}
+	if opts.OwnershipMask&linux.STATX_GID != 0 {
+		kgid = auth.KGID(opts.GID)
+	}
+	return kuid, kgid
 }
 
 // MountFlags contains flags as specified for mount(2), e.g. MS_NOEXEC.

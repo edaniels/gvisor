@@ -15,6 +15,7 @@
 package boot
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path"
@@ -280,7 +281,7 @@ func setupContainerVFS(ctx context.Context, info *containerInfo, mntr *container
 	mnsRoot := mns.Root(rootCtx)
 	defer mnsRoot.DecRef(rootCtx)
 
-	if err := createDeviceFiles(rootCtx, rootCreds, info, mntr.l.k.VFS(), mnsRoot); err != nil {
+	if err := createDeviceFiles(rootCtx, rootCreds, info, mntr.l, mnsRoot); err != nil {
 		return fmt.Errorf("failed to create device files: %w", err)
 	}
 	procArgs.StartupTimeline.Reached("device files created")
@@ -989,7 +990,7 @@ func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, erro
 				return nil, fmt.Errorf("device gofer needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", filter.HostFSReadWrite, c.hostFS)
 			}
 		}
-		if err := c.l.k.AddDevGofer(c.containerName, c.devGoferFD.Release()); err != nil {
+		if err := c.l.k.AddDevGofer(c.containerID, c.containerName, c.devGoferFD.Release()); err != nil {
 			return nil, err
 		}
 	}
@@ -1985,13 +1986,284 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 	return nil
 }
 
-func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry) error {
+// afterSyntheticDRMRenderNodeCreationForTest runs after creating a synthetic
+// render alias below an existing parent.
+var afterSyntheticDRMRenderNodeCreationForTest func() error
+
+// createSyntheticDRMRenderNodeFileAtExistingParent creates a missing render
+// alias below an existing parent without creating a device node on the host.
+func createSyntheticDRMRenderNodeFileAtExistingParent(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	parent, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse(path.Dir(devSpec.Path)),
+		FollowFinalSymlink: true,
+	}, &vfs.GetDentryOptions{})
+	if err != nil {
+		return fmt.Errorf("opening render alias parent %q: %w", path.Dir(devSpec.Path), err)
+	}
+	defer parent.DecRef(ctx)
+	parentMount := vfsObj.NewDisconnectedMount(parent.Mount().Filesystem(), parent.Dentry(), &vfs.MountOptions{})
+	defer parentMount.DecRef(ctx)
+	parentRoot := vfs.MakeVirtualDentry(parentMount, parentMount.Root())
+	target := &vfs.PathOperation{
+		Root:               parentRoot,
+		Start:              parentRoot,
+		Path:               fspath.Parse(path.Base(devSpec.Path)),
+		FollowFinalSymlink: false,
+	}
+	options := vfs.MknodOptions{
+		Mode:               mode,
+		DevMajor:           major,
+		DevMinor:           minor,
+		ForSyntheticDevice: true,
+	}
+	if devSpec.UID != nil {
+		options.OwnershipMask |= linux.STATX_UID
+		options.UID = *devSpec.UID
+	}
+	if devSpec.GID != nil {
+		options.OwnershipMask |= linux.STATX_GID
+		options.GID = *devSpec.GID
+	}
+	if err := vfsObj.MknodAt(ctx, creds, target, &options); err != nil {
+		return fmt.Errorf("creating synthetic render alias %q: %w", devSpec.Path, err)
+	}
+	if afterSyntheticDRMRenderNodeCreationForTest != nil {
+		if err := afterSyntheticDRMRenderNodeCreationForTest(); err != nil {
+			return fmt.Errorf("running post-creation render alias test hook %q: %w", devSpec.Path, err)
+		}
+	}
+	return mountDRMRenderNodeReplacement(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+}
+
+// createSyntheticDRMRenderNodeFileWithMissingParent attaches a bounded tmpfs
+// at the first missing component and creates the remaining alias there.
+func createSyntheticDRMRenderNodeFileWithMissingParent(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	existingParent := path.Dir(devSpec.Path)
+	firstMissing := existingParent
+	for {
+		_, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+			Root:               root,
+			Start:              root,
+			Path:               fspath.Parse(existingParent),
+			FollowFinalSymlink: true,
+		}, &vfs.StatOptions{Mask: linux.STATX_TYPE})
+		if err == nil {
+			break
+		}
+		if !linuxerr.Equals(linuxerr.ENOENT, err) {
+			return fmt.Errorf("checking render alias parent %q: %w", existingParent, err)
+		}
+		firstMissing = existingParent
+		nextParent := path.Dir(existingParent)
+		if nextParent == existingParent {
+			return fmt.Errorf("finding existing render alias parent for %q: %w", devSpec.Path, err)
+		}
+		existingParent = nextParent
+	}
+	parent, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse(existingParent),
+		FollowFinalSymlink: true,
+	}, &vfs.GetDentryOptions{})
+	if err != nil {
+		return fmt.Errorf("opening existing render alias parent %q: %w", existingParent, err)
+	}
+	defer parent.DecRef(ctx)
+	parentMount := vfsObj.NewDisconnectedMount(parent.Mount().Filesystem(), parent.Dentry(), &vfs.MountOptions{})
+	defer parentMount.DecRef(ctx)
+	parentRoot := vfs.MakeVirtualDentry(parentMount, parentMount.Root())
+	if parent.Mount().Filesystem().FilesystemType().Name() == tmpfs.Name {
+		relativeParent := path.Dir(strings.TrimPrefix(path.Clean(devSpec.Path), path.Clean(existingParent)+"/"))
+		if relativeParent != "." {
+			if err := vfsObj.MkdirAllAt(ctx, relativeParent, parentRoot, creds, &vfs.MkdirOptions{Mode: 0755, ForSyntheticMountpoint: true}, true); err != nil {
+				return fmt.Errorf("creating guest render alias parents %q: %w", relativeParent, err)
+			}
+		}
+		return createSyntheticDRMRenderNodeFileAtExistingParent(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+	}
+
+	relativeAlias := strings.TrimPrefix(path.Clean(devSpec.Path), path.Clean(firstMissing)+"/")
+	inodeCount := 2 + strings.Count(relativeAlias, "/")
+	if path.Clean(firstMissing) == "/dev" {
+		inodeCount += 2
+	}
+	const minimumParentInodeLimit = 64
+	if inodeCount < minimumParentInodeLimit {
+		inodeCount = minimumParentInodeLimit
+	}
+	deviceMount, err := vfsObj.MountDisconnected(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{
+		Flags: parent.Mount().Options().Flags,
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalMount: true,
+			Data:          fmt.Sprintf("mode=0755,size=64K,nr_inodes=%d", inodeCount),
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("creating render alias parent filesystem %q: %w", firstMissing, err)
+	}
+	defer deviceMount.DecRef(ctx)
+	mountpointTarget := &vfs.PathOperation{
+		Root:               parentRoot,
+		Start:              parentRoot,
+		Path:               fspath.Parse(path.Base(firstMissing)),
+		FollowFinalSymlink: false,
+	}
+	if err := vfsObj.MknodAt(ctx, creds, mountpointTarget, &vfs.MknodOptions{
+		Mode:               linux.FileMode(linux.S_IFCHR | 0600),
+		DevMajor:           major,
+		DevMinor:           minor,
+		ForSyntheticDevice: true,
+	}); err != nil {
+		return fmt.Errorf("creating synthetic render alias parent mountpoint %q: %w", firstMissing, err)
+	}
+	connectedTarget := &vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse(firstMissing),
+		FollowFinalSymlink: false,
+	}
+	if err := vfsObj.ConnectMountAt(ctx, creds, deviceMount, connectedTarget); err != nil {
+		return fmt.Errorf("mounting render alias parent filesystem %q: %w", firstMissing, err)
+	}
+	var creationErr error
+	if remainingParent := path.Dir(relativeAlias); remainingParent != "." {
+		deviceRoot := vfs.MakeVirtualDentry(deviceMount, deviceMount.Root())
+		if err := vfsObj.MkdirAllAt(ctx, remainingParent, deviceRoot, creds, &vfs.MkdirOptions{Mode: 0755, ForSyntheticMountpoint: true}, true); err != nil {
+			creationErr = fmt.Errorf("creating remaining render alias parents %q: %w", remainingParent, err)
+		}
+	}
+	if creationErr == nil {
+		creationErr = createSyntheticDRMRenderNodeFileAtExistingParent(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+	}
+	if creationErr == nil && parent.Mount().ReadOnly() {
+		if err := vfsObj.SetMountReadOnly(deviceMount, true); err != nil {
+			creationErr = fmt.Errorf("setting render alias parent filesystem %q read-only: %w", firstMissing, err)
+		}
+	}
+	if creationErr != nil {
+		if cleanupErr := vfsObj.UmountAt(ctx, creds, connectedTarget, &vfs.UmountOptions{Flags: linux.MNT_DETACH}); cleanupErr != nil {
+			creationErr = errors.Join(creationErr, fmt.Errorf("unmounting render alias parent filesystem %q: %w", firstMissing, cleanupErr))
+		}
+		return creationErr
+	}
+	return nil
+}
+
+// createSyntheticDRMRenderNodeFile creates a missing render alias in memory
+// without creating a device node or parent directory in the host filesystem.
+func createSyntheticDRMRenderNodeFile(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	parentPath := path.Dir(devSpec.Path)
+	_, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse(parentPath),
+		FollowFinalSymlink: true,
+	}, &vfs.StatOptions{Mask: linux.STATX_TYPE})
+	if err == nil {
+		return createSyntheticDRMRenderNodeFileAtExistingParent(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+	}
+	if !linuxerr.Equals(linuxerr.ENOENT, err) {
+		return fmt.Errorf("checking render alias parent %q: %w", parentPath, err)
+	}
+	return createSyntheticDRMRenderNodeFileWithMissingParent(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+}
+
+// mountDRMRenderNodeReplacement mounts a bounded synthetic character device
+// over an existing alias without changing the containing mount or host source.
+func mountDRMRenderNodeReplacement(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	target := &vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse(devSpec.Path),
+		FollowFinalSymlink: false,
+	}
+	targetDentry, err := vfsObj.GetDentryAt(ctx, creds, target, &vfs.GetDentryOptions{})
+	if err != nil {
+		return fmt.Errorf("opening render alias %q: %w", devSpec.Path, err)
+	}
+	defer targetDentry.DecRef(ctx)
+	deviceMount, err := vfsObj.MountDisconnected(ctx, creds, "", tmpfs.Name, &vfs.MountOptions{GetFilesystemOptions: vfs.GetFilesystemOptions{
+		InternalMount: true,
+		Data:          "size=64K,nr_inodes=2",
+	}})
+	if err != nil {
+		return fmt.Errorf("creating render alias filesystem %q: %w", devSpec.Path, err)
+	}
+	defer deviceMount.DecRef(ctx)
+	deviceRoot := vfs.MakeVirtualDentry(deviceMount, deviceMount.Root())
+	if err := dev.CreateDeviceFile(ctx, vfsObj, creds, deviceRoot, "/render", major, minor, mode, devSpec.UID, devSpec.GID); err != nil {
+		return fmt.Errorf("creating render alias device %q: %w", devSpec.Path, err)
+	}
+	source, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
+		Root:  deviceRoot,
+		Start: deviceRoot,
+		Path:  fspath.Parse("/render"),
+	}, &vfs.GetDentryOptions{})
+	if err != nil {
+		return fmt.Errorf("opening render alias device %q: %w", devSpec.Path, err)
+	}
+	defer source.DecRef(ctx)
+	options := targetDentry.Mount().Options()
+	replacement := vfsObj.NewDisconnectedMount(source.Mount().Filesystem(), source.Dentry(), &options)
+	defer replacement.DecRef(ctx)
+	if err := vfsObj.ConnectMountAt(ctx, creds, replacement, target); err != nil {
+		return fmt.Errorf("mounting render alias %q: %w", devSpec.Path, err)
+	}
+	return nil
+}
+
+// replaceDRMRenderNodeFile replaces an existing alias with a bounded mount and
+// creates a missing alias as an in-memory character device.
+func replaceDRMRenderNodeFile(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode) error {
+	stat, err := vfsObj.StatAt(ctx, creds, &vfs.PathOperation{Root: root, Start: root, Path: fspath.Parse(devSpec.Path)}, &vfs.StatOptions{Mask: linux.STATX_BASIC_STATS})
+	switch {
+	case err == nil:
+		if stat.Mode&linux.S_IFMT == linux.S_IFCHR && stat.RdevMajor == major && stat.RdevMinor == minor {
+			mode = linux.FileMode(stat.Mode)
+			uid, gid := stat.UID, stat.GID
+			devSpec.UID = &uid
+			devSpec.GID = &gid
+		}
+		return mountDRMRenderNodeReplacement(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+	case linuxerr.Equals(linuxerr.ENOENT, err):
+		return createSyntheticDRMRenderNodeFile(ctx, creds, vfsObj, root, devSpec, major, minor, mode)
+	default:
+		return fmt.Errorf("checking existing render alias %q: %w", devSpec.Path, err)
+	}
+}
+
+func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *containerInfo, l *Loader, root vfs.VirtualDentry) error {
+	vfsObj := l.k.VFS()
 	if info.spec.Linux != nil {
+		var renderNodeMinors map[uint32]struct{}
+		if len(renderNodeDevicesInSpec(info.spec)) != 0 {
+			devClient := devutil.GoferClientFromContext(ctx)
+			if info.cid != l.root.cid {
+				if err := l.checkSubcontainerNvproxyDisplayAccess(info.spec, info.conf, info.cid, devClient); err != nil {
+					return err
+				}
+			}
+			displayRequested, err := nvproxyDisplayRequested(info.spec, info.conf)
+			if err != nil {
+				return err
+			}
+			if displayRequested {
+				renderNodeMinors, err = nvproxyRenderNodeMinorsFromGofer(ctx, devClient)
+				if err != nil {
+					return fmt.Errorf("failed to get DRM render nodes: %w", err)
+				}
+			}
+		}
 		// Register vfio control device early if TPUv5 is enabled, so that
-		// subsequent TPU devices can find the tpuproxy object.
+		// subsequent TPU devices can find the tpuproxy object. A DRM
+		// character device is never a TPU, whatever its path in the
+		// container.
 		tpuv5Enabled := false
 		for _, dev := range info.spec.Linux.Devices {
-			if tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
+			if !specutils.IsDRMCharDevice(dev) && tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
 				tpuv5Enabled = true
 				break
 			}
@@ -2001,10 +2273,13 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 				return fmt.Errorf("registering vfio driver: %w", err)
 			}
 		}
-
+		deviceCtx := ctx
+		if info.procArgs.MountNamespace != nil {
+			deviceCtx = vfs.WithMountNamespace(ctx, info.procArgs.MountNamespace)
+		}
 		// Create any device files specified in the spec.
 		for _, dev := range info.spec.Linux.Devices {
-			if err := createDeviceFile(ctx, creds, info, vfsObj, root, dev); err != nil {
+			if err := createDeviceFile(deviceCtx, creds, info, vfsObj, root, dev, renderNodeMinors); err != nil {
 				return err
 			}
 		}
@@ -2026,7 +2301,7 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 			return err
 		}
 		for _, nvidiaDev := range nvidiaDevs {
-			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev); err != nil {
+			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev, nil); err != nil {
 				return err
 			}
 		}
@@ -2064,7 +2339,7 @@ func nvidiaHookDevices(spec *specs.Spec, conf *config.Config, devInfo *nvproxy.D
 	return nvidiaDevs, nil
 }
 
-func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice) error {
+func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, renderNodeMinors map[uint32]struct{}) error {
 	mode := linux.FileMode(0666)
 	if devSpec.FileMode != nil {
 		mode = linux.FileMode(devSpec.FileMode.Perm())
@@ -2084,6 +2359,9 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		mode |= linux.S_IFIFO
 	default:
 		return fmt.Errorf("specified device at %q has invalid type %q", devSpec.Path, devSpec.Type)
+	}
+	if specutils.IsDRMCharDevice(devSpec) {
+		return createDRMDeviceFile(ctx, creds, vfsObj, root, devSpec, major, minor, mode, renderNodeMinors)
 	}
 	// Convert host-assigned device major numbers to sentry-assigned ones.
 	if strings.HasPrefix(devSpec.Path, "/dev/vfio") || strings.HasPrefix(devSpec.Path, "/dev/accel") {
@@ -2121,6 +2399,48 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 			major = nvMajor
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
 		}
+	}
+	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
+}
+
+// createDRMDeviceFile creates the device file of devSpec, a DRM character
+// device in the container spec numbered major and minor. If renderNodeMinors
+// contains minor, it first registers the nvproxy render node device for that
+// number and authorizes the context's dev-gofer client to open it, which
+// nvproxy does only with the display capability. The verified device number
+// selects the device, whatever devSpec's path in the container, as the dev
+// gofer exposes render nodes by number, so no path makes it a TPU, VFIO or
+// other NVIDIA device. It returns an error if another device has the number.
+func createDRMDeviceFile(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode, renderNodeMinors map[uint32]struct{}) error {
+	_, verified := renderNodeMinors[minor]
+	verified = verified && specutils.IsDRMRenderNodeDevice(devSpec)
+	if verified {
+		if err := nvproxy.RegisterDRMRenderNode(vfsObj, major, minor, devutil.GoferClientFromContext(ctx)); err != nil {
+			return fmt.Errorf("registering render node %q: %w", devSpec.Path, err)
+		}
+		if err := replaceDRMRenderNodeFile(ctx, creds, vfsObj, root, devSpec, major, minor, mode); err != nil {
+			return fmt.Errorf("replacing render node %q: %w", devSpec.Path, err)
+		}
+		// Device-number links are finalized through /dev. Skip only when that
+		// receiving mount is read-only.
+		devDentry, err := vfsObj.GetDentryAt(ctx, creds, &vfs.PathOperation{
+			Root:               root,
+			Start:              root,
+			Path:               fspath.Parse("/dev"),
+			FollowFinalSymlink: true,
+		}, &vfs.GetDentryOptions{})
+		if linuxerr.Equals(linuxerr.ENOENT, err) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("checking render device-number mount %q: %w", devSpec.Path, err)
+		}
+		readOnly := devDentry.Mount().ReadOnly()
+		devDentry.DecRef(ctx)
+		if readOnly {
+			return nil
+		}
+		return dev.CreateDeviceNumberSymlink(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode)
 	}
 	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
 }
