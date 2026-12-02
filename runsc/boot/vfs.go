@@ -990,7 +990,7 @@ func (c *containerMounter) prepareMounts(conf *config.Config) ([]mountInfo, erro
 				return nil, fmt.Errorf("device gofer needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", filter.HostFSReadWrite, c.hostFS)
 			}
 		}
-		if err := c.l.k.AddDevGofer(c.containerName, c.devGoferFD.Release()); err != nil {
+		if err := c.l.k.AddDevGofer(c.containerID, c.containerName, c.devGoferFD.Release()); err != nil {
 			return nil, err
 		}
 	}
@@ -1988,11 +1988,26 @@ func (c *containerMounter) configureRestore(restoreMnts *restoreMounts) error {
 
 func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry) error {
 	if info.spec.Linux != nil {
+		var renderNodeMinors map[uint32]struct{}
+		if len(renderNodeDevicesInSpec(info.spec)) != 0 {
+			displayRequested, err := nvproxyDisplayRequested(info.spec, info.conf)
+			if err != nil {
+				return err
+			}
+			if displayRequested {
+				renderNodeMinors, err = nvproxyRenderNodeMinorsFromGofer(ctx, devutil.GoferClientFromContext(ctx))
+				if err != nil {
+					return fmt.Errorf("failed to get DRM render nodes: %w", err)
+				}
+			}
+		}
 		// Register vfio control device early if TPUv5 is enabled, so that
-		// subsequent TPU devices can find the tpuproxy object.
+		// subsequent TPU devices can find the tpuproxy object. A DRM
+		// character device is never a TPU, whatever its path in the
+		// container.
 		tpuv5Enabled := false
 		for _, dev := range info.spec.Linux.Devices {
-			if tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
+			if !specutils.IsDRMCharDevice(dev) && tpuproxy.TPUv5DeviceRegex.MatchString(dev.Path) {
 				tpuv5Enabled = true
 				break
 			}
@@ -2005,7 +2020,7 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 
 		// Create any device files specified in the spec.
 		for _, dev := range info.spec.Linux.Devices {
-			if err := createDeviceFile(ctx, creds, info, vfsObj, root, dev); err != nil {
+			if err := createDeviceFile(ctx, creds, info, vfsObj, root, dev, renderNodeMinors); err != nil {
 				return err
 			}
 		}
@@ -2027,7 +2042,7 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 			return err
 		}
 		for _, nvidiaDev := range nvidiaDevs {
-			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev); err != nil {
+			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev, nil); err != nil {
 				return err
 			}
 		}
@@ -2065,7 +2080,7 @@ func nvidiaHookDevices(spec *specs.Spec, conf *config.Config, devInfo *nvproxy.D
 	return nvidiaDevs, nil
 }
 
-func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice) error {
+func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, renderNodeMinors map[uint32]struct{}) error {
 	mode := linux.FileMode(0666)
 	if devSpec.FileMode != nil {
 		mode = linux.FileMode(devSpec.FileMode.Perm())
@@ -2085,6 +2100,9 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		mode |= linux.S_IFIFO
 	default:
 		return fmt.Errorf("specified device at %q has invalid type %q", devSpec.Path, devSpec.Type)
+	}
+	if specutils.IsDRMCharDevice(devSpec) {
+		return createDRMDeviceFile(ctx, creds, vfsObj, root, devSpec, major, minor, mode, renderNodeMinors)
 	}
 	// Convert host-assigned device major numbers to sentry-assigned ones.
 	if strings.HasPrefix(devSpec.Path, "/dev/vfio") || strings.HasPrefix(devSpec.Path, "/dev/accel") {
@@ -2121,6 +2139,23 @@ func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *contai
 		if nvMajor != 0 && major != nvMajor {
 			major = nvMajor
 			log.Infof("Switching %s device major number from %d to %d", devSpec.Path, devSpec.Major, major)
+		}
+	}
+	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)
+}
+
+// createDRMDeviceFile creates the device file of devSpec, a DRM character
+// device in the container spec numbered major and minor. If renderNodeMinors
+// contains minor, it first registers the nvproxy render node device for that
+// number and authorizes the context's dev-gofer client to open it, which
+// nvproxy does only with the display capability. The verified device number
+// selects the device, whatever devSpec's path in the container, as the dev
+// gofer exposes render nodes by number, so no path makes it a TPU, VFIO or
+// other NVIDIA device. It returns an error if another device has the number.
+func createDRMDeviceFile(ctx context.Context, creds *auth.Credentials, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice, major, minor uint32, mode linux.FileMode, renderNodeMinors map[uint32]struct{}) error {
+	if _, ok := renderNodeMinors[minor]; specutils.IsDRMRenderNodeDevice(devSpec) && ok {
+		if err := nvproxy.RegisterDRMRenderNode(vfsObj, major, minor, devutil.GoferClientFromContext(ctx)); err != nil {
+			return fmt.Errorf("registering render node %q: %w", devSpec.Path, err)
 		}
 	}
 	return dev.CreateDeviceFile(ctx, vfsObj, creds, root, devSpec.Path, major, minor, mode, devSpec.UID, devSpec.GID)

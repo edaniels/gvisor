@@ -179,11 +179,36 @@ if [[ "${BUILDKITE_COMMAND:-}" =~ "pipeline upload" ]]; then
   # Skip GPU tests if the change doesn't affect GPU functionality.
   gpu_paths=(
     images/gpu
+    pkg/abi/linux/dev.go
     pkg/abi/nvgpu
+    pkg/devutil
+    pkg/lisafs
     pkg/sentry/devices/nvproxy
+    pkg/sentry/kernel/kernel.go
+    pkg/sentry/kernel/task_context.go
     pkg/test/dockerutil/gpu.go
-    runsc/specutils/nvidia.go
+    runsc/boot/BUILD
+    runsc/boot/loader.go
+    runsc/boot/nvproxy.go
+    runsc/boot/nvproxy_render_identity_test.go
+    runsc/boot/nvproxy_test.go
+    runsc/boot/restore.go
+    runsc/boot/vfs.go
+    runsc/cmd/gofer.go
     runsc/cmd/nvproxy
+    runsc/cmd/sandboxsetup/BUILD
+    runsc/cmd/sandboxsetup/gofer_mount.go
+    runsc/cmd/sandboxsetup/gofer_mount_test.go
+    runsc/config/config.go
+    runsc/container/BUILD
+    runsc/container/container.go
+    runsc/container/devices.go
+    runsc/container/devices_test.go
+    runsc/gofer/fs/BUILD
+    runsc/gofer/fs/lisafs.go
+    runsc/specutils/nvidia.go
+    runsc/specutils/specutils.go
+    runsc/specutils/specutils_test.go
     test/gpu
     tools/gpu
     tools/nvidia_driver_differ

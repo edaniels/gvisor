@@ -20,9 +20,11 @@ import (
 	"context"
 	"flag"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/docker/docker/api/types/container"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -36,10 +38,17 @@ var expectGVisor = flag.Bool("expect-gvisor", false, "require the probe results 
 // displayProbe opens the render node in argv[1] and /dev/nvidia-modeset, and
 // prints one "key value" line per result.
 const displayProbe = `
-import ctypes, errno, os, sys
+import ctypes, errno, os, platform, select, signal, struct, sys, time
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.ioctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]
+libc.read.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
+libc.read.restype = ctypes.c_ssize_t
+libc.pread.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_longlong]
+libc.pread.restype = ctypes.c_ssize_t
+
+signal.signal(signal.SIGUSR1, lambda signum, frame: None)
+signal.siginterrupt(signal.SIGUSR1, True)
 
 def ioctl(fd, cmd, arg):
     if libc.ioctl(fd, cmd, arg) < 0:
@@ -49,6 +58,137 @@ def ioctl(fd, cmd, arg):
 def iowr(nr, size):
     return (3 << 30) | (size << 16) | (ord("d") << 8) | nr
 
+PTRACE_TRACEME = 0
+PTRACE_DETACH = 17
+PTRACE_SYSCALL = 24
+PTRACE_SETOPTIONS = 0x4200
+PTRACE_GETREGSET = 0x4204
+PTRACE_O_TRACESYSGOOD = 1
+
+libc.ptrace.argtypes = [ctypes.c_ulong, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+libc.ptrace.restype = ctypes.c_long
+
+class Registers(ctypes.Structure):
+    _fields_ = [("values", ctypes.c_ulonglong * 34)]
+
+class Iovec(ctypes.Structure):
+    _fields_ = [("base", ctypes.c_void_p), ("length", ctypes.c_size_t)]
+
+def check_ptrace(result):
+    if result == -1:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+
+def waitpid_until(child, options, deadline, waitpid=os.waitpid):
+    while True:
+        waited, status = waitpid(child, options | os.WNOHANG)
+        if waited == child:
+            return child, status
+        if time.monotonic() >= deadline:
+            raise OSError(errno.ETIMEDOUT, os.strerror(errno.ETIMEDOUT))
+        time.sleep(0.001)
+
+def reap_child(child, deadline, waitpid=os.waitpid):
+    while True:
+        _, status = waitpid_until(child, 0, deadline, waitpid)
+        if os.WIFEXITED(status) or os.WIFSIGNALED(status):
+            return
+
+def syscall_number_at_entry(child):
+    regs = Registers()
+    iov = Iovec(ctypes.cast(ctypes.byref(regs), ctypes.c_void_p), ctypes.sizeof(regs))
+    check_ptrace(libc.ptrace(PTRACE_GETREGSET, child, ctypes.c_void_p(1), ctypes.byref(iov)))
+    return regs.values[8 if platform.machine() == "aarch64" else 15]
+
+def interrupt_result(fd, op):
+    deadline = time.monotonic() + 5
+    result_read, result_write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        try:
+            os.close(result_read)
+            check_ptrace(libc.ptrace(PTRACE_TRACEME, 0, None, None))
+            os.kill(os.getpid(), signal.SIGSTOP)
+            buf = ctypes.create_string_buffer(1)
+            ctypes.set_errno(0)
+            if op == "read":
+                ret = libc.read(fd, buf, 1)
+            else:
+                ret = libc.pread(fd, buf, 1, 0)
+            os.write(result_write, struct.pack("qi", ret, ctypes.get_errno()))
+        finally:
+            os._exit(0)
+    os.close(result_write)
+    reaped = False
+    stage = "INITIAL_STOP"
+    try:
+        _, status = waitpid_until(child, 0, deadline)
+        if not os.WIFSTOPPED(status):
+            reaped = True
+            return "NO_INITIAL_STOP"
+        check_ptrace(libc.ptrace(PTRACE_SETOPTIONS, child, None, ctypes.c_void_p(PTRACE_O_TRACESYSGOOD)))
+        check_ptrace(libc.ptrace(PTRACE_SYSCALL, child, None, None))
+        if op == "read":
+            expected = 63 if platform.machine() == "aarch64" else 0
+        else:
+            expected = 67 if platform.machine() == "aarch64" else 17
+        stage = "SYSCALL_ENTRY"
+        for _ in range(32):
+            _, status = waitpid_until(child, 0, deadline)
+            if not os.WIFSTOPPED(status):
+                reaped = True
+                return "NO_SYSCALL_STOP"
+            if os.WSTOPSIG(status) != signal.SIGTRAP | 0x80:
+                check_ptrace(libc.ptrace(PTRACE_SYSCALL, child, None, None))
+                continue
+            actual = syscall_number_at_entry(child)
+            if actual == expected:
+                break
+            check_ptrace(libc.ptrace(PTRACE_SYSCALL, child, None, None))
+        else:
+            return "SYSCALL_NOT_REACHED"
+        check_ptrace(libc.ptrace(PTRACE_DETACH, child, None, None))
+        stage = "BLOCKED"
+        blocked_deadline = min(deadline, time.monotonic() + 2)
+        while True:
+            waited, status = os.waitpid(child, os.WNOHANG)
+            if waited == child:
+                reaped = True
+                data = os.read(result_read, struct.calcsize("qi"))
+                ret, err = struct.unpack("qi", data)
+                return "EARLY_%s" % errno.errorcode.get(err, ret)
+            with open("/proc/%d/stat" % child) as stat_file:
+                state = stat_file.read().rsplit(") ", 1)[1].split()[0]
+            if state == "S":
+                break
+            if time.monotonic() >= blocked_deadline:
+                return "NOT_BLOCKED_%s" % state
+        os.kill(child, signal.SIGUSR1)
+        stage = "RESULT"
+        ready, _, _ = select.select([result_read], [], [], max(0, deadline - time.monotonic()))
+        if not ready:
+            return "TIMEOUT"
+        data = os.read(result_read, struct.calcsize("qi"))
+        ret, err = struct.unpack("qi", data)
+        waitpid_until(child, 0, deadline)
+        reaped = True
+        if ret >= 0:
+            return "RET_%d" % ret
+        return errno.errorcode.get(err, str(err))
+    except OSError as e:
+        return "PROBE_%s_ERROR_%d" % (stage, e.errno)
+    finally:
+        os.close(result_read)
+        if not reaped:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                reap_child(child, time.monotonic() + 1)
+            except (ChildProcessError, TimeoutError):
+                pass
+
 class DRMVersion(ctypes.Structure):
     _fields_ = [("major", ctypes.c_int), ("minor", ctypes.c_int),
                 ("patchlevel", ctypes.c_int),
@@ -56,7 +196,7 @@ class DRMVersion(ctypes.Structure):
                 ("date_len", ctypes.c_size_t), ("date", ctypes.c_void_p),
                 ("desc_len", ctypes.c_size_t), ("desc", ctypes.c_void_p)]
 
-def probe_render_node(path):
+def probe_render_node(path, extended):
     try:
         fd = os.open(path, os.O_RDWR)
     except OSError as e:
@@ -68,6 +208,9 @@ def probe_render_node(path):
     version = DRMVersion(name_len=len(name), name=ctypes.addressof(name))
     print("version", ioctl(fd, iowr(0x00, ctypes.sizeof(DRMVersion)), ctypes.byref(version)))
     print("version_name", name.value.decode())
+    if extended:
+        print("read_interrupted", interrupt_result(fd, "read"))
+        print("pread_interrupted", interrupt_result(fd, "pread"))
     os.close(fd)
 
 def probe_modeset():
@@ -79,9 +222,41 @@ def probe_modeset():
     print("modeset_open OK")
     os.close(fd)
 
-probe_render_node(sys.argv[1])
+probe_render_node(sys.argv[1], True)
 probe_modeset()
 `
+
+// TestReapChildConsumesStopThenSignaled checks that cleanup consumes a pending
+// ptrace stop before reaping the child's terminal signal.
+func TestReapChildConsumesStopThenSignaled(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatalf("display probe requires python3: %v", err)
+	}
+	probe := strings.SplitN(displayProbe, "class DRMVersion", 2)[0] + `
+child = 123
+events = [(child, (signal.SIGSTOP << 8) | 0x7f), (child, signal.SIGKILL)]
+calls = []
+def fake_waitpid(pid, options):
+    assert pid == child
+    assert options == os.WNOHANG
+    calls.append(pid)
+    return events[len(calls) - 1]
+reap_child(child, time.monotonic() + 1, fake_waitpid)
+assert len(calls) == 2, "consumed %d wait events, want 2" % len(calls)
+print("REAP_SEQUENCE_PASSED")
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	output, err := exec.CommandContext(ctx, python, "-c", probe).CombinedOutput()
+	if err != nil {
+		t.Fatalf("stopped-then-signaled cleanup probe failed: %v\n%s", err, output)
+	}
+	if !strings.Contains(string(output), "REAP_SEQUENCE_PASSED") {
+		t.Fatalf("cleanup probe did not reach its completion marker:\n%s", output)
+	}
+	t.Logf("cleanup probe output: %s", strings.TrimSpace(string(output)))
+}
 
 // nvidiaRenderNode returns the path of the render node of an NVIDIA GPU on the
 // host, or "" if there is none.
@@ -103,6 +278,14 @@ func nvidiaRenderNode(t *testing.T) string {
 	return ""
 }
 
+// otherRenderNodePath returns a render node path other than hostPath.
+func otherRenderNodePath(hostPath string) string {
+	if hostPath == "/dev/dri/renderD128" {
+		return "/dev/dri/renderD129"
+	}
+	return "/dev/dri/renderD128"
+}
+
 // displayAllowed returns true if the runtime's flags allow the display driver
 // capability.
 func displayAllowed() (bool, error) {
@@ -119,11 +302,14 @@ func displayAllowed() (bool, error) {
 
 // TestDisplayDevices checks that a container requesting the display capability
 // starts, and probes the NVIDIA render node and /dev/nvidia-modeset in it, with
-// runc and with gVisor. The test maps both host devices into the container,
-// since libnvidia-container never provides a render node, so the runc results
-// show what the host devices do. gVisor fails with ENXIO to open a device that
-// nvproxy does not serve. --expect-gvisor selects the gVisor results, and then
-// the test also fails unless the runtime allows the display capability.
+// runc and with gVisor. The render node has a different path in the container,
+// so the test does not depend on the host path. The test maps both host devices
+// into the container explicitly, since libnvidia-container never provides a
+// render node, and requires both devices to open. The probe also checks that
+// read and pread block until interrupted under both runc and runsc.
+// --expect-gvisor selects the gVisor results, and then the test also fails
+// unless the runtime allows
+// the display capability.
 func TestDisplayDevices(t *testing.T) {
 	ctx := context.Background()
 	renderNode := nvidiaRenderNode(t)
@@ -155,14 +341,16 @@ func TestDisplayDevices(t *testing.T) {
 	}
 	opts.Image = "basic/python"
 	opts.Entrypoint = []string{"python3"}
-	for _, dev := range []string{renderNode, "/dev/nvidia-modeset"} {
-		opts.Devices = append(opts.Devices, container.DeviceMapping{
-			PathOnHost:        dev,
-			PathInContainer:   dev,
-			CgroupPermissions: "rwm",
-		})
+	opts.CapAdd = append(opts.CapAdd, "SYS_PTRACE")
+	containerRenderNode := otherRenderNodePath(renderNode)
+	for _, dev := range []container.DeviceMapping{
+		{PathOnHost: renderNode, PathInContainer: containerRenderNode},
+		{PathOnHost: "/dev/nvidia-modeset", PathInContainer: "/dev/nvidia-modeset"},
+	} {
+		dev.CgroupPermissions = "rwm"
+		opts.Devices = append(opts.Devices, dev)
 	}
-	out, err := c.Run(ctx, opts, "-c", displayProbe, renderNode)
+	out, err := c.Run(ctx, opts, "-c", displayProbe, containerRenderNode)
 	if err != nil {
 		t.Fatalf("failed to run the probe: %v, output:\n%s", err, out)
 	}
@@ -185,12 +373,18 @@ func TestDisplayDevices(t *testing.T) {
 		{
 			name: "render_node",
 			want: map[string]string{
-				"render_open":  "OK",
-				"version":      "OK",
-				"version_name": "nvidia-drm",
+				"render_open":       "OK",
+				"version":           "OK",
+				"version_name":      "nvidia-drm",
+				"read_interrupted":  "EINTR",
+				"pread_interrupted": "EINTR",
 			},
 			gVisorWant: map[string]string{
-				"render_open": "ENXIO",
+				"render_open":       "OK",
+				"version":           "OK",
+				"version_name":      "nvidia-drm",
+				"read_interrupted":  "EINTR",
+				"pread_interrupted": "EINTR",
 			},
 		},
 		{

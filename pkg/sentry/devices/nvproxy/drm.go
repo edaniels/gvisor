@@ -38,20 +38,22 @@ import (
 
 // nvidia-drm render nodes are /dev/dri/renderD<minor>. NVIDIA's OpenGL,
 // Vulkan, EGL and NvFBC libraries use one to identify the GPU. nvproxy exposes
-// them only with the display driver capability. Only DRM_IOCTL_VERSION and
-// DRM_IOCTL_NVIDIA_GET_DEV_INFO reach the host. nvproxy answers
-// DRM_IOCTL_GET_CAP itself and refuses every other ioctl and mmap.
+// them only with the display driver capability. Only DRM_IOCTL_VERSION,
+// DRM_IOCTL_MODE_GETRESOURCES and DRM_IOCTL_NVIDIA_GET_DEV_INFO reach the host.
+// nvproxy answers DRM_IOCTL_GET_CAP itself and refuses every other ioctl and
+// mmap.
 const (
 	drmIoctlType = 'd'
 
 	// Ioctl numbers from include/uapi/drm/drm.h and
 	// kernel-open/nvidia-drm/nv_drm_common_ioctl.h.
-	drmIoctlVersion      = 0xc0406400 // DRM_IOCTL_VERSION, struct drm_version
-	drmIoctlGetCap       = 0xc010640c // DRM_IOCTL_GET_CAP, struct drm_get_cap
-	drmIoctlSetClientCap = 0x4010640d // DRM_IOCTL_SET_CLIENT_CAP, struct drm_set_client_cap
-	drmIoctlAuthMagic    = 0x40046411 // DRM_IOCTL_AUTH_MAGIC, struct drm_auth
-	drmIoctlSetMaster    = 0x0000641e // DRM_IOCTL_SET_MASTER, no argument
-	drmNvGetDevInfoNr    = 0x43       // DRM_COMMAND_BASE + DRM_NVIDIA_GET_DEV_INFO
+	drmIoctlVersion          = 0xc0406400 // DRM_IOCTL_VERSION, struct drm_version
+	drmIoctlModeGetResources = 0xc04064a0 // DRM_IOCTL_MODE_GETRESOURCES, struct drm_mode_card_res
+	drmIoctlGetCap           = 0xc010640c // DRM_IOCTL_GET_CAP, struct drm_get_cap
+	drmIoctlSetClientCap     = 0x4010640d // DRM_IOCTL_SET_CLIENT_CAP, struct drm_set_client_cap
+	drmIoctlAuthMagic        = 0x40046411 // DRM_IOCTL_AUTH_MAGIC, struct drm_auth
+	drmIoctlSetMaster        = 0x0000641e // DRM_IOCTL_SET_MASTER, no argument
+	drmNvGetDevInfoNr        = 0x43       // DRM_COMMAND_BASE + DRM_NVIDIA_GET_DEV_INFO
 
 	// drmVersionStringMaxBytes is the most that nvproxy copies of each string
 	// that DRM_IOCTL_VERSION returns.
@@ -77,6 +79,10 @@ var drmOpenFailureLimit = rate.NewLimiter(rate.Every(time.Minute), 1)
 // drmHostIoctl is the function that issues cmd on the host render node hostFD
 // with buf as its argument, which tests replace with a fake nvidia-drm.
 var drmHostIoctl = drmIoctlInvoke
+
+// drmHostFstat stats an open host render node, which tests replace with a fake
+// character device.
+var drmHostFstat = unix.Fstat
 
 // drmHostDevDir is the host directory whose dri directory holds the render
 // nodes that nvproxy opens without a dev gofer, which tests replace.
@@ -123,9 +129,10 @@ var drmDevInfoSizes = []uint32{20, 28, 32, 36}
 
 // drmHostIoctls returns the render node ioctls that nvproxy sends to the host,
 // for the seccomp filters. GET_DEV_INFO takes a fixed-size argument with no
-// pointers, and nvproxy replaces the string buffers of VERSION with its own.
+// pointers, MODE_GETRESOURCES takes a zeroed fixed-size argument, and nvproxy
+// replaces the string buffers of VERSION with its own.
 func drmHostIoctls() []uintptr {
-	ioctls := []uintptr{drmIoctlVersion}
+	ioctls := []uintptr{drmIoctlVersion, drmIoctlModeGetResources}
 	for _, size := range drmDevInfoSizes {
 		ioctls = append(ioctls, uintptr(drmIOWR(drmNvGetDevInfoNr, size)))
 	}
@@ -133,11 +140,11 @@ func drmHostIoctls() []uintptr {
 }
 
 // RegisterDRMRenderNode registers a render node device for the character
-// device major and minor in vfsObj. It does nothing if nvproxy is not
-// registered with the display capability, if major and minor cannot number a
-// render node, or if the device is already registered. It returns an error if
-// another device has the number.
-func RegisterDRMRenderNode(vfsObj *vfs.VirtualFilesystem, major, minor uint32) error {
+// device major and minor in vfsObj and authorizes devClient to open it. It does
+// nothing if nvproxy is not registered with the display capability or if major
+// and minor cannot number a render node. It adds devClient to an existing
+// render registration and returns an error if another device has the number.
+func RegisterDRMRenderNode(vfsObj *vfs.VirtualFilesystem, major, minor uint32, devClient *devutil.GoferClient) error {
 	if major != linux.DRM_MAJOR || minor < linux.DRM_RENDER_MINOR_MIN || minor > linux.DRM_MINOR_MAX {
 		return nil
 	}
@@ -149,10 +156,68 @@ func RegisterDRMRenderNode(vfsObj *vfs.VirtualFilesystem, major, minor uint32) e
 		nvp:   nvp,
 		minor: minor,
 	}, &vfs.RegisterDeviceOptions{GroupName: "drm"})
-	if _, ok := vfsObj.GetRegisteredDevice(vfs.CharDevice, major, minor).(*drmRenderDevice); ok {
-		return nil
+	dev, ok := vfsObj.GetRegisteredDevice(vfs.CharDevice, major, minor).(*drmRenderDevice)
+	if !ok {
+		return err
 	}
-	return err
+	nvp.fdsMu.Lock()
+	defer nvp.fdsMu.Unlock()
+	if dev.clients == nil {
+		dev.clients = make(map[*devutil.GoferClient]struct{})
+	}
+	dev.clients[devClient] = struct{}{}
+	if nvp.renderDevices == nil {
+		nvp.renderDevices = make(map[uint32]*drmRenderDevice)
+	}
+	nvp.renderDevices[minor] = dev
+	return nil
+}
+
+// UnregisterDRMRenderNodeClient removes devClient's authorization to open
+// render nodes without removing authorization from other client instances.
+func UnregisterDRMRenderNodeClient(vfsObj *vfs.VirtualFilesystem, devClient *devutil.GoferClient) {
+	nvp := nvproxyFromVFS(vfsObj)
+	if nvp == nil {
+		return
+	}
+	nvp.fdsMu.Lock()
+	defer nvp.fdsMu.Unlock()
+	for _, dev := range nvp.renderDevices {
+		delete(dev.clients, devClient)
+	}
+}
+
+// IsDRMRenderNodeRegistered reports whether major and minor identify a
+// registered nvproxy render node.
+func IsDRMRenderNodeRegistered(vfsObj *vfs.VirtualFilesystem, major, minor uint32) bool {
+	_, ok := vfsObj.GetRegisteredDevice(vfs.CharDevice, major, minor).(*drmRenderDevice)
+	return ok
+}
+
+// IsDRMRenderNodeClientAuthorized reports whether devClient is authorized to
+// open the render node numbered major and minor.
+func IsDRMRenderNodeClientAuthorized(vfsObj *vfs.VirtualFilesystem, major, minor uint32, devClient *devutil.GoferClient) bool {
+	dev, ok := vfsObj.GetRegisteredDevice(vfs.CharDevice, major, minor).(*drmRenderDevice)
+	return ok && dev.clientAuthorized(devClient)
+}
+
+// AnyDRMRenderNodeClientsAuthorized reports whether any nonnil dev-gofer
+// client is authorized to open a registered render node.
+func AnyDRMRenderNodeClientsAuthorized(vfsObj *vfs.VirtualFilesystem) bool {
+	nvp := nvproxyFromVFS(vfsObj)
+	if nvp == nil {
+		return false
+	}
+	nvp.fdsMu.Lock()
+	defer nvp.fdsMu.Unlock()
+	for _, dev := range nvp.renderDevices {
+		for client := range dev.clients {
+			if client != nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // drmRenderDevice implements vfs.Device for /dev/dri/renderD<minor>.
@@ -161,6 +226,12 @@ func RegisterDRMRenderNode(vfsObj *vfs.VirtualFilesystem, major, minor uint32) e
 type drmRenderDevice struct {
 	nvp   *nvproxy
 	minor uint32
+
+	// clients holds the dev-gofer client instances authorized to open this
+	// render node.
+	//
+	// +checklocks:nvp.fdsMu
+	clients map[*devutil.GoferClient]struct{} `state:"nosave"`
 }
 
 // Open implements vfs.Device.Open.
@@ -171,7 +242,14 @@ func (dev *drmRenderDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.
 	if opts.Flags&linux.O_EXCL != 0 {
 		return nil, linuxerr.EBUSY
 	}
-	fd := &drmRenderFD{dev: dev}
+	var devClient *devutil.GoferClient
+	if dev.nvp.useDevGofer {
+		devClient = devutil.GoferClientFromContext(ctx)
+		if devClient == nil || !dev.clientAuthorized(devClient) {
+			return nil, linuxerr.ENXIO
+		}
+	}
+	fd := &drmRenderFD{dev: dev, devClient: devClient}
 	relpath := fmt.Sprintf("dri/renderD%d", dev.minor)
 	var err error
 	if dev.nvp.useDevGofer {
@@ -183,41 +261,87 @@ func (dev *drmRenderDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.
 		if drmOpenFailureLimit.Allow() {
 			ctx.Warningf("nvproxy: failed to open render node %d: %v", dev.minor, err)
 		}
+		closeDRMRenderHostFD(ctx, fd)
 		return nil, drmRenderNodeOpenError(err)
 	}
-	// Check the driver name as well as the gofer's host checks, since nvproxy
-	// proxies only nvidia-drm ioctls.
-	name, nameLen, err := drmHostDriverName(fd.hostFD, len(drmNvidiaDriverName)+1)
-	if err != nil || !isNvidiaDRMDriver(name, nameLen) {
-		if drmOpenFailureLimit.Allow() {
-			ctx.Warningf("nvproxy: render node %d is not an nvidia-drm render node", dev.minor)
-		}
-		unix.Close(int(fd.hostFD))
-		return nil, linuxerr.ENXIO
+	if err := checkDRMDriverName(ctx, dev, fd.hostFD); err != nil {
+		closeDRMRenderHostFD(ctx, fd)
+		return nil, err
 	}
 	if opts.Flags&linux.O_DIRECT != 0 {
-		unix.Close(int(fd.hostFD))
+		closeDRMRenderHostFD(ctx, fd)
 		return nil, linuxerr.EINVAL
 	}
 	if err := fd.vfsfd.Init(fd, opts.Flags, auth.CredentialsFromContext(ctx), mnt, vfsd, &vfs.FileDescriptionOptions{
 		UseDentryMetadata: true,
 		SpecialFile:       true,
 	}); err != nil {
-		unix.Close(int(fd.hostFD))
+		closeDRMRenderHostFD(ctx, fd)
 		return nil, err
 	}
+	dev.nvp.fdsMu.Lock()
+	if dev.nvp.renderFDs == nil {
+		dev.nvp.renderFDs = make(map[*drmRenderFD]struct{})
+	}
+	dev.nvp.renderFDs[fd] = struct{}{}
+	dev.nvp.fdsMu.Unlock()
 	return &fd.vfsfd, nil
 }
 
+// clientAuthorized reports whether devClient may open dev.
+func (dev *drmRenderDevice) clientAuthorized(devClient *devutil.GoferClient) bool {
+	dev.nvp.fdsMu.Lock()
+	defer dev.nvp.fdsMu.Unlock()
+	_, ok := dev.clients[devClient]
+	return ok
+}
+
+// IsNvidiaDRMRenderNodeFD reports whether hostFD is an open nvidia-drm render
+// node numbered major and minor.
+func IsNvidiaDRMRenderNodeFD(hostFD int32, major, minor uint32) bool {
+	var stat unix.Stat_t
+	if err := drmHostFstat(int(hostFD), &stat); err != nil ||
+		stat.Mode&unix.S_IFMT != unix.S_IFCHR ||
+		unix.Major(stat.Rdev) != major || unix.Minor(stat.Rdev) != minor {
+		return false
+	}
+	name, nameLen, err := drmHostDriverName(hostFD, len(drmNvidiaDriverName)+1)
+	if err != nil || !isNvidiaDRMDriver(name, nameLen) {
+		return false
+	}
+	return isDRMRenderNode(hostFD)
+}
+
+// isDRMRenderNode reports whether the DRM core restricts hostFD to render-node
+// ioctls. MODE_GETRESOURCES is outside that set and needs no userspace pointers
+// when its fixed-size argument is zeroed.
+func isDRMRenderNode(hostFD int32) bool {
+	const modeCardResSize = 64
+	_, err := drmHostIoctl(hostFD, drmIoctlModeGetResources, make([]byte, modeCardResSize))
+	return linuxerr.Equals(linuxerr.EACCES, err)
+}
+
+// checkDRMDriverName checks the node type, device number and driver bound to
+// this open file description.
+func checkDRMDriverName(ctx context.Context, dev *drmRenderDevice, hostFD int32) error {
+	if !IsNvidiaDRMRenderNodeFD(hostFD, linux.DRM_MAJOR, dev.minor) {
+		if drmOpenFailureLimit.Allow() {
+			ctx.Warningf("nvproxy: render node %d is not the expected nvidia-drm render node", dev.minor)
+		}
+		return linuxerr.ENXIO
+	}
+	return nil
+}
+
 // drmOpenRenderNodeFromGofer opens the render node at /dev/<relpath> through
-// the dev gofer and returns the host FD. It returns ENOENT if the context has
-// no dev gofer client.
+// the dev gofer with O_NONBLOCK and returns the host FD. It returns ENOENT if
+// the context has no dev gofer client.
 func drmOpenRenderNodeFromGofer(ctx context.Context, relpath string, openFlags uint32) (int32, error) {
 	devClient := devutil.GoferClientFromContext(ctx)
 	if devClient == nil {
 		return -1, linuxerr.ENOENT
 	}
-	hostFD, err := devClient.OpenAt(ctx, relpath, openFlags&unix.O_ACCMODE)
+	hostFD, err := devClient.OpenAtWithDeferredClose(ctx, relpath, openFlags&unix.O_ACCMODE|unix.O_NONBLOCK)
 	if err != nil {
 		return -1, err
 	}
@@ -225,9 +349,9 @@ func drmOpenRenderNodeFromGofer(ctx context.Context, relpath string, openFlags u
 }
 
 // drmOpenHostRenderNode opens the host render node at relpath in drmHostDevDir
-// and returns the host FD.
+// with O_NONBLOCK and returns the host FD.
 func drmOpenHostRenderNode(relpath string, openFlags uint32) (int32, error) {
-	flags := int(openFlags&unix.O_ACCMODE | unix.O_NOFOLLOW | unix.O_CLOEXEC)
+	flags := int(openFlags&unix.O_ACCMODE | unix.O_NONBLOCK | unix.O_NOFOLLOW | unix.O_CLOEXEC)
 	hostFD, err := unix.Openat(-1, filepath.Join(drmHostDevDir, relpath), flags, 0)
 	if err != nil {
 		return -1, err
@@ -235,9 +359,8 @@ func drmOpenHostRenderNode(relpath string, openFlags uint32) (int32, error) {
 	return int32(hostFD), nil
 }
 
-// drmRenderNodeOpenError returns ENXIO if the dev gofer has no such render
-// node, because the gofer exposes only nvidia-drm render nodes, and err
-// otherwise.
+// drmRenderNodeOpenError returns ENXIO if the dev gofer has no such canonical
+// path and err otherwise.
 func drmRenderNodeOpenError(err error) error {
 	if linuxerr.Equals(linuxerr.ENOENT, err) {
 		return linuxerr.ENXIO
@@ -256,8 +379,9 @@ type drmRenderFD struct {
 	vfs.DentryMetadataFileDescriptionImpl
 	vfs.NoLockFD
 
-	dev    *drmRenderDevice
-	hostFD int32
+	dev       *drmRenderDevice
+	hostFD    int32
+	devClient *devutil.GoferClient
 }
 
 // beforeSave is invoked by stateify.
@@ -268,9 +392,22 @@ func (fd *drmRenderFD) beforeSave() {
 // IsNvidiaDeviceFD implements NvidiaDeviceFD.IsNvidiaDeviceFD.
 func (fd *drmRenderFD) IsNvidiaDeviceFD() {}
 
-// Release implements vfs.FileDescriptionImpl.Release.
-func (fd *drmRenderFD) Release(context.Context) {
+// closeDRMRenderHostFD closes the host FD and flushes its gofer copy.
+func closeDRMRenderHostFD(ctx context.Context, fd *drmRenderFD) {
 	unix.Close(int(fd.hostFD))
+	if fd.devClient != nil {
+		if err := fd.devClient.FlushCloses(ctx); err != nil {
+			ctx.Warningf("nvproxy: failed to close render node FDs: %v", err)
+		}
+	}
+}
+
+// Release implements vfs.FileDescriptionImpl.Release.
+func (fd *drmRenderFD) Release(ctx context.Context) {
+	fd.dev.nvp.fdsMu.Lock()
+	delete(fd.dev.nvp.renderFDs, fd)
+	fd.dev.nvp.fdsMu.Unlock()
+	closeDRMRenderHostFD(ctx, fd)
 }
 
 // Readiness implements waiter.Waitable.Readiness.

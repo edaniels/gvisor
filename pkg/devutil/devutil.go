@@ -114,8 +114,60 @@ func (g *GoferClient) DirentNames(ctx context.Context) ([]string, error) {
 	if err := g.startChannels(ctx); err != nil {
 		return nil, fmt.Errorf("starting dev gofer channels: %w", err)
 	}
+	return readDirentNames(ctx, g.clientFD)
+}
+
+// DirentNamesAt returns names of all the dirents for /dev/{relpath} on the
+// gofer. It returns EINVAL for an absolute path or a path containing "..",
+// ENOENT if relpath cannot be walked, and ENOTDIR if the final inode is not a
+// directory.
+func (g *GoferClient) DirentNamesAt(ctx context.Context, relpath string) ([]string, error) {
+	if relpath == "" {
+		return g.DirentNames(ctx)
+	}
+	parsedPath := fspath.Parse(relpath)
+	if parsedPath.Absolute {
+		return nil, linuxerr.EINVAL
+	}
+	pathComponents := make([]string, 0, 1)
+	for pit := parsedPath.Begin; pit.Ok(); pit = pit.Next() {
+		if pit.String() == ".." {
+			return nil, linuxerr.EINVAL
+		}
+		pathComponents = append(pathComponents, pit.String())
+	}
+	if err := g.startChannels(ctx); err != nil {
+		return nil, fmt.Errorf("starting dev gofer channels: %w", err)
+	}
+	status, inodes, err := g.clientFD.WalkMultiple(ctx, pathComponents)
+	if err != nil {
+		return nil, fmt.Errorf("failed to walk %q from dev gofer FD: %w", relpath, err)
+	}
 	client := g.clientFD.Client()
-	openFDID, donatedFD, err := g.clientFD.OpenAt(ctx, unix.O_RDONLY)
+	for i := range len(inodes) - 1 {
+		tmpFD := client.NewFD(inodes[i].ControlFD)
+		tmpFD.Close(ctx, false /* flush */)
+	}
+	if status != lisafs.WalkSuccess {
+		if len(inodes) != 0 {
+			lastFD := client.NewFD(inodes[len(inodes)-1].ControlFD)
+			lastFD.Close(ctx, true /* flush */)
+		}
+		return nil, linuxerr.ENOENT
+	}
+	lastInode := inodes[len(inodes)-1]
+	childFD := client.NewFD(lastInode.ControlFD)
+	defer client.CloseFD(ctx, childFD.ID(), false /* flush */)
+	if lastInode.Stat.Mode&unix.S_IFMT != unix.S_IFDIR {
+		return nil, linuxerr.ENOTDIR
+	}
+	return readDirentNames(ctx, childFD)
+}
+
+// readDirentNames returns the names of all dirents in clientFD.
+func readDirentNames(ctx context.Context, clientFD lisafs.ClientFD) ([]string, error) {
+	client := clientFD.Client()
+	openFDID, donatedFD, err := clientFD.OpenAt(ctx, unix.O_RDONLY)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open dev from gofer: %v", err)
 	}
@@ -173,7 +225,7 @@ func (g *GoferClient) controlFDForPath(ctx context.Context, relpath string) (lis
 
 // OpenAt opens the device file at /dev/{relpath} on the gofer.
 func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) (int, error) {
-	flags &= unix.O_ACCMODE
+	flags &= unix.O_ACCMODE | unix.O_NONBLOCK
 	if g.hostFD >= 0 && !strings.HasPrefix(relpath, "dri/renderD") {
 		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
 	}
@@ -195,7 +247,7 @@ func (g *GoferClient) OpenAt(ctx context.Context, relpath string, flags uint32) 
 // OpenAtWithDeferredClose opens the device file at /dev/{relpath} on the
 // gofer and queues its server-side close for a later batch flush.
 func (g *GoferClient) OpenAtWithDeferredClose(ctx context.Context, relpath string, flags uint32) (int, error) {
-	flags &= unix.O_ACCMODE
+	flags &= unix.O_ACCMODE | unix.O_NONBLOCK
 	if g.hostFD >= 0 && !strings.HasPrefix(relpath, "dri/renderD") {
 		return unix.Openat(g.hostFD, relpath, int(flags|unix.O_NOFOLLOW), 0)
 	}

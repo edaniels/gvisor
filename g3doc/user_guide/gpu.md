@@ -253,6 +253,15 @@ gets its GPUs from the NVIDIA container runtime hook. gVisor emulates it
 without the host device, so its ioctls, reads, writes and mmap fail, and
 modesetting through NVKMS is not supported.
 
+With `display`, DRM render nodes at `/dev/dri/renderD*` are supported when
+they are in the container spec and their host backing is verified as an NVIDIA
+render node. NVIDIA's OpenGL, Vulkan, EGL and NvFBC libraries use a render node
+to identify the GPU when one is present. Applications can identify the GPU
+behind a render node, but GEM buffers, PRIME and dma-buf import and export,
+sync objects and explicit synchronization are not supported, whatever the
+host's `nvidia-drm` supports. Full-container checkpoint and restore are
+unsupported for containers with these render nodes.
+
 DRM primary nodes at `/dev/dri/card*` are unsupported. Capability devices at
 `/dev/nvidia-caps/nvidia-cap*` require the `fabric-imex-mgmt` capability. IMEX
 channel devices at `/dev/nvidia-caps-imex-channels/channel*` require host

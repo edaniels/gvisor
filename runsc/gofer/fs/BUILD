@@ -10,7 +10,10 @@ go_library(
     srcs = [
         "lisafs.go",
     ],
-    visibility = ["//runsc:__subpackages__"],
+    visibility = [
+        "//pkg/sentry/devices/nvproxy:__pkg__",
+        "//runsc:__subpackages__",
+    ],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",

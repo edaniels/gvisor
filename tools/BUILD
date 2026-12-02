@@ -1,5 +1,6 @@
 load("@bazel_skylib//rules:common_settings.bzl", "bool_setting")
 load("@rules_python//python:py_test.bzl", "py_test")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
 load("//tools:defs.bzl", "bzl_library", "go_cov", "gotsan_flag_values", "gotsan_values", "select_goarch")
 
 package(
@@ -110,6 +111,15 @@ go_cov(
     visibility = [
         "//runsc:__pkg__",
         "//runsc/cmd/sentry:__pkg__",
+    ],
+)
+
+sh_test(
+    name = "gpu_paths_test",
+    srcs = ["gpu_paths_test.sh"],
+    data = [
+        "builkite-check-paths.sh",
+        "//:.buildkite/hooks/pre-command",
     ],
 )
 

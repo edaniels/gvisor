@@ -22,14 +22,18 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/devutil"
+	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/dev"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -49,10 +53,19 @@ const (
 // number of GPUs or more, so only do this if at least one GPU device file is
 // open, which is indicative of GPU usage.
 func (l *Loader) setNvproxyDeviceRemapMetadata(saveOpts *state.SaveOpts) error {
+	ctx := l.k.SupervisorContext()
+	if err := rejectNvproxyRenderNodeSpecs(l.k, l.GetContainerConfigs(), l.GetContainerSpecs()); err != nil {
+		return err
+	}
+	if nvproxy.AnyDRMRenderNodeClientsAuthorized(l.k.VFS()) {
+		return fmt.Errorf("checkpoint and restore of containers with authorized NVIDIA DRM render nodes is not supported")
+	}
+	if nvproxy.AnyDRMRenderDevicesOpen(l.k.VFS()) {
+		return fmt.Errorf("checkpoint and restore of live NVIDIA DRM render node FDs is not supported")
+	}
 	if !nvproxy.AnyFrontendDevicesOpen(l.k.VFS()) {
 		return nil
 	}
-	ctx := l.k.SupervisorContext()
 	ids, err := getNvproxyDeviceRemapIDs(ctx, l.k, l.GetContainerSpecs(), l.root.conf)
 	if err != nil {
 		return fmt.Errorf("failed to get nvproxy device IDs: %w", err)
@@ -243,4 +256,125 @@ func (l *Loader) createNvproxyDeviceFilesAfterRestoreFor(ctx context.Context, co
 			log.Warningf("Failed to create device file %s in container %q: %v", pathname, contName, err)
 		}
 	}
+}
+
+// rejectNvproxyRenderNodeSpecs rejects checkpoint and restore of containers
+// with dev-gofer-verified DRM render nodes and the NVIDIA display capability.
+// Render node files cannot be reopened or remapped safely.
+func rejectNvproxyRenderNodeSpecs(k *kernel.Kernel, containerConfigs map[string]*config.Config, containerSpecs map[string]*specs.Spec) error {
+	return rejectRestoredNvproxyRenderNodeSpecs(k.SupervisorContext(), k, containerConfigs, containerSpecs, containerSpecs)
+}
+
+// rejectRestoredNvproxyRenderNodeSpecs rejects restore when requestedSpecs
+// permit display and deviceSpecs contain a dev-gofer-verified render node. The
+// requested capability decision always uses current specs, while device
+// identity checks can use checkpointed specs.
+func rejectRestoredNvproxyRenderNodeSpecs(ctx context.Context, k *kernel.Kernel, containerConfigs map[string]*config.Config, requestedSpecs map[string]*specs.Spec, deviceSpecs map[string]*specs.Spec) error {
+	for contName, deviceSpec := range deviceSpecs {
+		devs := renderNodeDevicesInSpec(deviceSpec)
+		if len(devs) == 0 {
+			continue
+		}
+		requestedSpec, ok := requestedSpecs[contName]
+		if !ok || requestedSpec == nil {
+			return fmt.Errorf("checking render nodes for container %q: current spec not found", contName)
+		}
+		conf, ok := containerConfigs[contName]
+		if !ok || conf == nil {
+			return fmt.Errorf("checking render nodes for container %q: container config not found", contName)
+		}
+		displayRequested, err := nvproxyDisplayRequested(requestedSpec, conf)
+		if err != nil {
+			return fmt.Errorf("checking render nodes for container %q: %w", contName, err)
+		}
+		if !displayRequested {
+			continue
+		}
+		minors, err := nvproxyRenderNodeMinorsFromGofer(ctx, k.GetDevGoferClient(contName))
+		if err != nil {
+			return fmt.Errorf("checking render nodes for container %q: %w", contName, err)
+		}
+		for _, dev := range devs {
+			if _, ok := minors[uint32(dev.Minor)]; ok {
+				return fmt.Errorf("checkpoint and restore of container %q with DRM render nodes and the NVIDIA display capability is not supported", contName)
+			}
+		}
+	}
+	return nil
+}
+
+// nvproxyDisplayRequested reports whether spec requests NVIDIA display through
+// nvproxy under the capabilities allowed by conf.
+func nvproxyDisplayRequested(spec *specs.Spec, conf *config.Config) (bool, error) {
+	if !specutils.NVProxyEnabled(spec, conf) {
+		return false, nil
+	}
+	if spec.Process == nil {
+		specCopy := *spec
+		specCopy.Process = &specs.Process{}
+		spec = &specCopy
+	}
+	caps, err := specutils.NVProxyDriverCapsFromEnv(spec, conf)
+	if err != nil {
+		return false, err
+	}
+	return caps&nvconf.CapDisplay != 0, nil
+}
+
+// validateNvproxyRenderNodeFD reports whether an open gofer FD has the device
+// number and driver of an NVIDIA render node. Tests replace it for verified
+// dev-gofer fixtures without host devices.
+var validateNvproxyRenderNodeFD = nvproxy.IsNvidiaDRMRenderNodeFD
+
+// nvproxyRenderNodeMinorsFromGofer returns the minor numbers of the verified
+// NVIDIA render nodes that devClient exposes, and none for a nil client. It
+// validates each canonical entry because an ordinary dev gofer can expose
+// unverified files and mounts.
+func nvproxyRenderNodeMinorsFromGofer(ctx context.Context, devClient *devutil.GoferClient) (map[uint32]struct{}, error) {
+	if devClient == nil {
+		return nil, nil
+	}
+	names, err := devClient.DirentNamesAt(ctx, "dri")
+	if linuxerr.Equals(linuxerr.ENOENT, err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to get names of dirents from dev gofer dri directory: %w", err)
+	}
+	minors := make(map[uint32]struct{})
+	for _, name := range names {
+		minorString, ok := strings.CutPrefix(name, "renderD")
+		if !ok {
+			continue
+		}
+		minor, err := strconv.ParseUint(minorString, 10, 32)
+		if err != nil || name != "renderD"+strconv.FormatUint(minor, 10) {
+			continue
+		}
+		hostFD, err := devClient.OpenAt(ctx, "dri/"+name, unix.O_RDONLY|unix.O_NONBLOCK)
+		if err != nil {
+			continue
+		}
+		valid := validateNvproxyRenderNodeFD(int32(hostFD), linux.DRM_MAJOR, uint32(minor))
+		_ = unix.Close(hostFD)
+		if valid {
+			minors[uint32(minor)] = struct{}{}
+		}
+	}
+	return minors, nil
+}
+
+// renderNodeDevicesInSpec returns the DRM character devices in spec whose
+// numbers can be render nodes, and none for a nil spec.
+func renderNodeDevicesInSpec(spec *specs.Spec) []specs.LinuxDevice {
+	if spec == nil || spec.Linux == nil {
+		return nil
+	}
+	var devs []specs.LinuxDevice
+	for _, d := range spec.Linux.Devices {
+		if specutils.IsDRMRenderNodeDevice(d) {
+			devs = append(devs, d)
+		}
+	}
+	return devs
 }

@@ -953,10 +953,14 @@ func AcceleratorFunctionalityRequested(dev *specs.LinuxDevice) bool {
 }
 
 // TPUFunctionalityRequested returns true if the container should have access
-// to TPU functionality.
+// to TPU functionality. A DRM character device is never a TPU, whatever its
+// path in the container.
 func TPUFunctionalityRequested(spec *specs.Spec, conf *config.Config) bool {
 	if spec.Linux != nil {
 		for _, dev := range spec.Linux.Devices {
+			if IsDRMCharDevice(dev) {
+				continue
+			}
 			if AcceleratorFunctionalityRequested(&dev) || VFIOFunctionalityRequested(&dev) {
 				return true
 			}

@@ -422,11 +422,23 @@ type Kernel struct {
 	// used by processes.
 	MaxFDLimit atomicbitops.Int32
 
-	// devGofers maps containers (using its name) to its device gofer client.
+	// devGofers maps container names to the latest device gofer client.
 	//
 	// +checklocks:devGofersMu
-	devGofers   map[string]*devutil.GoferClient `state:"nosave"`
-	devGofersMu sync.Mutex                      `state:"nosave"`
+	devGofers map[string]*devutil.GoferClient `state:"nosave"`
+
+	// devGoferClientsByCID maps stable container IDs to their device gofer
+	// clients.
+	//
+	// +checklocks:devGofersMu
+	devGoferClientsByCID map[string]*devutil.GoferClient `state:"nosave"`
+
+	// devGoferCIDsByName lists CIDs in client creation order for each name.
+	//
+	// +checklocks:devGofersMu
+	devGoferCIDsByName map[string][]string `state:"nosave"`
+
+	devGofersMu sync.Mutex `state:"nosave"`
 
 	// containerNames store the container name based on their container ID.
 	// Names are preserved between save/restore session, while IDs can change.
@@ -1429,7 +1441,7 @@ func (ctx *createProcessContext) Value(key any) any {
 		ctx.args.MountNamespace.IncRef()
 		return ctx.args.MountNamespace
 	case devutil.CtxDevGoferClient:
-		return ctx.kernel.GetDevGoferClient(ctx.kernel.ContainerName(ctx.args.ContainerID))
+		return ctx.kernel.GetDevGoferClientByCID(ctx.args.ContainerID)
 	case inet.CtxStack:
 		return ctx.kernel.RootNetworkNamespace().Stack()
 	case ktime.CtxRealtimeClock:
@@ -2721,11 +2733,11 @@ func (k *Kernel) GetUserCounters(uid auth.KUID) *UserCounters {
 	return uc
 }
 
-// AddDevGofer initializes the dev gofer connection and starts tracking it.
-// It takes ownership of goferFD.
+// AddDevGofer initializes the dev gofer connection for cid and contName and
+// starts tracking it. It takes ownership of goferFD and rejects a duplicate CID.
 //
 // +checklocksexclude:k.devGofersMu
-func (k *Kernel) AddDevGofer(contName string, goferFD int) error {
+func (k *Kernel) AddDevGofer(cid, contName string, goferFD int) error {
 	client, err := devutil.NewGoferClient(k.SupervisorContext(), contName, goferFD)
 	if err != nil {
 		return err
@@ -2733,30 +2745,60 @@ func (k *Kernel) AddDevGofer(contName string, goferFD int) error {
 
 	k.devGofersMu.Lock()
 	defer k.devGofersMu.Unlock()
+	if _, ok := k.devGoferClientsByCID[cid]; ok {
+		client.Close()
+		return fmt.Errorf("dev gofer already exists for container ID %q", cid)
+	}
 	if k.devGofers == nil {
 		k.devGofers = make(map[string]*devutil.GoferClient)
 	}
+	if k.devGoferClientsByCID == nil {
+		k.devGoferClientsByCID = make(map[string]*devutil.GoferClient)
+	}
+	if k.devGoferCIDsByName == nil {
+		k.devGoferCIDsByName = make(map[string][]string)
+	}
 	k.devGofers[contName] = client
+	k.devGoferClientsByCID[cid] = client
+	k.devGoferCIDsByName[contName] = append(k.devGoferCIDsByName[contName], cid)
 	return nil
 }
 
-// RemoveDevGofer closes the dev gofer connection, if one exists, and stops
-// tracking it.
+// RemoveDevGofer closes the dev gofer connection for cid, if it exists, and
+// stops tracking it. The latest remaining client for the same name is retained
+// for name-based consumers.
 //
 // +checklocksexclude:k.devGofersMu
-func (k *Kernel) RemoveDevGofer(contName string) {
+func (k *Kernel) RemoveDevGofer(cid string) {
 	k.devGofersMu.Lock()
 	defer k.devGofersMu.Unlock()
-	client, ok := k.devGofers[contName]
+	client, ok := k.devGoferClientsByCID[cid]
 	if !ok {
 		return
 	}
 	client.Close()
-	delete(k.devGofers, contName)
+	delete(k.devGoferClientsByCID, cid)
+	contName := client.ContainerName()
+	cids := k.devGoferCIDsByName[contName]
+	for i, candidate := range cids {
+		if candidate == cid {
+			cids = append(cids[:i], cids[i+1:]...)
+			break
+		}
+	}
+	if len(cids) == 0 {
+		delete(k.devGoferCIDsByName, contName)
+		delete(k.devGofers, contName)
+		return
+	}
+	k.devGoferCIDsByName[contName] = cids
+	latestCID := cids[len(cids)-1]
+	k.devGofers[contName] = k.devGoferClientsByCID[latestCID]
 }
 
 // GetDevGoferClient implements
-// devutil.GoferClientProviderFromContext.GetDevGoferClient.
+// devutil.GoferClientProviderFromContext.GetDevGoferClient and returns the
+// latest client for contName.
 //
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) GetDevGoferClient(contName string) *devutil.GoferClient {
@@ -2765,14 +2807,25 @@ func (k *Kernel) GetDevGoferClient(contName string) *devutil.GoferClient {
 	return k.devGofers[contName]
 }
 
+// GetDevGoferClientByCID returns the dev gofer client for cid.
+//
+// +checklocksexclude:k.devGofersMu
+func (k *Kernel) GetDevGoferClientByCID(cid string) *devutil.GoferClient {
+	k.devGofersMu.Lock()
+	defer k.devGofersMu.Unlock()
+	return k.devGoferClientsByCID[cid]
+}
+
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) cleanupDevGofers() {
 	k.devGofersMu.Lock()
 	defer k.devGofersMu.Unlock()
-	for _, client := range k.devGofers {
+	for _, client := range k.devGoferClientsByCID {
 		client.Close()
 	}
 	k.devGofers = nil
+	k.devGoferClientsByCID = nil
+	k.devGoferCIDsByName = nil
 }
 
 // RegisterContainerName registers a container name for a given container ID.

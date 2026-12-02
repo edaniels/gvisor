@@ -27,6 +27,7 @@ exports_files([
     "GOVERNANCE.md",
     "MAINTAINERS.md",
     "ADOPTERS.md",
+    ".buildkite/hooks/pre-command",
 ])
 
 write_source_files(

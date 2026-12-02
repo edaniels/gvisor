@@ -56,6 +56,18 @@ func AnyFrontendDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
 	return len(nvp.frontendFDs) != 0
 }
 
+// AnyDRMRenderDevicesOpen reports whether any nvidia-drm render node has an
+// open file descriptor.
+func AnyDRMRenderDevicesOpen(vfsObj *vfs.VirtualFilesystem) bool {
+	nvp := nvproxyFromVFS(vfsObj)
+	if nvp == nil {
+		return false
+	}
+	nvp.fdsMu.Lock()
+	defer nvp.fdsMu.Unlock()
+	return len(nvp.renderFDs) != 0
+}
+
 // DeviceRemapID identifies a device for remapping across save/restore.
 type DeviceRemapID struct {
 	// Minor is the minor device number. This is assigned by
