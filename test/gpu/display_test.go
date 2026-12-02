@@ -198,9 +198,6 @@ func TestDisplayDevices(t *testing.T) {
 			want: map[string]string{
 				"modeset_open": "OK",
 			},
-			gVisorWant: map[string]string{
-				"modeset_open": "ENXIO",
-			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

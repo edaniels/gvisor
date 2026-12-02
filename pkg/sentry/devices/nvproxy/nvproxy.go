@@ -114,6 +114,14 @@ func Register(vfsObj *vfs.VirtualFilesystem, opts *Options) (*DeviceInfo, error)
 		return nil, err
 	}
 
+	if opts.DriverCaps&nvconf.CapDisplay != 0 {
+		if err := vfsObj.RegisterDevice(vfs.CharDevice, nvgpu.NV_MAJOR_DEVICE_NUMBER, nvgpu.NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE, &modesetDevice{}, &vfs.RegisterDeviceOptions{
+			GroupName: modesetProcDevicesName(opts.DriverVersion),
+		}); err != nil {
+			return nil, err
+		}
+	}
+
 	uvmDevMajor, err := vfsObj.GetDynamicCharDevMajor()
 	if err != nil {
 		return nil, fmt.Errorf("allocating device major number for nvidia-uvm: %w", err)

@@ -2005,17 +2005,6 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		if info.nvproxyDevInfo == nil {
 			return fmt.Errorf("container requests GPU functionality via the NVIDIA hook, but nvproxy is not enabled in the sandbox")
 		}
-		// When using nvidia-container-runtime-hook, devices are not injected into
-		// spec.Linux.Devices. So manually create appropriate device files.
-		nvidiaDevs := []specs.LinuxDevice{
-			{Path: "/dev/nvidiactl", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE},
-			{Path: "/dev/nvidia-uvm", Type: "c", Major: int64(info.nvproxyDevInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_PRIMARY_MINOR_NUMBER},
-		}
-		if info.nvproxyDevInfo.HaveUVMTools {
-			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-uvm-tools", Type: "c", Major: int64(info.nvproxyDevInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_TOOLS_MINOR_NUMBER})
-		}
-		// There is no nvidia-container-cli flag to enable fabric-imex-mgmt, so
-		// we never create a /dev/nvidia-caps/nvidia-cap# file for it here.
 		devClient := devutil.GoferClientFromContext(ctx)
 		if devClient == nil {
 			return fmt.Errorf("dev gofer client not found in context")
@@ -2024,8 +2013,9 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		if err != nil {
 			return err
 		}
-		for _, minor := range minors {
-			nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: fmt.Sprintf("/dev/nvidia%d", minor), Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: int64(minor)})
+		nvidiaDevs, err := nvidiaHookDevices(info.spec, info.conf, info.nvproxyDevInfo, minors)
+		if err != nil {
+			return err
 		}
 		for _, nvidiaDev := range nvidiaDevs {
 			if err := createDeviceFile(ctx, creds, info, vfsObj, root, nvidiaDev); err != nil {
@@ -2034,6 +2024,36 @@ func createDeviceFiles(ctx context.Context, creds *auth.Credentials, info *conta
 		}
 	}
 	return nil
+}
+
+// nvidiaHookDevices returns the NVIDIA device files to create for a container
+// that gets its GPUs from the NVIDIA container runtime hook, which does not add
+// them to spec.Linux.Devices. minors are the minor numbers of the host's
+// regular NVIDIA devices.
+func nvidiaHookDevices(spec *specs.Spec, conf *config.Config, devInfo *nvproxy.DeviceInfo, minors []uint32) ([]specs.LinuxDevice, error) {
+	nvidiaDevs := []specs.LinuxDevice{
+		{Path: "/dev/nvidiactl", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_CONTROL_DEVICE},
+		{Path: "/dev/nvidia-uvm", Type: "c", Major: int64(devInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_PRIMARY_MINOR_NUMBER},
+	}
+	if devInfo.HaveUVMTools {
+		nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-uvm-tools", Type: "c", Major: int64(devInfo.UVMDevMajor), Minor: nvgpu.NVIDIA_UVM_TOOLS_MINOR_NUMBER})
+	}
+	// There is no nvidia-container-cli flag to enable fabric-imex-mgmt, so
+	// we never create a /dev/nvidia-caps/nvidia-cap# file for it here.
+	for _, minor := range minors {
+		nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: fmt.Sprintf("/dev/nvidia%d", minor), Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: int64(minor)})
+	}
+	// Create /dev/nvidia-modeset for a container that gets display, whether or
+	// not nvidia-container-cli mounted the host's, since nvproxy emulates it
+	// without the host device.
+	driverCaps, err := specutils.NVProxyDriverCapsFromEnv(spec, conf)
+	if err != nil {
+		return nil, fmt.Errorf("NVIDIA driver capabilities: %w", err)
+	}
+	if driverCaps&nvconf.CapDisplay != 0 {
+		nvidiaDevs = append(nvidiaDevs, specs.LinuxDevice{Path: "/dev/nvidia-modeset", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE})
+	}
+	return nvidiaDevs, nil
 }
 
 func createDeviceFile(ctx context.Context, creds *auth.Credentials, info *containerInfo, vfsObj *vfs.VirtualFilesystem, root vfs.VirtualDentry, devSpec specs.LinuxDevice) error {

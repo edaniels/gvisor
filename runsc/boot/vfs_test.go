@@ -19,7 +19,9 @@ import (
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 )
@@ -265,6 +267,48 @@ func TestParseMountOption(t *testing.T) {
 			}
 			if ok != tc.wantOK {
 				t.Errorf("parseMountOption(%q) = %t, want %t", tc.opt, ok, tc.wantOK)
+			}
+		})
+	}
+}
+
+// TestNvidiaHookDevicesModeset checks that a container that gets its GPUs from
+// the NVIDIA container runtime hook gets /dev/nvidia-modeset exactly when it
+// gets the display capability, and that requesting display when it is not
+// allowed fails.
+func TestNvidiaHookDevicesModeset(t *testing.T) {
+	modeset := specs.LinuxDevice{Path: "/dev/nvidia-modeset", Type: "c", Major: nvgpu.NV_MAJOR_DEVICE_NUMBER, Minor: nvgpu.NV_MINOR_DEVICE_NUMBER_MODESET_DEVICE}
+	for _, tc := range []struct {
+		name    string
+		allowed string
+		env     []string
+		want    bool
+		wantErr bool
+	}{
+		{name: "display requested and allowed", allowed: "all,display", env: []string{"NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics,display"}, want: true},
+		{name: "graphics requested with display allowed", allowed: "all,display", env: []string{"NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics"}, want: false},
+		{name: "all requested with display allowed", allowed: "all,display", env: []string{"NVIDIA_DRIVER_CAPABILITIES=all"}, want: true},
+		{name: "all requested without display allowed", allowed: "all", env: []string{"NVIDIA_DRIVER_CAPABILITIES=all"}, want: false},
+		{name: "legacy CUDA image with display allowed", allowed: "all,display", env: []string{"CUDA_VERSION=11.0"}, want: true},
+		{name: "nothing requested with display allowed", allowed: "all,display", env: nil, want: false},
+		{name: "display requested but not allowed", allowed: "all", env: []string{"NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics,display"}, wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &specs.Spec{Process: &specs.Process{Env: tc.env}}
+			conf := &config.Config{NVProxyAllowedDriverCapabilities: tc.allowed}
+			devInfo := &nvproxy.DeviceInfo{UVMDevMajor: 511}
+			devs, err := nvidiaHookDevices(spec, conf, devInfo, []uint32{0})
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("nvidiaHookDevices() = %v, nil, want an error", devs)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("nvidiaHookDevices() failed: %v", err)
+			}
+			if got := slices.Contains(devs, modeset); got != tc.want {
+				t.Errorf("nvidiaHookDevices() includes %+v = %t, want %t, devices: %+v", modeset, got, tc.want, devs)
 			}
 		})
 	}

@@ -189,6 +189,7 @@ go_test(
     embed = [":boot"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/nvgpu",
         "//pkg/atomicbitops",
         "//pkg/cleanup",
         "//pkg/control/server",
@@ -201,6 +202,7 @@ go_test(
         "//pkg/seccomp",
         "//pkg/sentry/checkpoint",
         "//pkg/sentry/control",
+        "//pkg/sentry/devices/nvproxy",
         "//pkg/sentry/fscheckpoint",
         "//pkg/sentry/fsimpl/gofer",
         "//pkg/sentry/fsimpl/sys",

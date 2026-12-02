@@ -237,9 +237,20 @@ differs from the NVIDIA Container Toolkit, where "all" includes `display`.
 Allowing `display` also requires allowing `graphics`. If
 `NVIDIA_DRIVER_CAPABILITIES=all` then all allowed capabilities will be used.
 
+The `display` capability is for workloads that present Vulkan to an X server,
+including a virtual one such as Xvfb, or that run an X server on the NVIDIA
+driver (`nvidia_drv.so`) in the sandbox. OpenGL presented to Xvfb through
+VirtualGL's EGL back end does not need it.
+
 ### Supported Device Files {#device-files}
 
 gVisor only exposes `/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidia#`.
+
+With the `display` capability allowed, `/dev/nvidia-modeset` can also be opened
+if it is in the container spec, or if the container requests `display` and
+gets its GPUs from the NVIDIA container runtime hook. gVisor emulates it
+without the host device, so its ioctls, reads, writes and mmap fail, and
+modesetting through NVKMS is not supported.
 
 Some unsupported NVIDIA device files are:
 
@@ -247,8 +258,6 @@ Some unsupported NVIDIA device files are:
     by Multi-instance GPUs (MIGs).
 -   `/dev/nvidia-drm`: Plugs into Linux's Direct Rendering Manager (DRM)
     subsystem.
--   `/dev/nvidia-modeset`: Enables `DRIVER_MODESET` capability in `nvidia-drm`
-    devices.
 
 ### Supported `ioctl` Set {#ioctls}
 
