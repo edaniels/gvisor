@@ -43,6 +43,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestClockResolution(t *testing.T) {
@@ -4693,6 +4694,102 @@ func TestRemoveRoutes(t *testing.T) {
 
 	if got, want := removed, len(routeList)-len(expected); want != removed {
 		t.Fatalf("stack.RemoveRoutes(_) removes %v routes, want = %v", got, want)
+	}
+}
+
+func TestFindRouteFallbackReplacementBeforeConstruction(t *testing.T) {
+	const (
+		nicID1 = 1
+		nicID2 = 2
+	)
+	localAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{203, 0, 113, 2})
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	ep1 := channel.New(4, 1500, "")
+	if err := s.CreateNIC(nicID1, ep1); err != nil {
+		t.Fatalf("CreateNIC(%d): %v", nicID1, err)
+	}
+	ep2 := channel.New(4, 1500, "")
+	if err := s.CreateNIC(nicID2, ep2); err != nil {
+		t.Fatalf("CreateNIC(%d): %v", nicID2, err)
+	}
+	if err := s.AddProtocolAddress(nicID1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: localAddr.WithPrefix(),
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+	route := tcpip.Route{Destination: remoteAddr.WithPrefix().Subnet(), NIC: nicID2, MTU: 1500}
+	s.SetRouteTable([]tcpip.Route{route})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.Bind(tcpip.FullAddress{NIC: nicID1, Addr: localAddr}); err != nil {
+		t.Fatalf("Bind: %v", err)
+	}
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteAddr, Port: 42}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	unrelatedAddr := tcpip.AddrFrom4([4]byte{203, 0, 113, 99})
+	s.AddRoute(tcpip.Route{Destination: unrelatedAddr.WithPrefix().Subnet(), NIC: nicID2})
+
+	selected := make(chan struct{})
+	resume := make(chan struct{})
+	resumed := false
+	release := func() {
+		if !resumed {
+			close(resume)
+			resumed = true
+		}
+	}
+	defer release()
+	s.SetRouteFallbackSelectedForTest(func() {
+		close(selected)
+		<-resume
+	})
+	payload := make([]byte, 2800)
+	writeDone := make(chan struct{})
+	var written int64
+	var writeErr tcpip.Error
+	go func() {
+		written, writeErr = ep.Write(bytes.NewReader(payload), tcpip.WriteOptions{
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: 1400},
+		})
+		close(writeDone)
+	}()
+	select {
+	case <-selected:
+	case <-time.After(10 * time.Second):
+		t.Fatal("fallback selection did not reach the test barrier")
+	}
+	route.MTU = 1280
+	s.ReplaceRoute(route)
+	release()
+	select {
+	case <-writeDone:
+	case <-time.After(10 * time.Second):
+		t.Fatal("write did not finish after fallback construction resumed")
+	}
+	if _, ok := writeErr.(*tcpip.ErrMessageTooLong); !ok {
+		t.Errorf("Write = (%d, %v), want (0, ErrMessageTooLong)", written, writeErr)
+	}
+	for {
+		pkt := ep2.Read()
+		if pkt == nil {
+			break
+		}
+		pkt.DecRef()
+		t.Error("write emitted a packet after the route MTU changed to 1280")
 	}
 }
 

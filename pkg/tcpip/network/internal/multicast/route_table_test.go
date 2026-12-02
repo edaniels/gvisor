@@ -189,6 +189,39 @@ func TestGetRouteResultStates(t *testing.T) {
 	}
 }
 
+func TestPendingRouteRetainsUDPWriteAggregate(t *testing.T) {
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig()); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData([]byte("udp")),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.TransportProtocolNumber = 17
+	pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult()
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatalf("aggregate released with a pending multicast copy = %d, want 0", released)
+	}
+	pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+	if len(pending) != 1 {
+		t.Fatalf("pending packet count = %d, want 1", len(pending))
+	}
+	pending[0].DecRef()
+	if released != 1 {
+		t.Errorf("aggregate released after pending copy release = %d, want 1", released)
+	}
+}
+
 func TestPendingRouteExpiration(t *testing.T) {
 	pkt := newPacketBuffer("foo")
 	defer pkt.DecRef()
@@ -204,7 +237,7 @@ func TestPendingRouteExpiration(t *testing.T) {
 			advanceBeforeInsert: DefaultCleanupInterval / 2,
 			// The time is advanced far enough to run the cleanup routine, but not
 			// far enough to expire the route.
-			advanceAfterInsert: DefaultCleanupInterval,
+			advanceAfterInsert: DefaultCleanupInterval - 1,
 			wantPendingRoute:   true,
 		},
 		{
@@ -272,12 +305,12 @@ func TestAddInstalledRouteWithPending(t *testing.T) {
 	}{
 		{
 			name:    "not expired",
-			advance: DefaultPendingRouteExpiration,
+			advance: DefaultPendingRouteExpiration - 1,
 			want:    []*stack.PacketBuffer{pkt},
 		},
 		{
-			name:    "expired",
-			advance: DefaultPendingRouteExpiration + 1,
+			name:    "expired at expiration",
+			advance: DefaultPendingRouteExpiration,
 			want:    nil,
 		},
 	}
@@ -507,6 +540,60 @@ func TestSetLastUsedTimestamp(t *testing.T) {
 				t.Errorf("table.GetLastUsedTimestamp(%#v) = (%s, _), want = (%s, _)", defaultRouteKey, timestamp, test.wantLastUsedTime)
 			}
 		})
+	}
+}
+
+type pendingSnapshotOwner struct{}
+
+func (*pendingSnapshotOwner) RestorePendingUDPWrite(int64) func() {
+	return func() {}
+}
+
+func TestPendingPacketSnapshotSurvivesCleanup(t *testing.T) {
+	clock := faketime.NewManualClock()
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig(withClock(clock))); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+	owner := &pendingSnapshotOwner{}
+	result := stack.NewUDPWriteResultForEndpointStats(&tcpip.TransportEndpointStats{})
+	result.WriteOwner = owner
+	result.SendBufferCharge = 100
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, 100)),
+		OnRelease: func() {
+			released++
+			result.WriteOwner = nil
+		},
+	})
+	pkt.TransportProtocolNumber = 17
+	pkt.GSOOptions.WriteResult = result
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatalf("aggregate released with pending copy = %d, want 0", released)
+	}
+	packets := table.PendingPackets()
+	if len(packets) != 1 {
+		t.Fatalf("snapshot packet count = %d, want 1", len(packets))
+	}
+	table.cleanupPendingRoutesTimer.Stop()
+	clock.Advance(DefaultPendingRouteExpiration + time.Second)
+	table.cleanupPendingRoutes()
+	if released != 0 {
+		t.Errorf("snapshot packet released during cleanup = %d, want 0 while snapshot is in use", released)
+	}
+	result = packets[0].GSOOptions.WriteResult
+	if result == nil || result.WriteOwner == nil {
+		t.Error("snapshot lost its write owner after pending-route cleanup")
+	}
+	packets[0].DecRef()
+	if released != 1 {
+		t.Errorf("aggregate releases after snapshot release = %d, want 1", released)
 	}
 }
 

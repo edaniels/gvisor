@@ -16,6 +16,7 @@ package ipv4_test
 
 import (
 	"bytes"
+	"encoding/binary"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -59,6 +60,36 @@ type testContext struct {
 	clock *faketime.ManualClock
 }
 
+type repeatingByteReader byte
+
+func (r repeatingByteReader) Read(p []byte) (int, error) {
+	for i := range p {
+		p[i] = byte(r)
+	}
+	return len(p), nil
+}
+
+// scriptedUint16Reader scripts Uint16 calls and returns zeroes for other reads.
+type scriptedUint16Reader struct {
+	values []uint16
+	next   int
+}
+
+func (r *scriptedUint16Reader) Read(p []byte) (int, error) {
+	if len(p) != 2 {
+		for i := range p {
+			p[i] = 0
+		}
+		return len(p), nil
+	}
+	if r.next == len(r.values) {
+		return 0, io.EOF
+	}
+	binary.NativeEndian.PutUint16(p, r.values[r.next])
+	r.next++
+	return len(p), nil
+}
+
 var _ stack.MulticastForwardingEventDispatcher = (*fakeMulticastEventDispatcher)(nil)
 
 type fakeMulticastEventDispatcher struct{}
@@ -83,6 +114,436 @@ func (ctx testContext) cleanup() {
 	ctx.s.Close()
 	ctx.s.Wait()
 	refs.DoRepeatedLeakCheck()
+}
+
+func newUDPGSOIDTestEndpoint(t *testing.T, packetCount int) (*stack.Stack, *channel.Endpoint, tcpip.Endpoint) {
+	t.Helper()
+	return newUDPGSOIDTestEndpointWithRNG(t, packetCount, repeatingByteReader(0xff))
+}
+
+func newUDPGSOIDTestEndpointWithRNG(t *testing.T, packetCount int, secureRNG io.Reader) (*stack.Stack, *channel.Endpoint, tcpip.Endpoint) {
+	t.Helper()
+	const nicID = 1
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		SecureRNG:          secureRNG,
+	})
+	t.Cleanup(s.Destroy)
+	ch := channel.New(packetCount, 1500, "")
+	t.Cleanup(ch.Close)
+	if err := s.CreateNIC(nicID, ch); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	localAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	t.Cleanup(ep.Close)
+	return s, ch, ep
+}
+
+func writeUDPGSOIDTestAggregate(t *testing.T, ep tcpip.Endpoint, remoteAddr tcpip.Address) {
+	t.Helper()
+	writeUDPGSOIDTestAggregateSize(t, ep, remoteAddr, 2800)
+}
+
+func writeUDPGSOIDTestAggregateSize(t *testing.T, ep tcpip.Endpoint, remoteAddr tcpip.Address, payloadSize int) {
+	t.Helper()
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteAddr, payloadSize, 1400)
+}
+
+func writeUDPGSOIDTestAggregateSizeAndGSO(t *testing.T, ep tcpip.Endpoint, remoteAddr tcpip.Address, payloadSize, gsoSize int) {
+	t.Helper()
+	opts := tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: remoteAddr, Port: 9999},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: uint16(gsoSize)},
+	}
+	if n, err := ep.Write(bytes.NewReader(make([]byte, payloadSize)), opts); n != int64(payloadSize) || err != nil {
+		t.Fatalf("Write to %s = (%d, %v), want (%d, nil)", remoteAddr, n, err, payloadSize)
+	}
+}
+
+func readUDPGSOIDTestSegment(t *testing.T, ch *channel.Endpoint, remoteAddr tcpip.Address, wantDF bool) uint16 {
+	t.Helper()
+	return readUDPGSOIDTestSegmentWithLength(t, ch, remoteAddr, wantDF, 1428)
+}
+
+func readUDPGSOIDTestSegmentWithLength(t *testing.T, ch *channel.Endpoint, remoteAddr tcpip.Address, wantDF bool, wantTotalLength uint16) uint16 {
+	t.Helper()
+	pkt := ch.Read()
+	if pkt == nil {
+		t.Fatal("packet missing")
+	}
+	defer pkt.DecRef()
+	ip := header.IPv4(pkt.NetworkHeader().Slice())
+	if got := ip.DestinationAddress(); got != remoteAddr {
+		t.Errorf("destination = %s, want %s", got, remoteAddr)
+	}
+	if got := ip.Flags()&header.IPv4FlagDontFragment != 0; got != wantDF {
+		t.Errorf("DF = %t, want %t", got, wantDF)
+	}
+	if got := ip.TotalLength(); got != wantTotalLength {
+		t.Errorf("total length = %d, want %d", got, wantTotalLength)
+	}
+	return ip.ID()
+}
+
+// TestUDPGSOIDRangesDoNotOverlap checks range allocation with a repeated random
+// input and across the 16-bit wraparound.
+func TestUDPGSOIDRangesDoNotOverlap(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		pmtud tcpip.PMTUDStrategy
+	}{
+		{name: "Want", pmtud: tcpip.PMTUDiscoveryWant},
+		{name: "Dont", pmtud: tcpip.PMTUDiscoveryDont},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, ch, ep := newUDPGSOIDTestEndpoint(t, 4)
+			if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(test.pmtud)); err != nil {
+				t.Fatalf("SetSockOptInt(MTUDiscoverOption, %d): %v", test.pmtud, err)
+			}
+			remoteAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+			if err := ep.Connect(tcpip.FullAddress{Addr: remoteAddr, Port: 9999}); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			before := s.Stats().UDP.PacketsSent.Value()
+			for i := 0; i < 2; i++ {
+				writeUDPGSOIDTestAggregate(t, ep, remoteAddr)
+			}
+			var gotIDs []uint16
+			for i := 0; i < 4; i++ {
+				gotIDs = append(gotIDs, readUDPGSOIDTestSegment(t, ch, remoteAddr, false))
+			}
+			if pkt := ch.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Fatal("got an extra packet, want four segments")
+			}
+			t.Logf("segment IDs = %v", gotIDs)
+			wantIDs := []uint16{65535, 0, 0, 1}
+			if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+				t.Errorf("segment IDs mismatch (-want +got):\n%s", diff)
+			}
+			if got := s.Stats().UDP.PacketsSent.Value() - before; got != 2 {
+				t.Errorf("PacketsSent grew by %d, want 2", got)
+			}
+		})
+	}
+}
+
+// TestUDPGSOIDRangesAreSocketIndependent checks that one connected socket's
+// writes do not advance another connected socket's range.
+func TestUDPGSOIDRangesAreSocketIndependent(t *testing.T) {
+	s, ch, epA := newUDPGSOIDTestEndpoint(t, 11)
+	var wq waiter.Queue
+	epB, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint for socket B: %v", err)
+	}
+	t.Cleanup(epB.Close)
+	remoteAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	for _, socket := range []struct {
+		name string
+		ep   tcpip.Endpoint
+	}{
+		{name: "A", ep: epA},
+		{name: "B", ep: epB},
+	} {
+		if err := socket.ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryWant)); err != nil {
+			t.Fatalf("SetSockOptInt for socket %s: %v", socket.name, err)
+		}
+		if err := socket.ep.Connect(tcpip.FullAddress{Addr: remoteAddr, Port: 9999}); err != nil {
+			t.Fatalf("Connect for socket %s: %v", socket.name, err)
+		}
+	}
+	before := s.Stats().UDP.PacketsSent.Value()
+	writeUDPGSOIDTestAggregate(t, epA, remoteAddr)
+	writeUDPGSOIDTestAggregateSize(t, epB, remoteAddr, 9800)
+	writeUDPGSOIDTestAggregate(t, epA, remoteAddr)
+	var gotIDs []uint16
+	for i := 0; i < 11; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegment(t, ch, remoteAddr, false))
+	}
+	if pkt := ch.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("got an extra packet, want eleven segments")
+	}
+	t.Logf("interleaved socket segment IDs = %v", gotIDs)
+	wantIDs := []uint16{65535, 0, 65535, 0, 1, 2, 3, 4, 5, 0, 1}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("segment IDs mismatch (-want +got):\n%s", diff)
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - before; got != 3 {
+		t.Errorf("PacketsSent grew by %d, want 3", got)
+	}
+}
+
+// TestUnconnectedUDPGSOIDRangesDoNotRevealOtherWrites checks that an
+// unconnected socket's aggregate bases do not expose intervening destinations.
+func TestUnconnectedUDPGSOIDRangesDoNotRevealOtherWrites(t *testing.T) {
+	for _, pmtud := range []tcpip.PMTUDStrategy{tcpip.PMTUDiscoveryDont, tcpip.PMTUDiscoveryInterface, tcpip.PMTUDiscoveryOmit} {
+		t.Run(fmt.Sprintf("PMTUD=%d", pmtud), func(t *testing.T) {
+			s, ch, ep := newUDPGSOIDTestEndpoint(t, 8)
+			if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(pmtud)); err != nil {
+				t.Fatalf("SetSockOptInt(MTUDiscoverOption, %d): %v", pmtud, err)
+			}
+			remoteA := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+			remoteB := tcpip.AddrFrom4([4]byte{192, 0, 2, 3})
+			before := s.Stats().UDP.PacketsSent.Value()
+			writeUDPGSOIDTestAggregate(t, ep, remoteA)
+			writeUDPGSOIDTestAggregateSize(t, ep, remoteB, 5600)
+			writeUDPGSOIDTestAggregate(t, ep, remoteA)
+			var gotIDs []uint16
+			for _, remoteAddr := range []tcpip.Address{remoteA, remoteB, remoteA} {
+				segmentCount := 2
+				if remoteAddr == remoteB {
+					segmentCount = 4
+				}
+				for i := 0; i < segmentCount; i++ {
+					gotIDs = append(gotIDs, readUDPGSOIDTestSegment(t, ch, remoteAddr, false))
+				}
+			}
+			if pkt := ch.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Fatal("got an extra packet, want eight segments")
+			}
+			t.Logf("unconnected destination segment IDs = %v", gotIDs)
+			wantIDs := []uint16{65535, 0, 65535, 0, 1, 2, 65535, 0}
+			if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+				t.Errorf("segment IDs mismatch (-want +got):\n%s", diff)
+			}
+			if got := s.Stats().UDP.PacketsSent.Value() - before; got != 3 {
+				t.Errorf("PacketsSent grew by %d, want 3", got)
+			}
+		})
+	}
+}
+
+// TestUnconnectedUDPGSOIDRangesLockedWANTFitting checks fresh random bases for
+// unconnected locked-WANT aggregates that fit the route MTU.
+func TestUnconnectedUDPGSOIDRangesLockedWANTFitting(t *testing.T) {
+	s, ch, ep := newUDPGSOIDTestEndpoint(t, 2)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryWant)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, WANT): %v", err)
+	}
+	remoteA := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	remoteB := tcpip.AddrFrom4([4]byte{192, 0, 2, 3})
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: remoteA.WithPrefix().Subnet(), NIC: 1, MTU: 1500, MTULocked: true},
+		{Destination: remoteB.WithPrefix().Subnet(), NIC: 1, MTU: 1500, MTULocked: true},
+	})
+	writeUDPGSOIDTestAggregateSize(t, ep, remoteA, 1000)
+	writeUDPGSOIDTestAggregateSize(t, ep, remoteB, 1000)
+	for _, remoteAddr := range []tcpip.Address{remoteA, remoteB} {
+		if got := readUDPGSOIDTestSegmentWithLength(t, ch, remoteAddr, false, 1028); got != 65535 {
+			t.Errorf("locked-WANT segment ID = %d, want 65535", got)
+		}
+	}
+	if pkt := ch.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("got an extra packet, want two segments")
+	}
+}
+
+// TestConnectedUDPGSOEmptyWritesReserveIDs checks that each empty connected
+// aggregate reserves one ID and that the next aggregate continues the range.
+func TestConnectedUDPGSOEmptyWritesReserveIDs(t *testing.T) {
+	_, ch, ep := newUDPGSOIDTestEndpoint(t, 4)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, DO): %v", err)
+	}
+	remoteAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteAddr, Port: 9999}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		writeUDPGSOIDTestAggregateSize(t, ep, remoteAddr, 0)
+	}
+	writeUDPGSOIDTestAggregate(t, ep, remoteAddr)
+	var gotIDs []uint16
+	for i := 0; i < 2; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteAddr, true, 28))
+	}
+	gotIDs = append(gotIDs, readUDPGSOIDTestSegment(t, ch, remoteAddr, true))
+	gotIDs = append(gotIDs, readUDPGSOIDTestSegment(t, ch, remoteAddr, true))
+	if pkt := ch.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("got an extra packet, want four segments")
+	}
+	wantIDs := []uint16{65535, 0, 1, 2}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("empty and following segment IDs mismatch (-want +got):\n%s", diff)
+	}
+}
+
+// TestConnectedUDPGSOReconnectReseedsIPv4IDs checks that a successful
+// reconnect starts a fresh scripted ID sequence.
+func TestConnectedUDPGSOReconnectReseedsIPv4IDs(t *testing.T) {
+	script := &scriptedUint16Reader{values: []uint16{100, 100, 50000}}
+	_, ch, ep := newUDPGSOIDTestEndpointWithRNG(t, 3, script)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, DO): %v", err)
+	}
+	remoteA := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	remoteB := tcpip.AddrFrom4([4]byte{192, 0, 2, 3})
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteA, Port: 9999}); err != nil {
+		t.Fatalf("Connect(A): %v", err)
+	}
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteA, 200, 100)
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteB, Port: 9999}); err != nil {
+		t.Fatalf("Connect(B): %v", err)
+	}
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteB, 100, 100)
+	var gotIDs []uint16
+	for i := 0; i < 2; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteA, true, 128))
+	}
+	gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteB, true, 128))
+	wantIDs := []uint16{100, 101, 50000}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("reconnect segment IDs mismatch (-want +got):\n%s", diff)
+	}
+	if script.next != len(script.values) {
+		t.Errorf("SecureRNG consumed %d values, want %d", script.next, len(script.values))
+	}
+}
+
+// TestConnectedUDPGSOFailedReconnectPreservesIPv4IDs checks that a failed
+// reconnect neither consumes a random seed nor changes the current range.
+func TestConnectedUDPGSOFailedReconnectPreservesIPv4IDs(t *testing.T) {
+	script := &scriptedUint16Reader{values: []uint16{100, 100, 50000, 60000}}
+	_, ch, ep := newUDPGSOIDTestEndpointWithRNG(t, 3, script)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, DO): %v", err)
+	}
+	remoteA := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	remoteB := tcpip.AddrFrom4([4]byte{192, 0, 2, 3})
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteA, Port: 9999}); err != nil {
+		t.Fatalf("Connect(A): %v", err)
+	}
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteB, Port: 9999}); err != nil {
+		t.Fatalf("Connect(B): %v", err)
+	}
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteB, 100, 100)
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteA, Port: 9999, NIC: 2}); err == nil {
+		t.Fatal("Connect with a nonexistent NIC succeeded, want failure")
+	}
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteB, 100, 100)
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteA, Port: 9999}); err != nil {
+		t.Fatalf("Connect(A) after failed reconnect: %v", err)
+	}
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteA, 100, 100)
+	var gotIDs []uint16
+	for i := 0; i < 2; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteB, true, 128))
+	}
+	gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteA, true, 128))
+	wantIDs := []uint16{50000, 50001, 60000}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("failed reconnect segment IDs mismatch (-want +got):\n%s", diff)
+	}
+	if script.next != len(script.values) {
+		t.Errorf("SecureRNG consumed %d values, want %d", script.next, len(script.values))
+	}
+}
+
+// TestConnectedUDPGSODisconnectReconnectReseedsIPv4IDs checks empty and
+// wraparound ranges after a disconnect and reconnect.
+func TestConnectedUDPGSODisconnectReconnectReseedsIPv4IDs(t *testing.T) {
+	script := &scriptedUint16Reader{values: []uint16{100, 100, 65535}}
+	_, ch, ep := newUDPGSOIDTestEndpointWithRNG(t, 4, script)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, DO): %v", err)
+	}
+	remoteA := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	remoteB := tcpip.AddrFrom4([4]byte{192, 0, 2, 3})
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteA, Port: 9999}); err != nil {
+		t.Fatalf("Connect(A): %v", err)
+	}
+	if err := ep.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteB, Port: 9999}); err != nil {
+		t.Fatalf("Connect(B): %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteB, 0, 100)
+	}
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteB, 200, 100)
+	var gotIDs []uint16
+	for i := 0; i < 2; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteB, true, 28))
+	}
+	for i := 0; i < 2; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteB, true, 128))
+	}
+	wantIDs := []uint16{65535, 0, 1, 2}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("disconnect and reconnect segment IDs mismatch (-want +got):\n%s", diff)
+	}
+	if script.next != len(script.values) {
+		t.Errorf("SecureRNG consumed %d values, want %d", script.next, len(script.values))
+	}
+}
+
+// TestUnconnectedUDPGSORetriesZeroBaseID requires a nonzero random base.
+func TestUnconnectedUDPGSORetriesZeroBaseID(t *testing.T) {
+	script := &scriptedUint16Reader{values: []uint16{100, 0, 7}}
+	_, ch, ep := newUDPGSOIDTestEndpointWithRNG(t, 2, script)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDont)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, DONT): %v", err)
+	}
+	remoteAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteAddr, 200, 100)
+	var gotIDs []uint16
+	for i := 0; i < 2; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteAddr, false, 128))
+	}
+	wantIDs := []uint16{7, 8}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("segment IDs mismatch (-want +got):\n%s", diff)
+	}
+	if script.next != len(script.values) {
+		t.Errorf("SecureRNG consumed %d values, want %d", script.next, len(script.values))
+	}
+}
+
+// TestUnconnectedUDPGSOUsesFreshRandomBasePerAggregate checks independent random input and IDs for successive writes.
+func TestUnconnectedUDPGSOUsesFreshRandomBasePerAggregate(t *testing.T) {
+	script := &scriptedUint16Reader{values: []uint16{100, 7, 11}}
+	_, ch, ep := newUDPGSOIDTestEndpointWithRNG(t, 4, script)
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDont)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, DONT): %v", err)
+	}
+	remoteAddr := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	for i := 0; i < 2; i++ {
+		writeUDPGSOIDTestAggregateSizeAndGSO(t, ep, remoteAddr, 200, 100)
+	}
+	var gotIDs []uint16
+	for i := 0; i < 4; i++ {
+		gotIDs = append(gotIDs, readUDPGSOIDTestSegmentWithLength(t, ch, remoteAddr, false, 128))
+	}
+	wantIDs := []uint16{7, 8, 11, 12}
+	if diff := cmp.Diff(wantIDs, gotIDs); diff != "" {
+		t.Errorf("segment IDs mismatch (-want +got):\n%s", diff)
+	}
+	if script.next != len(script.values) {
+		t.Errorf("SecureRNG consumed %d values, want %d", script.next, len(script.values))
+	}
+	if pkt := ch.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("got an extra packet, want four segments")
+	}
 }
 
 func TestExcludeBroadcast(t *testing.T) {

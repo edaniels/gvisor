@@ -15,6 +15,8 @@
 package raw_test
 
 import (
+	"bytes"
+	"fmt"
 	"os"
 	"testing"
 
@@ -149,6 +151,59 @@ func TestReceiveControlMessage(t *testing.T) {
 						c.ReadFromEndpointExpectSuccess(expectedReadData, flow, test.absenceChecker)
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestRawIPv6PMTUDUsesDeviceMTU checks that strategies at and above PROBE use
+// the outgoing device MTU rather than a smaller route MTU.
+func TestRawIPv6PMTUDUsesDeviceMTU(t *testing.T) {
+	for _, strategy := range []tcpip.PMTUDStrategy{
+		tcpip.PMTUDiscoveryProbe,
+		tcpip.PMTUDiscoveryInterface,
+		tcpip.PMTUDiscoveryOmit,
+	} {
+		t.Run(fmt.Sprint(strategy), func(t *testing.T) {
+			c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol}, context.Options{MTU: 1500, HandleLocal: true})
+			defer c.Cleanup()
+			c.Stack.SetRouteTable([]tcpip.Route{{
+				Destination: tcpip.Address(context.TestV6Addr).WithPrefix().Subnet(),
+				NIC:         context.NICID,
+				MTU:         1280,
+			}})
+			c.CreateRawEndpoint(header.IPv6ProtocolNumber, header.UDPProtocolNumber)
+			if err := c.EP.SetSockOptInt(tcpip.IPv6MTUDiscoverOption, int(strategy)); err != nil {
+				t.Fatalf("SetSockOptInt(%v): %v", strategy, err)
+			}
+			if err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestV6Addr, Port: context.TestPort}); err != nil {
+				t.Fatalf("Connect: %v", err)
+			}
+			payload := make([]byte, 1400)
+			n, err := c.EP.Write(bytes.NewReader(payload), tcpip.WriteOptions{})
+			if err != nil || n != int64(len(payload)) {
+				t.Errorf("raw write = %d, %v, want %d, nil", n, err, len(payload))
+				return
+			}
+			pkt := c.LinkEP.Read()
+			if pkt == nil {
+				t.Fatal("raw write emitted no packet")
+			}
+			wantPacketSize := header.IPv6MinimumSize + len(payload)
+			if got := pkt.Size(); got != wantPacketSize {
+				t.Errorf("packet size = %d, want one unfragmented packet of %d bytes", got, wantPacketSize)
+			}
+			ip := header.IPv6(pkt.NetworkHeader().Slice())
+			if got := ip.NextHeader(); got != uint8(header.UDPProtocolNumber) {
+				t.Errorf("IPv6 next header = %d, want UDP %d", got, header.UDPProtocolNumber)
+			}
+			if got, want := ip.PayloadLength(), uint16(len(payload)); got != want {
+				t.Errorf("IPv6 payload length = %d, want %d", got, want)
+			}
+			pkt.DecRef()
+			if extra := c.LinkEP.Read(); extra != nil {
+				extra.DecRef()
+				t.Fatal("raw write emitted an extra packet")
 			}
 		})
 	}

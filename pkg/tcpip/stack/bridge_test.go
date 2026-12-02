@@ -69,9 +69,17 @@ func TestWritePacketFromBridge(t *testing.T) {
 		t.Fatalf("s.SetNICCoordinator(%d, %d)", nicID2, bridgeID)
 	}
 	// When writing packets, the bridge will try all available bridge ports.
-	if err := s.WritePacketToRemote(bridgeID, remoteLinkAddr, netProto, buffer.Buffer{}); err != nil {
-		t.Fatalf("s.WritePacketToRemote(%d, %s, _): %s", bridgeID, remoteLinkAddr, err)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	pkt.TransportChecksumSuppressed = true
+	pkt.NetworkProtocolNumber = netProto
+	pkt.EgressRoute.LocalLinkAddress = bridgeLinkAddr
+	pkt.EgressRoute.RemoteLinkAddress = remoteLinkAddr
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := bridgeEndpoint.WritePackets(pkts); n != 1 || err != nil {
+		t.Fatalf("bridgeEndpoint.WritePackets() = (%d, %v), want (1, nil)", n, err)
 	}
+	pkt.DecRef()
 	for _, c := range []*channel.Endpoint{ch1, ch2} {
 		pkt := c.Read()
 		if pkt == nil {
@@ -79,6 +87,9 @@ func TestWritePacketFromBridge(t *testing.T) {
 		}
 
 		eth := header.Ethernet(pkt.LinkHeader().Slice())
+		if !pkt.TransportChecksumSuppressed {
+			t.Error("TransportChecksumSuppressed = false, want true")
+		}
 		pkt.DecRef()
 		if got := eth.SourceAddress(); got != bridgeLinkAddr {
 			t.Errorf("got eth.SourceAddress() = %s, want = %s", got, bridgeLinkAddr)
@@ -89,6 +100,131 @@ func TestWritePacketFromBridge(t *testing.T) {
 		if got := eth.Type(); got != netProto {
 			t.Errorf("got eth.Type() = %d, want = %d", got, netProto)
 		}
+	}
+}
+
+type udpWriteRetainingLinkEndpoint struct {
+	stack.LinkEndpoint
+	packets chan *stack.PacketBuffer
+}
+
+func (e *udpWriteRetainingLinkEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	for _, pkt := range pkts.AsSlice() {
+		e.packets <- pkt.IncRef()
+	}
+	return pkts.Len(), nil
+}
+
+func newUDPWriteBridgePacket(src, dst tcpip.LinkAddress, protocol tcpip.NetworkProtocolNumber, released *int) *stack.PacketBuffer {
+	opts := stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.EthernetMinimumSize,
+		Payload:            buffer.MakeWithData([]byte("udp")),
+	}
+	if released != nil {
+		opts.OnRelease = func() {
+			(*released)++
+		}
+	}
+	pkt := stack.NewPacketBuffer(opts)
+	header.Ethernet(pkt.LinkHeader().Push(header.EthernetMinimumSize)).Encode(&header.EthernetFields{
+		SrcAddr: src,
+		DstAddr: dst,
+		Type:    protocol,
+	})
+	pkt.NetworkProtocolNumber = protocol
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	if released != nil {
+		pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult()
+	}
+	return pkt
+}
+
+// TestVethBridgeRetainsUDPWriteAggregate checks that a veth and a bridge
+// preserve both UDP metadata and the aggregate charge until the terminal copy
+// is released. A following sentinel proves that veth finished the first input.
+func TestVethBridgeRetainsUDPWriteAggregate(t *testing.T) {
+	const (
+		sourceNICID = 1
+		destNICID   = 2
+		bridgeNICID = 3
+		protocol    = 55
+	)
+	sourceAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	destAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+
+	s := stack.New(stack.Options{})
+	defer s.Destroy()
+	sourceLink, senderLink := veth.NewPair(1500, veth.DefaultBacklogSize)
+	defer sourceLink.Close()
+	defer senderLink.Close()
+	destLink := &udpWriteRetainingLinkEndpoint{
+		LinkEndpoint: channel.New(1, header.EthernetMinimumSize, ""),
+		packets:      make(chan *stack.PacketBuffer, 2),
+	}
+	bridge := stack.NewBridgeEndpoint(1500)
+	if err := s.CreateNIC(sourceNICID, ethernet.New(sourceLink)); err != nil {
+		t.Fatalf("CreateNIC(source): %v", err)
+	}
+	if err := s.CreateNIC(destNICID, destLink); err != nil {
+		t.Fatalf("CreateNIC(destination): %v", err)
+	}
+	if err := s.CreateNIC(bridgeNICID, bridge); err != nil {
+		t.Fatalf("CreateNIC(bridge): %v", err)
+	}
+	for _, nicID := range []tcpip.NICID{sourceNICID, destNICID} {
+		if err := s.SetNICCoordinator(nicID, bridgeNICID); err != nil {
+			t.Fatalf("SetNICCoordinator(%d): %v", nicID, err)
+		}
+	}
+
+	released := 0
+	pkt := newUDPWriteBridgePacket(sourceAddr, destAddr, protocol, &released)
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := senderLink.WritePackets(pkts); n != 1 || err != nil {
+		t.Fatalf("WritePackets(UDP write) = (%d, %v), want (1, nil)", n, err)
+	}
+	pkt.DecRef()
+
+	// This ordinary packet is queued behind the charged packet. Receiving it
+	// proves that veth released its own reference to the charged input packet.
+	sentinel := newUDPWriteBridgePacket(sourceAddr, destAddr, protocol, nil)
+	pkts = stack.PacketBufferList{}
+	pkts.PushBack(sentinel)
+	if n, err := senderLink.WritePackets(pkts); n != 1 || err != nil {
+		t.Fatalf("WritePackets(sentinel) = (%d, %v), want (1, nil)", n, err)
+	}
+	sentinel.DecRef()
+
+	read := func() *stack.PacketBuffer {
+		t.Helper()
+		select {
+		case pkt := <-destLink.packets:
+			return pkt
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for bridge forwarding")
+			return nil
+		}
+	}
+	forwarded := read()
+	defer func() {
+		if forwarded != nil {
+			forwarded.DecRef()
+		}
+	}()
+	forwardedSentinel := read()
+	defer forwardedSentinel.DecRef()
+
+	if got := forwarded.TransportProtocolNumber; got != header.UDPProtocolNumber {
+		t.Errorf("forwarded TransportProtocolNumber = %d, want UDP (%d)", got, header.UDPProtocolNumber)
+	}
+	if released != 0 {
+		t.Errorf("aggregate released before terminal forwarding copy = %d, want 0", released)
+	}
+	forwarded.DecRef()
+	forwarded = nil
+	if released != 1 {
+		t.Errorf("aggregate released after terminal forwarding copy = %d, want 1", released)
 	}
 }
 

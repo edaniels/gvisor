@@ -16,6 +16,8 @@ package link_resolution_test
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -25,6 +27,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -207,6 +210,1250 @@ func TestPing(t *testing.T) {
 				t.Errorf("received data mismatch (-want +got):\n%s", diff)
 			}
 		})
+	}
+}
+
+// TestUDPGSOARPendingResolutionRetainsMTU checks that lowering the device MTU
+// while an aggregate awaits ARP resolution does not change its accepted MTU.
+func TestUDPGSOARPendingResolutionRetainsMTU(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(8, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+	if err := s.CreateNIC(nicID, epLink); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDont)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryDont): %v", err)
+	}
+	before := s.Stats().UDP.PacketsSent.Value()
+	payload := make([]byte, 2800)
+	opts := tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 1400},
+	}
+	if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+	if err := s.SetNICMTU(nicID, header.IPv6MinimumMTU); err != nil {
+		t.Fatalf("SetNICMTU(%d): %v", header.IPv6MinimumMTU, err)
+	}
+
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	epLink.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	clock.RunImmediatelyScheduledJobs()
+	var gotPayload []byte
+	for i := 0; i < 2; i++ {
+		pkt := epLink.Read()
+		if pkt == nil {
+			t.Fatalf("packet %d missing after the device MTU changed", i)
+		}
+		if got := pkt.Size(); got != 1428 {
+			t.Errorf("packet %d size = %d, want 1428", i, got)
+		}
+		v := stack.PayloadSince(pkt.NetworkHeader())
+		gotPayload = append(gotPayload, header.UDP(header.IPv4(v.AsSlice()).Payload()).Payload()...)
+		v.Release()
+		pkt.DecRef()
+	}
+	if !bytes.Equal(gotPayload, payload) {
+		t.Errorf("received payload differs from retained-MTU aggregate")
+	}
+	if pkt := epLink.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("got an extra packet after ARP resolution")
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+		t.Errorf("PacketsSent grew by %d, want 1", got)
+	}
+}
+
+// TestUDPGSOARPendingResolutionRouteChange checks that GSO and ordinary writes
+// retain their accepted route while awaiting ARP resolution.
+func TestUDPGSOARPendingResolutionRouteChange(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(8, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+	if err := s.CreateNIC(nicID, epLink); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDont)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryDont): %v", err)
+	}
+	before := s.Stats().UDP.PacketsSent.Value()
+	write := func(payload string, gsoSize uint16) {
+		t.Helper()
+		opts := tcpip.WriteOptions{
+			To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: gsoSize},
+		}
+		if n, err := ep.Write(bytes.NewReader([]byte(payload)), opts); n != int64(len(payload)) || err != nil {
+			t.Fatalf("Write(%q) = (%d, %v), want (%d, nil)", payload, n, err, len(payload))
+		}
+	}
+	write("AB", 1)
+	write("C", 0)
+	write("D", 0)
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+	s.SetRouteTable(nil)
+
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	epLink.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	clock.RunImmediatelyScheduledJobs()
+	var gotPayload []byte
+	for i := 0; i < 4; i++ {
+		pkt := epLink.Read()
+		if pkt == nil {
+			t.Fatalf("packet %d missing after route removal", i)
+		}
+		v := stack.PayloadSince(pkt.NetworkHeader())
+		gotPayload = append(gotPayload, header.UDP(header.IPv4(v.AsSlice()).Payload()).Payload()...)
+		v.Release()
+		pkt.DecRef()
+	}
+	if !bytes.Equal(gotPayload, []byte("ABCD")) {
+		t.Errorf("received payload = %q, want ABCD", gotPayload)
+	}
+	if pkt := epLink.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("got an extra packet after ARP resolution")
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - before; got != 3 {
+		t.Errorf("PacketsSent grew by %d, want 3", got)
+	}
+}
+
+// TestUDPGSOARPendingResolution keeps aggregates in one ARP pending entry until
+// the neighbor resolves, then emits every segment without evicting a batch.
+func TestUDPGSOARPendingResolution(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(512, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+	if err := s.CreateNIC(nicID, epLink); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	beforeStack := s.Stats().UDP.PacketsSent.Value()
+	beforeEndpoint := ep.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value()
+
+	for batch := 0; batch < 3; batch++ {
+		payload := make([]byte, 2560)
+		for i := range payload {
+			payload[i] = byte(batch)
+		}
+		opts := tcpip.WriteOptions{
+			To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: 20},
+		}
+		if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+			t.Fatalf("batch %d Write = (%d, %v), want (%d, nil)", batch, n, err, len(payload))
+		}
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - beforeStack; got != 3 {
+		t.Errorf("stack PacketsSent grew by %d before ARP resolution, want 3", got)
+	}
+	if got := ep.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value() - beforeEndpoint; got != 3 {
+		t.Errorf("endpoint PacketsSent grew by %d before ARP resolution, want 3", got)
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	if got := header.ARP(request.NetworkHeader().Slice()).Op(); got != header.ARPRequest {
+		t.Errorf("ARP operation = %d, want request", got)
+	}
+	request.DecRef()
+	if pkt := epLink.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Fatal("UDP segments left before ARP resolution")
+	}
+
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	epLink.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	clock.RunImmediatelyScheduledJobs()
+
+	var batches [3]int
+	total := 0
+	for {
+		pkt := epLink.Read()
+		if pkt == nil {
+			break
+		}
+		if pkt.NetworkProtocolNumber == ipv4.ProtocolNumber {
+			v := stack.PayloadSince(pkt.NetworkHeader())
+			udpPayload := header.UDP(header.IPv4(v.AsSlice()).Payload()).Payload()
+			if len(udpPayload) == 0 {
+				t.Fatal("empty UDP segment")
+			}
+			batches[int(udpPayload[0])]++
+			total++
+			v.Release()
+		}
+		pkt.DecRef()
+	}
+	if total != 384 {
+		t.Errorf("delivered %d segments, want 384", total)
+	}
+	for batch, count := range batches {
+		if count != 128 {
+			t.Errorf("batch %d delivered %d segments, want 128", batch, count)
+		}
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - beforeStack; got != 3 {
+		t.Errorf("stack PacketsSent grew by %d after ARP resolution, want 3", got)
+	}
+	if got := ep.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value() - beforeEndpoint; got != 3 {
+		t.Errorf("endpoint PacketsSent grew by %d after ARP resolution, want 3", got)
+	}
+}
+
+// TestUDPGSOARPendingResolutionBoundsRetainedBytes evicts whole aggregates
+// when the pending queue exceeds the storage of 256 full-sized link packets.
+func TestUDPGSOARPendingResolutionBoundsRetainedBytes(t *testing.T) {
+	const (
+		nicID          = 1
+		remotePort     = 9999
+		aggregateCount = 256
+		payloadSize    = 60000
+		segmentSize    = 500
+		wantRetained   = 6
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(32768, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired
+	if err := s.CreateNIC(nicID, epLink); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+	endpoints := make([]tcpip.Endpoint, aggregateCount)
+	for i := range endpoints {
+		ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint %d: %v", i, err)
+		}
+		endpoints[i] = ep
+		defer ep.Close()
+		ep.SocketOptions().SetSendBufferSize(1024, false /* notify */)
+		opts := tcpip.WriteOptions{
+			To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: segmentSize},
+		}
+		if n, err := ep.Write(bytes.NewReader(make([]byte, payloadSize)), opts); n != payloadSize || err != nil {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, payloadSize)
+		}
+	}
+	for i, ep := range endpoints {
+		want := waiter.EventMask(0)
+		if i < aggregateCount-wantRetained {
+			want = waiter.WritableEvents
+		}
+		if got := ep.Readiness(waiter.WritableEvents) & waiter.WritableEvents; got != want {
+			t.Errorf("endpoint %d writable readiness = %d, want %d after whole-aggregate eviction", i, got, want)
+		}
+	}
+
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	epLink.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	clock.RunImmediatelyScheduledJobs()
+
+	segments := 0
+	for {
+		pkt := epLink.Read()
+		if pkt == nil {
+			break
+		}
+		segments++
+		pkt.DecRef()
+	}
+	if want := wantRetained * (payloadSize / segmentSize); segments != want {
+		t.Errorf("delivered %d segments from %d retained aggregates, want %d", segments, wantRetained, want)
+	}
+	for i, ep := range endpoints {
+		if got := ep.Readiness(waiter.WritableEvents) & waiter.WritableEvents; got != waiter.WritableEvents {
+			t.Errorf("endpoint %d writable readiness after release = %d, want %d", i, got, waiter.WritableEvents)
+		}
+	}
+	if got := s.Stats().UDP.PacketsSent.Value(); got != aggregateCount {
+		t.Errorf("PacketsSent = %d, want one for each of %d submissions", got, aggregateCount)
+	}
+}
+
+// TestUDPGSOARPendingResolutionRestore reconstructs saved accounting and
+// send-buffer ownership after a checkpoint before ARP resolution.
+func TestUDPGSOARPendingResolutionRestore(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(8, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired | stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, epLink, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	ep.SocketOptions().SetSendBufferSize(2048, false /* notify */)
+	payload := make([]byte, 4096)
+	opts := tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 1024},
+	}
+	if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if got := ep.Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("writable readiness before save = %d, want 0", got)
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &saved, restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restored.Restore()
+	restoredClock := restored.Clock().(*faketime.ManualClock)
+	restoredLink := restored.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored tun link missing")
+	}
+	restoredEP, ok := restoredLink.(*channel.Endpoint)
+	if !ok {
+		t.Fatalf("restored link type = %T, want *channel.Endpoint", restoredLink)
+	}
+	registered := restored.RegisteredEndpoints()
+	if len(registered) != 1 {
+		t.Fatalf("restored endpoint count = %d, want 1", len(registered))
+	}
+	restoredSender, ok := registered[0].(tcpip.Endpoint)
+	if !ok {
+		t.Fatalf("restored endpoint type = %T, want tcpip.Endpoint", registered[0])
+	}
+	if got := restoredSender.Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("restored writable readiness before ARP = %d, want 0", got)
+	}
+	restoredClock.RunImmediatelyScheduledJobs()
+	if request := restoredEP.Read(); request == nil {
+		t.Fatal("expected a restored ARP request")
+	} else {
+		request.DecRef()
+	}
+	before := restored.Stats().UDP.PacketsSent.Value()
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	restoredEP.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	restoredClock.RunImmediatelyScheduledJobs()
+	if got := restoredSender.Readiness(waiter.WritableEvents); got != waiter.WritableEvents {
+		t.Errorf("restored writable readiness after terminal handoff = %d, want %d", got, waiter.WritableEvents)
+	}
+	opts.ControlMessages.GSOSize = 0
+	if n, err := restoredSender.Write(bytes.NewReader([]byte("new")), opts); n != 3 || err != nil {
+		t.Fatalf("restoredSender.Write after terminal handoff = (%d, %v), want (3, nil)", n, err)
+	}
+	for i := 0; i < 5; i++ {
+		pkt := restoredEP.Read()
+		if pkt == nil {
+			t.Fatalf("restored segment %d missing", i)
+		}
+		wantSize := 1024
+		if i == 4 {
+			wantSize = 3
+		}
+		if got := pkt.Data().Size(); got != wantSize {
+			t.Errorf("queued packet %d data size = %d, want %d", i, got, wantSize)
+		}
+		pkt.DecRef()
+	}
+	if extra := restoredEP.Read(); extra != nil {
+		extra.DecRef()
+		t.Fatal("unexpected packet after restored segments and next write")
+	}
+	if got := restoredSender.Readiness(waiter.WritableEvents); got != waiter.WritableEvents {
+		t.Errorf("restored writable readiness after release = %d, want %d", got, waiter.WritableEvents)
+	}
+	if got := restored.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+		t.Errorf("restored PacketsSent grew by %d, want 1 for the next write (before %d after %d)", got, before, restored.Stats().UDP.PacketsSent.Value())
+	}
+}
+
+// TestUDPGSOARPendingResolutionRestoreCompletedBroadcast restores the send-
+// buffer charge of a locally completed aggregate awaiting gateway resolution.
+func TestUDPGSOARPendingResolutionRestoreCompletedBroadcast(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	gatewayAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	broadcastAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 255})
+	epLink := channel.New(8, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired | stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, epLink, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: (tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 24}).Subnet(), NIC: nicID, Gateway: gatewayAddr}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	ep.SocketOptions().SetBroadcast(true)
+	ep.SocketOptions().SetSendBufferSize(2048, false /* notify */)
+	payload := make([]byte, 4096)
+	opts := tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: broadcastAddr, Port: remotePort},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 1024},
+	}
+	if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if got := ep.Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("writable readiness before save = %d, want 0", got)
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &saved, restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restored.Restore()
+	restoredClock := restored.Clock().(*faketime.ManualClock)
+	restoredLink := restored.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored tun link missing")
+	}
+	restoredEP, ok := restoredLink.(*channel.Endpoint)
+	if !ok {
+		t.Fatalf("restored link type = %T, want *channel.Endpoint", restoredLink)
+	}
+	registered := restored.RegisteredEndpoints()
+	if len(registered) != 1 {
+		t.Fatalf("restored endpoint count = %d, want 1", len(registered))
+	}
+	restoredSender, ok := registered[0].(tcpip.Endpoint)
+	if !ok {
+		t.Fatalf("restored endpoint type = %T, want tcpip.Endpoint", registered[0])
+	}
+	if got := restoredSender.Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("restored writable readiness before ARP = %d, want 0", got)
+	}
+	restoredClock.RunImmediatelyScheduledJobs()
+	if request := restoredEP.Read(); request == nil {
+		t.Fatal("expected a restored ARP request")
+	} else {
+		request.DecRef()
+	}
+	before := restored.Stats().UDP.PacketsSent.Value()
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), gatewayAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	restoredEP.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	restoredClock.RunImmediatelyScheduledJobs()
+	if got := restoredSender.Readiness(waiter.WritableEvents); got != waiter.WritableEvents {
+		t.Errorf("restored writable readiness after terminal handoff = %d, want %d", got, waiter.WritableEvents)
+	}
+	opts.ControlMessages.GSOSize = 0
+	if n, err := restoredSender.Write(bytes.NewReader([]byte("new")), opts); n != 3 || err != nil {
+		t.Fatalf("restoredSender.Write after terminal handoff = (%d, %v), want (3, nil)", n, err)
+	}
+	for i := 0; i < 5; i++ {
+		pkt := restoredEP.Read()
+		if pkt == nil {
+			t.Fatalf("restored segment %d missing", i)
+		}
+		wantSize := 1024
+		if i == 4 {
+			wantSize = 3
+		}
+		if got := pkt.Data().Size(); got != wantSize {
+			t.Errorf("queued packet %d data size = %d, want %d", i, got, wantSize)
+		}
+		pkt.DecRef()
+	}
+	if extra := restoredEP.Read(); extra != nil {
+		extra.DecRef()
+		t.Fatal("unexpected packet after restored segments and next write")
+	}
+	if got := restoredSender.Readiness(waiter.WritableEvents); got != waiter.WritableEvents {
+		t.Errorf("restored writable readiness after release = %d, want %d", got, waiter.WritableEvents)
+	}
+	if got := restored.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+		t.Errorf("restored PacketsSent grew by %d, want 1 for the next write (before %d after %d)", got, before, restored.Stats().UDP.PacketsSent.Value())
+	}
+}
+
+// TestUDPGSOARPendingResolutionRestoreUnregisteredSender preserves a pending
+// GSO write and its send-buffer ownership after the sender closes or disconnects.
+func TestUDPGSOARPendingResolutionRestoreUnregisteredSender(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		disconnect bool
+	}{
+		{name: "close"},
+		{name: "disconnect", disconnect: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const (
+				nicID      = 1
+				remotePort = 9999
+			)
+			clock := faketime.NewManualClock()
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+				Clock:              clock,
+			})
+			defer s.Destroy()
+			localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+			remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+			localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+			remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+			epLink := channel.New(8, 1500, localLinkAddr)
+			epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired | stack.CapabilitySaveRestore
+			if err := s.CreateNICWithOptions(nicID, epLink, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+				t.Fatalf("CreateNICWithOptions: %v", err)
+			}
+			if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+			}, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress: %v", err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			opts := tcpip.WriteOptions{
+				To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+				ControlMessages: tcpip.SendableControlMessages{GSOSize: 1},
+			}
+			if n, err := ep.Write(bytes.NewReader([]byte("AB")), opts); n != 2 || err != nil {
+				t.Fatalf("Write = (%d, %v), want (2, nil)", n, err)
+			}
+			clock.RunImmediatelyScheduledJobs()
+			request := epLink.Read()
+			if request == nil {
+				t.Fatal("expected an ARP request")
+			}
+			request.DecRef()
+			if test.disconnect {
+				if err := ep.Disconnect(); err != nil {
+					t.Fatalf("Disconnect: %v", err)
+				}
+			} else {
+				ep.Close()
+			}
+
+			var saved bytes.Buffer
+			if _, err := state.Save(context.Background(), &saved, s); err != nil {
+				t.Fatalf("state.Save: %v", err)
+			}
+			restored := stack.New(stack.Options{})
+			defer restored.Destroy()
+			if _, err := state.Load(context.Background(), &saved, restored); err != nil {
+				t.Fatalf("state.Load: %v", err)
+			}
+			restored.Restore()
+			restoredClock := restored.Clock().(*faketime.ManualClock)
+			restoredLink := restored.GetLinkEndpointByName("tun")
+			if restoredLink == nil {
+				t.Fatal("restored tun link missing")
+			}
+			restoredEP, ok := restoredLink.(*channel.Endpoint)
+			if !ok {
+				t.Fatalf("restored link type = %T, want *channel.Endpoint", restoredLink)
+			}
+			before := restored.Stats().UDP.PacketsSent.Value()
+			reply := make([]byte, header.ARPSize)
+			arpReply := header.ARP(reply)
+			arpReply.SetIPv4OverEthernet()
+			arpReply.SetOp(header.ARPReply)
+			copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+			copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+			copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+			copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+			restoredEP.InjectInbound(arp.ProtocolNumber, pkt)
+			pkt.DecRef()
+			restoredClock.RunImmediatelyScheduledJobs()
+			for i := 0; i < 2; i++ {
+				pkt := restoredEP.Read()
+				if pkt == nil {
+					t.Fatalf("restored segment %d missing", i)
+				}
+				pkt.DecRef()
+			}
+			if got := restored.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+				t.Errorf("restored PacketsSent grew by %d, want 0", got)
+			}
+		})
+	}
+}
+
+// TestUDPGSOARPendingResolutionRestoreExplicitDestination preserves saved
+// accounting when a connected sender uses a different explicit destination.
+func TestUDPGSOARPendingResolutionRestoreExplicitDestination(t *testing.T) {
+	const (
+		nicID         = 1
+		connectedPort = 9998
+		explicitPort  = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(8, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired | stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, epLink, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.Connect(tcpip.FullAddress{Addr: remoteAddr, Port: connectedPort}); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	payload := make([]byte, 200)
+	opts := tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: remoteAddr, Port: explicitPort},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+	}
+	if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &saved, restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restored.Restore()
+	restoredClock := restored.Clock().(*faketime.ManualClock)
+	restoredLink := restored.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored tun link missing")
+	}
+	restoredEP, ok := restoredLink.(*channel.Endpoint)
+	if !ok {
+		t.Fatalf("restored link type = %T, want *channel.Endpoint", restoredLink)
+	}
+	before := restored.Stats().UDP.PacketsSent.Value()
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	restoredEP.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	restoredClock.RunImmediatelyScheduledJobs()
+	for i := 0; i < 2; i++ {
+		pkt := restoredEP.Read()
+		if pkt == nil {
+			t.Fatalf("restored segment %d missing", i)
+		}
+		pkt.DecRef()
+	}
+	if got := restored.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+		t.Errorf("restored PacketsSent grew by %d, want 0", got)
+	}
+	registered := restored.RegisteredEndpoints()
+	if len(registered) != 1 {
+		t.Fatalf("restored endpoint count = %d, want 1", len(registered))
+	}
+	restoredSender, ok := registered[0].(tcpip.Endpoint)
+	if !ok {
+		t.Fatalf("restored endpoint type = %T, want tcpip.Endpoint", registered[0])
+	}
+	if got := restoredSender.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value(); got != 1 {
+		t.Errorf("originating endpoint PacketsSent = %d, want 1", got)
+	}
+}
+
+// TestUDPGSOARPendingResolutionRestoreReuse preserves originating endpoint
+// identity when wildcard UDP endpoints share a port.
+func TestUDPGSOARPendingResolutionRestoreReuse(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(16, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired | stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, epLink, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var endpoints [2]tcpip.Endpoint
+	for i := range endpoints {
+		ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint %d: %v", i, err)
+		}
+		defer ep.Close()
+		ep.SocketOptions().SetReusePort(true)
+		if err := ep.Bind(tcpip.FullAddress{Port: remotePort}); err != nil {
+			t.Fatalf("Bind %d: %v", i, err)
+		}
+		ep.SocketOptions().SetSendBufferSize(int64(256+i*768), false /* notify */)
+		endpoints[i] = ep
+	}
+	for i, ep := range endpoints {
+		payload := make([]byte, 200+i*300)
+		for j := range payload {
+			payload[j] = byte(i)
+		}
+		opts := tcpip.WriteOptions{
+			To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+		}
+		if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, len(payload))
+		}
+	}
+	for i, ep := range endpoints {
+		want := waiter.EventMask(0)
+		if i == 1 {
+			want = waiter.WritableEvents
+		}
+		if got := ep.Readiness(waiter.WritableEvents); got != want {
+			t.Errorf("endpoint %d writable readiness before save = %d, want %d", i, got, want)
+		}
+	}
+	payload := make([]byte, 600)
+	if n, err := endpoints[1].Write(bytes.NewReader(payload), tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+	}); n != int64(len(payload)) || err != nil {
+		t.Fatalf("larger endpoint Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+	if got := endpoints[1].Readiness(waiter.WritableEvents); got != 0 {
+		t.Errorf("larger endpoint writable readiness before save = %d, want 0 with correct ownership", got)
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+
+	var saved bytes.Buffer
+	if _, err := state.Save(context.Background(), &saved, s); err != nil {
+		t.Fatalf("state.Save: %v", err)
+	}
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &saved, restored); err != nil {
+		t.Fatalf("state.Load: %v", err)
+	}
+	restored.Restore()
+	restoredClock := restored.Clock().(*faketime.ManualClock)
+	restoredLink := restored.GetLinkEndpointByName("tun")
+	if restoredLink == nil {
+		t.Fatal("restored tun link missing")
+	}
+	restoredEP, ok := restoredLink.(*channel.Endpoint)
+	if !ok {
+		t.Fatalf("restored link type = %T, want *channel.Endpoint", restoredLink)
+	}
+	before := restored.Stats().UDP.PacketsSent.Value()
+	for _, endpoint := range restored.RegisteredEndpoints() {
+		ep, ok := endpoint.(tcpip.Endpoint)
+		if !ok {
+			t.Fatalf("restored endpoint type = %T, want tcpip.Endpoint", endpoint)
+		}
+		want := waiter.EventMask(0)
+		if got := ep.Readiness(waiter.WritableEvents); got != want {
+			t.Errorf("restored endpoint send buffer %d writable readiness = %d, want %d", ep.SocketOptions().GetSendBufferSize(), got, want)
+		}
+	}
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	restoredEP.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	restoredClock.RunImmediatelyScheduledJobs()
+	for i := 0; i < 13; i++ {
+		pkt := restoredEP.Read()
+		if pkt == nil {
+			t.Fatalf("restored segment %d missing", i)
+		}
+		pkt.DecRef()
+	}
+	if got := restored.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+		t.Errorf("restored stack PacketsSent grew by %d, want 0", got)
+	}
+	var perEndpoint []struct {
+		sendBufferSize int64
+		packetsSent    uint64
+	}
+	for _, endpoint := range restored.RegisteredEndpoints() {
+		ep, ok := endpoint.(tcpip.Endpoint)
+		if !ok {
+			t.Fatalf("restored endpoint type = %T, want tcpip.Endpoint", endpoint)
+		}
+		perEndpoint = append(perEndpoint, struct {
+			sendBufferSize int64
+			packetsSent    uint64
+		}{ep.SocketOptions().GetSendBufferSize(), ep.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value()})
+	}
+	if len(perEndpoint) != 2 {
+		t.Fatalf("restored endpoint count = %d, want 2", len(perEndpoint))
+	}
+	for _, endpoint := range perEndpoint {
+		want := uint64(1)
+		if endpoint.sendBufferSize == 1024 {
+			want = 2
+		}
+		if endpoint.packetsSent != want {
+			t.Errorf("restored endpoint send buffer %d PacketsSent = %d, want %d", endpoint.sendBufferSize, endpoint.packetsSent, want)
+		}
+	}
+}
+
+// TestUDPGSOARPendingResolutionSaveRejectionResume checks that a checkpoint
+// with an unidentified pending write fails without disabling live endpoints.
+func TestUDPGSOARPendingResolutionSaveRejectionResume(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	clock := faketime.NewManualClock()
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              clock,
+	})
+	defer s.Destroy()
+	localLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	remoteLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	remoteAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 2})
+	epLink := channel.New(8, 1500, localLinkAddr)
+	epLink.LinkEPCapabilities |= stack.CapabilityResolutionRequired | stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, epLink, stack.NICOptions{Name: "tun", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 8},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	var endpoints [2]tcpip.Endpoint
+	for i := range endpoints {
+		ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+		if err != nil {
+			t.Fatalf("NewEndpoint %d: %v", i, err)
+		}
+		defer ep.Close()
+		ep.SocketOptions().SetReusePort(true)
+		if err := ep.Bind(tcpip.FullAddress{Port: remotePort}); err != nil {
+			t.Fatalf("Bind %d: %v", i, err)
+		}
+		endpoints[i] = ep
+	}
+
+	route, err := s.FindRoute(nicID, localAddr, remoteAddr, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	defer route.Release()
+	syntheticPayload := bytes.Repeat([]byte{0xee}, 200)
+	synthetic := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.UDPMinimumSize + int(route.MaxHeaderLength()),
+		Payload:            buffer.MakeWithData(syntheticPayload),
+	})
+	synthetic.TransportProtocolNumber = udp.ProtocolNumber
+	udpHeader := header.UDP(synthetic.TransportHeader().Push(header.UDPMinimumSize))
+	udpHeader.Encode(&header.UDPFields{
+		SrcPort: remotePort,
+		DstPort: remotePort,
+		Length:  uint16(header.UDPMinimumSize + len(syntheticPayload)),
+	})
+	synthetic.GSOOptions = stack.GSO{
+		Type:                     stack.GSOGvisor,
+		MSS:                      100,
+		L3HdrLen:                 header.IPv4MinimumSize,
+		WriteResult:              stack.NewUDPWriteResult(),
+		WriteResultPayloadShared: true,
+	}
+	if err := route.WritePacket(stack.NetworkHeaderParams{Protocol: udp.ProtocolNumber, TTL: 64}, synthetic); err != nil {
+		synthetic.DecRef()
+		t.Fatalf("WritePacket: %v", err)
+	}
+	synthetic.DecRef()
+
+	for i, ep := range endpoints {
+		payload := make([]byte, 200)
+		for j := range payload {
+			payload[j] = byte(i)
+		}
+		opts := tcpip.WriteOptions{
+			To:              &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort},
+			ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+		}
+		if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+			t.Fatalf("Write %d = (%d, %v), want (%d, nil)", i, n, err, len(payload))
+		}
+	}
+	clock.RunImmediatelyScheduledJobs()
+	request := epLink.Read()
+	if request == nil {
+		t.Fatal("expected an ARP request")
+	}
+	request.DecRef()
+
+	saveDone := make(chan error, 1)
+	var saved bytes.Buffer
+	go func() {
+		_, err := state.Save(context.Background(), &saved, s)
+		saveDone <- err
+	}()
+	select {
+	case err := <-saveDone:
+		var saveRejection *tcpip.ErrSaveRejection
+		if !errors.As(err, &saveRejection) {
+			t.Fatalf("state.Save error = %v, want ErrSaveRejection", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for checkpoint rejection")
+	}
+	s.Resume()
+	beforeStack := s.Stats().UDP.PacketsSent.Value()
+	reply := make([]byte, header.ARPSize)
+	arpReply := header.ARP(reply)
+	arpReply.SetIPv4OverEthernet()
+	arpReply.SetOp(header.ARPReply)
+	copy(arpReply.HardwareAddressSender(), remoteLinkAddr)
+	copy(arpReply.ProtocolAddressSender(), remoteAddr.AsSlice())
+	copy(arpReply.HardwareAddressTarget(), localLinkAddr)
+	copy(arpReply.ProtocolAddressTarget(), localAddr.AsSlice())
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(reply)})
+	epLink.InjectInbound(arp.ProtocolNumber, pkt)
+	pkt.DecRef()
+	clock.RunImmediatelyScheduledJobs()
+
+	var batches [2]int
+	syntheticSegments := 0
+	for i := 0; i < 6; i++ {
+		pkt := epLink.Read()
+		if pkt == nil {
+			t.Fatalf("segment %d missing after failed checkpoint and resume", i)
+		}
+		packetData := stack.PayloadSince(pkt.NetworkHeader())
+		udpPayload := header.UDP(header.IPv4(packetData.AsSlice()).Payload()).Payload()
+		if len(udpPayload) != 100 {
+			packetData.Release()
+			pkt.DecRef()
+			t.Fatalf("segment %d payload length = %d, want 100", i, len(udpPayload))
+		}
+		switch udpPayload[0] {
+		case 0, 1:
+			batches[int(udpPayload[0])]++
+		case 0xee:
+			syntheticSegments++
+		default:
+			t.Errorf("segment %d has unexpected payload marker %x", i, udpPayload[0])
+		}
+		packetData.Release()
+		pkt.DecRef()
+	}
+	for i, got := range batches {
+		if got != 2 {
+			t.Errorf("endpoint %d delivered %d segments, want 2", i, got)
+		}
+		if got := endpoints[i].Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value(); got != 1 {
+			t.Errorf("endpoint %d PacketsSent = %d, want 1", i, got)
+		}
+	}
+	if syntheticSegments != 2 {
+		t.Errorf("synthetic datagram delivered %d segments, want 2", syntheticSegments)
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - beforeStack; got != 0 {
+		t.Errorf("stack PacketsSent grew by %d, want 0", got)
+	}
+	if extra := epLink.Read(); extra != nil {
+		extra.DecRef()
+		t.Fatal("unexpected extra packet after resume")
 	}
 }
 

@@ -1038,6 +1038,14 @@ type NetworkProtocol interface {
 	Parse(pkt *PacketBuffer) (proto tcpip.TransportProtocolNumber, hasTransportHdr bool, ok bool)
 }
 
+// PendingUDPWriteNetworkProtocol is a network protocol with queued packets that
+// can retain UDP send-buffer ownership.
+type PendingUDPWriteNetworkProtocol interface {
+	// PendingUDPWritePackets returns owning references to packets held by the
+	// protocol. The caller must release each reference.
+	PendingUDPWritePackets() []*PacketBuffer
+}
+
 // UnicastSourceAndMulticastDestination is a tuple that represents a unicast
 // source address and a multicast destination address.
 //
@@ -1430,6 +1438,14 @@ type DuplicateAddressDetector interface {
 	DuplicateAddressProtocol() tcpip.NetworkProtocolNumber
 }
 
+// UDPPacketFragmentWriter validates and writes a standalone UDP datagram with
+// any required IP fragmentation.
+type UDPPacketFragmentWriter interface {
+	CheckUDPPacketMTU(*PacketBuffer) tcpip.Error
+	HasFittingUDPSegment(*PacketBuffer) bool
+	WritePacketWithFragments(*PacketBuffer) tcpip.Error
+}
+
 // LinkAddressResolver handles link address resolution for a network protocol.
 type LinkAddressResolver interface {
 	// LinkAddressRequest sends a request for the link address of the target
@@ -1475,7 +1491,7 @@ const (
 	GSOTCPv6
 
 	// GSOGvisor is used for gVisor GSO segments which have to be sent by
-	// endpoint.WritePackets.
+	// the NIC.
 	GSOGvisor
 )
 
@@ -1497,6 +1513,63 @@ type GSO struct {
 
 	// MaxSize is maximum GSO packet size.
 	MaxSize uint32
+
+	// WriteResult tracks send-buffer ownership for a UDP GSO write.
+	WriteResult *UDPWriteResult
+
+	// AdditionalWriteResults tracks later UDP write owners merged into this packet.
+	AdditionalWriteResults []*UDPWriteResult
+
+	// WriteResultPayloadShared indicates that this packet's payload is represented
+	// by the original write's SendBufferCharge. Independent live copies leave it
+	// false. Restored pending queues reconstruct it for the first intact,
+	// non-forwarded GSO packet for each write result.
+	WriteResultPayloadShared bool `state:"nosave"`
+
+	// WriteResultPendingClone indicates that this link-resolution clone retains a
+	// live parent packet. Restored packets have no live parent and leave it false.
+	WriteResultPendingClone bool `state:"nosave"`
+
+	// WriteResultParentPayloadShared indicates that this packet shares payload
+	// backing with its retained parent. Restored packets leave it false.
+	WriteResultParentPayloadShared bool `state:"nosave"`
+
+	// WriteResultRetainedParentMemSize tracks all ancestors retained behind
+	// this packet, excluding the original write's send-buffer charge. Restored
+	// packets have no live parents and leave it zero.
+	WriteResultRetainedParentMemSize int `state:"nosave"`
+
+	// IPv4FragmentSegments indicates that DF must be clear on IPv4 UDP
+	// segments so that downstream routers can fragment them.
+	IPv4FragmentSegments bool
+
+	// IPv4AllowLocalFragmentation indicates that IPv4 UDP segments may be
+	// fragmented locally even when DF is set.
+	IPv4AllowLocalFragmentation bool
+
+	// IPv6AllowLocalFragmentation indicates that IPv6 UDP segments may be
+	// fragmented locally.
+	IPv6AllowLocalFragmentation bool
+
+	// IPv6DisallowLocalFragmentation indicates that a UDP write uses
+	// IPV6_PMTUDISC_DO, PROBE, or INTERFACE and may not be fragmented locally.
+	IPv6DisallowLocalFragmentation bool
+
+	// IPv4BaseID is the first ID reserved for a GSO aggregate by its socket.
+	IPv4BaseID uint16
+
+	// UseDeviceMTU indicates that GSO validation and fragmentation use the
+	// outgoing device MTU instead of the selected route MTU.
+	UseDeviceMTU bool
+
+	// DeviceMTU is the outgoing device MTU captured for one UDP write.
+	DeviceMTU uint32
+
+	// DeviceMTUNICID identifies the device whose MTU is captured in DeviceMTU.
+	DeviceMTUNICID tcpip.NICID
+
+	// EgressMTU is the selected route MTU for GSO segmentation.
+	EgressMTU uint32
 }
 
 // SupportedGSO is the type of segmentation offloading supported.

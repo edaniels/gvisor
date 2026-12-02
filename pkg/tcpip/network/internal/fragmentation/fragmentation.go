@@ -17,6 +17,7 @@
 package fragmentation
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -96,6 +97,18 @@ type Fragmentation struct {
 	// +checklocks:mu
 	memSize int
 
+	// +checklocks:mu
+	chargedMemSizes map[*reassembler]int `state:"nosave"`
+
+	// +checklocks:mu
+	udpWriteCharges map[*stack.UDPWriteResult]int `state:"nosave"`
+
+	// +checklocks:mu
+	chargedUDPWritePackets map[*stack.PacketBuffer]struct{} `state:"nosave"`
+
+	// +checklocks:mu
+	releaseJobGeneration uint64 `state:"nosave"`
+
 	timeout        time.Duration
 	blockSize      uint16
 	clock          tcpip.Clock
@@ -112,12 +125,13 @@ type TimeoutHandler interface {
 	// The packet is borrowed for the duration of the call; a handler that
 	// retains it must take its own reference.
 	//
-	// The call is synchronous with the owning Fragmentation's mutex held.
-	// The handler must not reenter that Fragmentation's Process or Release.
-	// checklocks cannot name that mutex because TimeoutHandler does not
-	// expose the owning Fragmentation.
+	// The call is synchronous without the owning Fragmentation's mutex held.
 	OnReassemblyTimeout(pkt *stack.PacketBuffer)
 }
+
+// afterReassemblerProcessHook pauses tests between fragment processing and
+// memory accounting.
+var afterReassemblerProcessHook func()
 
 // NewFragmentation creates a new Fragmentation.
 //
@@ -146,13 +160,16 @@ func NewFragmentation(blockSize uint16, highMemoryLimit, lowMemoryLimit int, rea
 	}
 
 	f := &Fragmentation{
-		reassemblers:   make(map[FragmentID]*reassembler),
-		highLimit:      highMemoryLimit,
-		lowLimit:       lowMemoryLimit,
-		timeout:        reassemblingTimeout,
-		blockSize:      blockSize,
-		clock:          clock,
-		timeoutHandler: timeoutHandler,
+		reassemblers:           make(map[FragmentID]*reassembler),
+		highLimit:              highMemoryLimit,
+		lowLimit:               lowMemoryLimit,
+		timeout:                reassemblingTimeout,
+		blockSize:              blockSize,
+		clock:                  clock,
+		timeoutHandler:         timeoutHandler,
+		chargedMemSizes:        make(map[*reassembler]int),
+		udpWriteCharges:        make(map[*stack.UDPWriteResult]int),
+		chargedUDPWritePackets: make(map[*stack.PacketBuffer]struct{}),
 	}
 	// Job locks f.mu before invoking this callback; checklocks cannot carry
 	// that lock through the stored function value.
@@ -201,6 +218,8 @@ func (f *Fragmentation) Process(
 		f.mu.Unlock()
 		return nil, 0, false, fmt.Errorf("Release() called before fragmentation processing could finish")
 	}
+	f.initChargedMemSizesLocked()
+	f.initUDPWriteChargesLocked()
 
 	r, ok := f.reassemblers[id]
 	if !ok {
@@ -217,7 +236,10 @@ func (f *Fragmentation) Process(
 	}
 	f.mu.Unlock()
 
-	resPkt, firstFragmentProto, done, memConsumed, err := r.process(first, last, more, proto, pkt)
+	resPkt, firstFragmentProto, done, memConsumed, storedPkt, err := r.process(first, last, more, proto, pkt)
+	if afterReassemblerProcessHook != nil {
+		afterReassemblerProcessHook()
+	}
 	if err != nil {
 		// We probably got an invalid sequence of fragments. Just
 		// discard the reassembler and move on.
@@ -227,7 +249,17 @@ func (f *Fragmentation) Process(
 		return nil, 0, false, fmt.Errorf("fragmentation processing error: %w", err)
 	}
 	f.mu.Lock()
+	// A timeout may release r while it is outside f.mu. Do not charge storage
+	// that has already been released. A completed packet owns its release chain.
+	if f.reassemblers[id] != r {
+		f.mu.Unlock()
+		return resPkt, firstFragmentProto, done, nil
+	}
 	f.memSize += memConsumed
+	f.chargedMemSizes[r] += memConsumed
+	if memConsumed > 0 {
+		f.chargeUDPWriteLocked(storedPkt)
+	}
 	if done {
 		f.release(r, false /* timedOut */)
 	}
@@ -258,6 +290,156 @@ func (f *Fragmentation) Release() {
 	f.reassemblers = nil
 }
 
+// afterLoad rebuilds accounting from restored packets before restoring the
+// release job.
+func (f *Fragmentation) afterLoad(context.Context) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.initChargedMemSizesLocked()
+	f.initUDPWriteChargesLocked()
+	f.releaseJob.Restore(&f.mu, f.releaseReassemblersLocked)
+}
+
+// PendingUDPWritePackets returns owning references to fragments held for
+// reassembly. The caller must release each reference.
+//
+// +checklocksexclude:f.mu
+func (f *Fragmentation) PendingUDPWritePackets() []*stack.PacketBuffer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var packets []*stack.PacketBuffer
+	for _, r := range f.reassemblers {
+		r.mu.Lock()
+		for _, h := range r.holes {
+			if h.filled && h.pkt != nil {
+				packets = append(packets, h.pkt.IncRef())
+			}
+		}
+		r.mu.Unlock()
+	}
+	return packets
+}
+
+// initChargedMemSizesLocked rebuilds the per-reassembler charged byte counts
+// from saved packets and removes charges for parents that are not live after
+// restore.
+//
+// +checklocks:f.mu
+func (f *Fragmentation) initChargedMemSizesLocked() {
+	if f.chargedMemSizes != nil {
+		return
+	}
+	f.chargedMemSizes = make(map[*reassembler]int)
+	for _, r := range f.reassemblers {
+		r.mu.Lock()
+		charged := 0
+		for _, h := range r.holes {
+			if h.filled && h.pkt != nil {
+				charged += h.pkt.MemSize()
+			}
+		}
+		f.memSize -= r.memSize - charged
+		r.memSize = charged
+		f.chargedMemSizes[r] = charged
+		r.mu.Unlock()
+	}
+}
+
+// initUDPWriteChargesLocked rebuilds the per-write reference counts and the
+// set of charged fragment clones from saved reassemblers.
+//
+// +checklocks:f.mu
+func (f *Fragmentation) initUDPWriteChargesLocked() {
+	if f.udpWriteCharges != nil && f.chargedUDPWritePackets != nil {
+		return
+	}
+	f.udpWriteCharges = make(map[*stack.UDPWriteResult]int)
+	f.chargedUDPWritePackets = make(map[*stack.PacketBuffer]struct{})
+	for _, r := range f.reassemblers {
+		r.mu.Lock()
+		for _, h := range r.holes {
+			if h.filled && h.pkt != nil {
+				if result := h.pkt.GSOOptions.WriteResult; result != nil && result.SendBufferCharge != 0 {
+					f.udpWriteCharges[result]++
+					f.chargedUDPWritePackets[h.pkt] = struct{}{}
+				}
+				for _, result := range h.pkt.GSOOptions.AdditionalWriteResults {
+					if result.SendBufferCharge != 0 {
+						f.udpWriteCharges[result]++
+						f.chargedUDPWritePackets[h.pkt] = struct{}{}
+					}
+				}
+			}
+		}
+		r.mu.Unlock()
+	}
+}
+
+// chargeUDPWriteLocked charges one aggregate write result once across all
+// reassemblers that retain dependent fragments.
+//
+// +checklocks:f.mu
+func (f *Fragmentation) chargeUDPWriteLocked(pkt *stack.PacketBuffer) {
+	if !stack.HasUDPWriteCharge(pkt) {
+		return
+	}
+	f.initUDPWriteChargesLocked()
+	if _, ok := f.chargedUDPWritePackets[pkt]; ok {
+		return
+	}
+	f.chargedUDPWritePackets[pkt] = struct{}{}
+	if result := pkt.GSOOptions.WriteResult; result != nil && result.SendBufferCharge != 0 {
+		f.udpWriteCharges[result]++
+		if f.udpWriteCharges[result] == 1 {
+			f.memSize += int(result.SendBufferCharge)
+		}
+	}
+	for _, result := range pkt.GSOOptions.AdditionalWriteResults {
+		if result.SendBufferCharge != 0 {
+			f.udpWriteCharges[result]++
+			if f.udpWriteCharges[result] == 1 {
+				f.memSize += int(result.SendBufferCharge)
+			}
+		}
+	}
+}
+
+// unchargeUDPWriteLocked releases a dependent fragment from an aggregate write
+// result and removes its charge after the last dependent fragment.
+//
+// +checklocks:f.mu
+func (f *Fragmentation) unchargeUDPWriteLocked(pkt *stack.PacketBuffer) {
+	f.initUDPWriteChargesLocked()
+	if _, ok := f.chargedUDPWritePackets[pkt]; !ok {
+		return
+	}
+	delete(f.chargedUDPWritePackets, pkt)
+	if result := pkt.GSOOptions.WriteResult; result != nil && result.SendBufferCharge != 0 {
+		count := f.udpWriteCharges[result]
+		if count == 1 {
+			f.memSize -= int(result.SendBufferCharge)
+		}
+		if count <= 1 {
+			delete(f.udpWriteCharges, result)
+		} else {
+			f.udpWriteCharges[result] = count - 1
+		}
+	}
+	for _, result := range pkt.GSOOptions.AdditionalWriteResults {
+		if result.SendBufferCharge != 0 {
+			count := f.udpWriteCharges[result]
+			if count == 1 {
+				f.memSize -= int(result.SendBufferCharge)
+			}
+			if count <= 1 {
+				delete(f.udpWriteCharges, result)
+			} else {
+				f.udpWriteCharges[result] = count - 1
+			}
+		}
+	}
+}
+
 // release releases r if it has not already been marked done.
 // r must belong to f.
 //
@@ -275,16 +457,22 @@ func (f *Fragmentation) release(r *reassembler, timedOut bool) {
 	// owns those fields exclusively without r.mu. checklocks cannot model
 	// this ownership transfer.
 
+	f.initChargedMemSizesLocked()
+	f.initUDPWriteChargesLocked()
 	delete(f.reassemblers, r.id)
 	f.rList.Remove(r)
-	f.memSize -= r.memSize // +checklocksignore
+	f.memSize -= f.chargedMemSizes[r]
+	delete(f.chargedMemSizes, r)
 	if f.memSize < 0 {
 		log.Warningf("memory counter < 0 (%d), this is an accounting bug that requires investigation", f.memSize)
 		f.memSize = 0
 	}
 
 	if h := f.timeoutHandler; timedOut && h != nil {
-		h.OnReassemblyTimeout(r.pkt) // +checklocksignore
+		timeoutPacket := r.pkt // +checklocksignore
+		f.mu.Unlock()
+		h.OnReassemblyTimeout(timeoutPacket)
+		f.mu.Lock()
 	}
 	if r.pkt != nil { // +checklocksignore
 		r.pkt.DecRef() // +checklocksignore
@@ -292,6 +480,7 @@ func (f *Fragmentation) release(r *reassembler, timedOut bool) {
 	}
 	for _, h := range r.holes { // +checklocksignore
 		if h.pkt != nil {
+			f.unchargeUDPWriteLocked(h.pkt)
 			h.pkt.DecRef()
 			h.pkt = nil
 		}
@@ -305,6 +494,7 @@ func (f *Fragmentation) release(r *reassembler, timedOut bool) {
 //
 // +checklocks:f.mu
 func (f *Fragmentation) releaseReassemblersLocked() {
+	scheduleGeneration := f.releaseJobGeneration
 	now := f.clock.NowMonotonic()
 	for {
 		// The reassembler at the end of the list is the oldest.
@@ -316,8 +506,14 @@ func (f *Fragmentation) releaseReassemblersLocked() {
 		elapsed := now.Sub(r.createdAt)
 		if f.timeout > elapsed {
 			// If the oldest reassembler has not expired, schedule the release
-			// job so that this function is called back when it has expired.
-			f.releaseJob.Schedule(f.timeout - elapsed)
+			// job so that this function is called back when it has expired. A
+			// concurrent call may already have scheduled it while a timeout
+			// callback ran without f.mu.
+			if f.releaseJobGeneration == scheduleGeneration {
+				f.releaseJob.Cancel()
+				f.releaseJob.Schedule(f.timeout - elapsed)
+				f.releaseJobGeneration++
+			}
 			break
 		}
 		// If the oldest reassembler has already expired, release it.
@@ -327,14 +523,19 @@ func (f *Fragmentation) releaseReassemblersLocked() {
 
 // PacketFragmenter is the book-keeping struct for packet fragmentation.
 type PacketFragmenter struct {
-	transportHeader    []byte
-	data               buffer.Buffer
-	reserve            int
-	fragmentPayloadLen int
-	fragmentCount      int
-	currentFragment    int
-	fragmentOffset     int
-	mark               uint32
+	transportHeader             []byte
+	data                        buffer.Buffer
+	reserve                     int
+	fragmentPayloadLen          int
+	fragmentCount               int
+	currentFragment             int
+	fragmentOffset              int
+	mark                        uint32
+	transportProtocolNumber     tcpip.TransportProtocolNumber
+	transportChecksumSuppressed bool
+	writeResult                 *stack.UDPWriteResult
+	additionalWriteResults      []*stack.UDPWriteResult
+	aggregate                   *stack.PacketBuffer
 }
 
 // MakePacketFragmenter prepares the struct needed for packet fragmentation.
@@ -359,13 +560,22 @@ func MakePacketFragmenter(pkt *stack.PacketBuffer, fragmentPayloadLen uint32, re
 	pktBuf := pkt.Data().ToBuffer()
 	fragmentableData.Merge(&pktBuf)
 	fragmentCount := (uint32(fragmentableData.Size()) + fragmentPayloadLen - 1) / fragmentPayloadLen
+	var aggregate *stack.PacketBuffer
+	if pkt.GSOOptions.WriteResult != nil || len(pkt.GSOOptions.AdditionalWriteResults) != 0 {
+		aggregate = pkt
+	}
 
 	return PacketFragmenter{
-		data:               fragmentableData,
-		reserve:            reserve,
-		fragmentPayloadLen: int(fragmentPayloadLen),
-		fragmentCount:      int(fragmentCount),
-		mark:               pkt.Mark,
+		data:                        fragmentableData,
+		reserve:                     reserve,
+		fragmentPayloadLen:          int(fragmentPayloadLen),
+		fragmentCount:               int(fragmentCount),
+		mark:                        pkt.Mark,
+		transportProtocolNumber:     pkt.TransportProtocolNumber,
+		transportChecksumSuppressed: pkt.TransportChecksumSuppressed,
+		writeResult:                 pkt.GSOOptions.WriteResult,
+		additionalWriteResults:      pkt.GSOOptions.AdditionalWriteResults,
+		aggregate:                   aggregate,
 	}
 }
 
@@ -387,6 +597,13 @@ func (pf *PacketFragmenter) BuildNextFragment() (*stack.PacketBuffer, int, int, 
 		ReserveHeaderBytes: pf.reserve,
 		Mark:               pf.mark,
 	})
+	fragPkt.TransportProtocolNumber = pf.transportProtocolNumber
+	fragPkt.TransportChecksumSuppressed = pf.transportChecksumSuppressed
+	fragPkt.GSOOptions.WriteResult = pf.writeResult
+	fragPkt.GSOOptions.AdditionalWriteResults = pf.additionalWriteResults
+	if pf.aggregate != nil {
+		fragPkt.RetainUntilRelease(pf.aggregate, true)
+	}
 
 	// Copy data for the fragment.
 	copied := fragPkt.Data().ReadFrom(&pf.data, pf.fragmentPayloadLen)

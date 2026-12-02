@@ -381,6 +381,19 @@ const (
 	RTA_DPORT         = 29
 )
 
+// Route metrics, from include/uapi/linux/rtnetlink.h.
+const (
+	RTAX_UNSPEC   = 0
+	RTAX_LOCK     = 1
+	RTAX_MTU      = 2
+	RTAX_ADVMSS   = 8
+	RTAX_FEATURES = 12
+	RTAX_CC_ALGO  = 16
+	RTAX_MAX      = 17
+
+	RTAX_FEATURE_MASK = 0x1f
+)
+
 // Route flags, from include/uapi/linux/route.h.
 const (
 	RTF_GATEWAY = 0x2

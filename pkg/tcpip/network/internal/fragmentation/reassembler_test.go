@@ -202,7 +202,7 @@ func TestReassemblerProcess(t *testing.T) {
 			var resPkt *stack.PacketBuffer
 			var isDone bool
 			for _, param := range test.params {
-				pkt, _, done, _, err := r.process(param.first, param.last, param.more, proto, param.pkt)
+				pkt, _, done, _, _, err := r.process(param.first, param.last, param.more, proto, param.pkt)
 				if pkt != nil {
 					defer pkt.DecRef()
 				}
@@ -260,5 +260,62 @@ func TestReassemblerProcess(t *testing.T) {
 		if test.wantPkt != nil {
 			test.wantPkt.DecRef()
 		}
+	}
+}
+
+func fragmentBasePtr(pkt *stack.PacketBuffer) *byte {
+	buf := pkt.ToBuffer()
+	defer buf.Release()
+	views := buf.AsViewList()
+	return views.Front().BasePtr()
+}
+
+func TestFirstFragmentMetadataUsesOnePacketReference(t *testing.T) {
+	f := NewFragmentation(minBlockSize, HighFragThreshold, LowFragThreshold, reassembleTimeout, &faketime.NullClock{}, nil)
+	released := 0
+	fragment := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, 1000)),
+		OnRelease: func() {
+			released++
+		},
+	})
+	fragment.TransportProtocolNumber = 17
+	fragment.GSOOptions.WriteResult = stack.NewUDPWriteResult()
+	fragment.GSOOptions.WriteResultPayloadShared = true
+	defer func() {
+		f.Release()
+		fragment.DecRef()
+		if released != 1 {
+			t.Errorf("aggregate releases after reassembly release = %d, want 1", released)
+		}
+	}()
+	id := FragmentID{ID: 77}
+	out, _, done, err := f.Process(id, 0, 999, true, 17, fragment)
+	if err != nil || out != nil || done {
+		t.Fatalf("first Process = (%p, %t, %v), want (nil, false, nil)", out, done, err)
+	}
+	f.mu.Lock()
+	charged := f.memSize
+	r := f.reassemblers[id]
+	f.mu.Unlock()
+	if r == nil {
+		t.Fatal("first fragment has no reassembler")
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.holes) != 2 || r.holes[0].pkt == nil || r.pkt == nil {
+		t.Fatalf("first fragment storage = %d holes, first packet %p", len(r.holes), r.pkt)
+	}
+	if r.holes[0].pkt != r.pkt {
+		t.Error("hole and first-fragment metadata use distinct packet objects")
+	}
+	if r.pkt == fragment {
+		t.Error("stored first fragment reuses the producer's packet object")
+	}
+	if fragmentBasePtr(r.pkt) == fragmentBasePtr(fragment) {
+		t.Error("stored first fragment shares the producer's payload backing")
+	}
+	if want := r.pkt.MemSize(); charged != want {
+		t.Errorf("first fragment charged bytes = %d, want one packet reference %d", charged, want)
 	}
 }

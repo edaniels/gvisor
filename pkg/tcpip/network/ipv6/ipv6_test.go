@@ -1277,6 +1277,70 @@ func udpGen(payload []byte, multiplier uint8, src, dst tcpip.Address) []byte {
 	return hdr.View()
 }
 
+func TestIPv6ReassemblyRetainsUDPWriteAggregate(t *testing.T) {
+	const (
+		linkAddr = tcpip.LinkAddress("\x0a\x0b\x0c\x0d\x0e\x0e")
+		nicID    = 1
+	)
+	c := newTestContext()
+	s := c.s
+	e := channel.New(1, 1500, linkAddr)
+	defer e.Close()
+	if err := s.CreateNIC(nicID, e); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{Protocol: ProtocolNumber, AddressWithPrefix: addr2.WithPrefix()}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: nicID}})
+
+	hdr := prependable.New(header.IPv6MinimumSize + header.IPv6FragmentHeaderSize)
+	ip := header.IPv6(hdr.Prepend(header.IPv6MinimumSize + header.IPv6FragmentHeaderSize))
+	fragmentFields := header.IPv6SerializableFragmentExtHdr{FragmentOffset: 0, M: true, Identification: 99}
+	fields := header.IPv6Fields{
+		PayloadLength:     header.IPv6FragmentHeaderSize + 16,
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           addr1,
+		DstAddr:           addr2,
+	}
+	fields.ExtensionHeaders = append(fields.ExtensionHeaders, &fragmentFields)
+	ip.Encode(&fields)
+	payload := make([]byte, 16)
+	header.UDP(payload[:header.UDPMinimumSize]).Encode(&header.UDPFields{SrcPort: 1000, DstPort: 2000, Length: 16})
+	released := 0
+	defer func() {
+		c.cleanup()
+		if released != 1 {
+			t.Errorf("aggregate releases after stack destruction = %d, want 1", released)
+		}
+	}()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(append(hdr.View(), payload...)),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.NetworkProtocolNumber = ProtocolNumber
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.GSOOptions.WriteResult = &stack.UDPWriteResult{SendBufferCharge: 60}
+	pkt.GSOOptions.WriteResultPayloadShared = true
+	e.InjectInbound(ProtocolNumber, pkt)
+	protocol := s.NetworkProtocolInstance(ProtocolNumber).(stack.PendingUDPWriteNetworkProtocol)
+	pending := protocol.PendingUDPWritePackets()
+	for _, pendingPkt := range pending {
+		pendingPkt.DecRef()
+	}
+	if len(pending) != 1 {
+		pkt.DecRef()
+		t.Fatalf("pending fragments = %d, want 1", len(pending))
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Errorf("aggregate released while IPv6 reassembly retains a fragment = %d, want 0", released)
+	}
+}
+
 func TestReceiveIPv6Fragments(t *testing.T) {
 	const (
 		udpPayload1Length = 256
@@ -4689,5 +4753,41 @@ func TestRecalculateChecksum(t *testing.T) {
 				t.Errorf("got checksum = 0x%04x, want 0x%04x", gotChecksum, test.wantChecksum)
 			}
 		})
+	}
+}
+
+func TestUDPOutgoingPacketErrorReportsEveryWriteOwner(t *testing.T) {
+	e := &endpoint{}
+	var global tcpip.IPStats
+	e.stats.localStats.IP.OutgoingPacketErrors = &tcpip.StatCounter{}
+	global.OutgoingPacketErrors = &tcpip.StatCounter{}
+	e.stats.ip.Init(&e.stats.localStats.IP, &global)
+	first := stack.NewUDPWriteResult()
+	second := stack.NewUDPWriteResult()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv6MinimumSize + header.UDPMinimumSize,
+		Payload:            buffer.MakeWithData(make([]byte, 100)),
+	})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.TransportHeader().Push(header.UDPMinimumSize)
+	pkt.NetworkHeader().Push(header.IPv6MinimumSize)
+	pkt.GSOOptions = stack.GSO{
+		Type: stack.GSOGvisor, MSS: 100, EgressMTU: 60,
+		WriteResult: first, AdditionalWriteResults: []*stack.UDPWriteResult{second},
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.CheckUDPPacketMTU(pkt); err == nil {
+			t.Fatal("CheckUDPPacketMTU succeeded, want EMSGSIZE")
+		}
+	}
+	if got := e.stats.localStats.IP.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("local OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if got := global.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("global OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if !first.OutgoingPacketErrorReported.Load() || !second.OutgoingPacketErrorReported.Load() {
+		t.Errorf("reported flags = (%t, %t), want (true, true)", first.OutgoingPacketErrorReported.Load(), second.OutgoingPacketErrorReported.Load())
 	}
 }

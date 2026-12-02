@@ -63,12 +63,27 @@ func (e *Endpoint) deliverPackets(pkts stack.PacketBufferList) {
 	}
 
 	for _, pkt := range pkts.AsSlice() {
-		// Create a fresh packet with pkt's payload but without struct fields
-		// or headers set so the next link protocol can properly set the link
-		// header.
+		// Create a fresh packet with pkt's payload and no headers. Preserve
+		// transport checksum suppression, the transport protocol and UDP GSO
+		// metadata.
+		clone := pkt
+		if pkt.GSOOptions.WriteResult != nil {
+			clone = stack.CloneForUDPWrite(pkt)
+		}
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: pkt.ToBuffer(),
+			Payload: clone.ToBuffer(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+		if clone.TransportProtocolNumber == header.UDPProtocolNumber {
+			newPkt.GSOOptions = clone.GSOOptions
+			if clone != pkt {
+				newPkt.RetainUntilRelease(clone, true)
+			}
+		}
+		if clone != pkt {
+			clone.DecRef()
+		}
 		d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
 		newPkt.DecRef()
 	}

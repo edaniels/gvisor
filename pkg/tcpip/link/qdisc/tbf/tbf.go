@@ -132,18 +132,22 @@ func (d *discipline) dispatchLoop() {
 				continue
 			}
 			d.mu.Unlock()
-			_, _ = d.lower.WritePackets(batch)
+			d.writeBatch(&batch)
 			batch.Reset()
 			d.mu.Lock()
 		}
 		if batch.Len() > 0 {
 			d.mu.Unlock()
-			_, _ = d.lower.WritePackets(batch)
+			d.writeBatch(&batch)
 			batch.Reset()
 			d.mu.Lock()
 		}
 		d.mu.Unlock()
 	}
+}
+
+func (d *discipline) writeBatch(batch *stack.PacketBufferList) {
+	d.lower.WritePackets(*batch)
 }
 
 // New creates a new TBF queueing discipline that will rate-limit lower to

@@ -50,6 +50,8 @@ type fakeEndpoint struct {
 	packetsWritten int
 	packetsWanted  int // 0 disables the done signal
 	done           chan struct{}
+	pauseAfterDone bool
+	release        chan struct{}
 }
 
 // +checklocksexclude:e.mu
@@ -72,6 +74,9 @@ func (e *fakeEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Err
 		}
 	}
 	e.mu.Unlock()
+	if e.pauseAfterDone {
+		<-e.release
+	}
 	return n, nil
 }
 

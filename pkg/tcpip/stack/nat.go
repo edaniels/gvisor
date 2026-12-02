@@ -251,7 +251,10 @@ func IPTHandlePacket(pkt *PacketBuffer, hook Hook, r *Route) bool {
 		opts.natType = DNAT
 		fallthrough
 	case Postrouting:
-		if pkt.TransportProtocolNumber == header.TCPProtocolNumber && pkt.GSOOptions.Type != GSONone && pkt.GSOOptions.NeedsCsum {
+		if pkt.TransportChecksumSuppressed {
+			opts.fullChecksum = false
+			opts.updatePseudoHeader = false
+		} else if pkt.TransportProtocolNumber == header.TCPProtocolNumber && pkt.GSOOptions.Type != GSONone && pkt.GSOOptions.NeedsCsum {
 			opts.updatePseudoHeader = true
 		} else if requiresTXTransportChecksum {
 			opts.fullChecksum = true
@@ -477,7 +480,10 @@ func NFTApplyNAT(pkt *PacketBuffer, hook NFHook, rt *Route) bool {
 		opts.natType = DNAT
 		fallthrough
 	case NFPostrouting:
-		if pkt.TransportProtocolNumber == header.TCPProtocolNumber && pkt.GSOOptions.Type != GSONone && pkt.GSOOptions.NeedsCsum {
+		if pkt.TransportChecksumSuppressed {
+			opts.fullChecksum = false
+			opts.updatePseudoHeader = false
+		} else if pkt.TransportProtocolNumber == header.TCPProtocolNumber && pkt.GSOOptions.Type != GSONone && pkt.GSOOptions.NeedsCsum {
 			opts.updatePseudoHeader = true
 		} else if requiresTXTransportChecksum {
 			opts.fullChecksum = true

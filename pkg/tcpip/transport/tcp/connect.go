@@ -634,6 +634,9 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 	// the connection with another ACK or data (as ACKs are never
 	// retransmitted on their own).
 	if h.active || !h.acked || h.deferAccept != 0 && e.stack.Clock().NowMonotonic().Sub(h.startTime) > h.deferAccept {
+		if !h.active && h.sendSYNOpts.MSS == 0 {
+			return nil
+		}
 		err := e.sendSynTCP(e.route, tcpFields{
 			id:        e.TransportEndpointInfo.ID,
 			ttl:       calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
@@ -845,6 +848,10 @@ func (e *Endpoint) countRetransmits(packets uint64) {
 }
 
 func (e *Endpoint) sendSynTCP(r *stack.Route, tf tcpFields, opts header.TCPSynOptions) tcpip.Error {
+	// A route that cannot carry a minimum TCP segment has no valid MSS.
+	if opts.MSS == 0 {
+		return nil
+	}
 	tf.opts = makeSynOptions(opts)
 	hdrSize := header.TCPMinimumSize + int(r.MaxHeaderLength()) + len(tf.opts)
 	if r.NetProto() == header.IPv6ProtocolNumber && tf.expOptVal != 0 {

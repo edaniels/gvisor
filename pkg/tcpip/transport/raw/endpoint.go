@@ -349,7 +349,20 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	}
 	defer ctx.Release()
 
-	if p.Len() > int(ctx.MTU()) {
+	packetInfo := ctx.PacketInfo()
+	mtu := ctx.MTU()
+	if ctx.UsesDeviceMTU(packetInfo.NetProto) {
+		minimumHeaderSize := uint32(header.IPv4MinimumSize)
+		if packetInfo.NetProto == header.IPv6ProtocolNumber {
+			minimumHeaderSize = header.IPv6MinimumSize
+		}
+		deviceMTU := ctx.DeviceMTU()
+		if deviceMTU < minimumHeaderSize {
+			return 0, &tcpip.ErrMessageTooLong{}
+		}
+		mtu = deviceMTU - minimumHeaderSize
+	}
+	if p.Len() > int(mtu) {
 		return 0, &tcpip.ErrMessageTooLong{}
 	}
 
@@ -365,7 +378,7 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 	}
 	payloadSz := payload.Size()
 
-	if packetInfo := ctx.PacketInfo(); packetInfo.NetProto == header.IPv6ProtocolNumber && ipv6ChecksumOffset >= 0 {
+	if packetInfo.NetProto == header.IPv6ProtocolNumber && ipv6ChecksumOffset >= 0 {
 		// Make sure we can fit the checksum.
 		if payload.Size() < int64(ipv6ChecksumOffset+checksum.Size) {
 			return 0, &tcpip.ErrInvalidOptionValue{}
@@ -383,6 +396,9 @@ func (e *endpoint) write(p tcpip.Payloader, opts tcpip.WriteOptions) (int64, tcp
 		return 0, &tcpip.ErrWouldBlock{}
 	}
 	defer pkt.DecRef()
+	pkt.GSOOptions.UseDeviceMTU = ctx.UsesDeviceMTU(packetInfo.NetProto)
+	pkt.GSOOptions.DeviceMTU = ctx.DeviceMTU()
+	pkt.GSOOptions.DeviceMTUNICID = ctx.DeviceMTUNICID()
 
 	if err := ctx.WritePacket(pkt, e.ops.GetHeaderIncluded()); err != nil {
 		return 0, err
@@ -726,7 +742,13 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			panic(fmt.Sprintf("unrecognized protocol number = %d", info.NetProto))
 		}
 
-		packet.data = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: combinedBuf.Clone()})
+		var payload buffer.Buffer
+		if pkt.GSOOptions.WriteResult != nil {
+			payload = combinedBuf.DeepClone()
+		} else {
+			payload = combinedBuf.Clone()
+		}
+		packet.data = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: payload})
 		packet.receivedAt = e.stack.Clock().Now()
 
 		e.rcvList.PushBack(packet)

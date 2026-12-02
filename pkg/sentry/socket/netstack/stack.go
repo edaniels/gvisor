@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -1323,6 +1324,8 @@ func makeInetRoute(rt tcpip.Route) (inet.Route, bool) {
 		DstAddr:         dstAddr.AsSlice(),
 		OutputInterface: int32(rt.NIC),
 		GatewayAddr:     rt.Gateway.AsSlice(),
+		MTU:             rt.MTU,
+		MTULocked:       rt.MTULocked,
 	}, true
 }
 
@@ -1359,13 +1362,23 @@ func comparePrefix(a, b []byte, bits int) int {
 	return 0
 }
 
+// routeMetricPresence records the address family and supplied MTU metrics.
+type routeMetricPresence struct {
+	ipv4            bool
+	mtu             bool
+	mtuValues       []uint32
+	mtuLocked       bool
+	mtuLockedValues []bool
+}
+
 // localRoute constructs a local route from the netlink message.
-func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
+func (s *Stack) localRoute(msg *nlmsg.Message, supplied *routeMetricPresence) (tcpip.Route, *syserr.Error) {
 	var rtMsg linux.RouteMessage
 	attrs, ok := msg.GetData(&rtMsg)
 	if !ok {
 		return tcpip.Route{}, syserr.ErrInvalidArgument
 	}
+	supplied.ipv4 = rtMsg.Family == linux.AF_INET
 
 	route := inet.Route{
 		Family:   rtMsg.Family,
@@ -1379,6 +1392,10 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 		Flags:    rtMsg.Flags,
 	}
 
+	var routeMTU uint32
+	var routeMTULocked bool
+	var routeMetrics []byte
+	var routeMetricsPresent bool
 	for !attrs.Empty() {
 		ahdr, value, rest, ok := attrs.ParseFirst()
 		if !ok {
@@ -1386,7 +1403,7 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 		}
 		attrs = rest
 
-		switch ahdr.Type {
+		switch ahdr.Type & linux.NLA_TYPE_MASK {
 		case linux.RTA_DST:
 			if len(value) < 1 {
 				return tcpip.Route{}, syserr.ErrInvalidArgument
@@ -1413,9 +1430,73 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 			}
 			route.GatewayAddr = value
 		case linux.RTA_PRIORITY:
+		case linux.RTA_METRICS:
+			routeMetrics = value
+			routeMetricsPresent = true
 		default:
 			log.Warningf("Unknown attribute: %v", ahdr.Type)
 			return tcpip.Route{}, syserr.ErrNotSupported
+		}
+	}
+	if routeMetricsPresent {
+		metrics := nlmsg.AttrsView(routeMetrics)
+		for !metrics.Empty() {
+			hdr, value, rest, ok := metrics.ParseFirst()
+			if !ok {
+				return tcpip.Route{}, syserr.ErrInvalidArgument
+			}
+			metrics = rest
+			metricType := hdr.Type & linux.NLA_TYPE_MASK
+			if metricType == linux.RTAX_UNSPEC {
+				continue
+			}
+			if metricType > linux.RTAX_MAX {
+				return tcpip.Route{}, syserr.ErrInvalidArgument
+			}
+			if metricType == linux.RTAX_CC_ALGO {
+				name := value
+				if i := bytes.IndexByte(name, 0); i >= 0 {
+					name = name[:i]
+				}
+				var available tcpip.TCPAvailableCongestionControlOption
+				if err := s.Stack.TransportProtocolOption(header.TCPProtocolNumber, &available); err != nil {
+					return tcpip.Route{}, syserr.ErrInvalidArgument
+				}
+				if !slices.Contains(strings.Fields(string(available)), string(name)) {
+					return tcpip.Route{}, syserr.ErrInvalidArgument
+				}
+			}
+			if metricType != linux.RTAX_CC_ALGO && len(value) != 4 {
+				return tcpip.Route{}, syserr.ErrInvalidArgument
+			}
+			switch metricType {
+			case linux.RTAX_FEATURES, linux.RTAX_LOCK, linux.RTAX_MTU:
+			default:
+				return tcpip.Route{}, syserr.ErrNotSupported
+			}
+			valueView := nlmsg.BytesView(value)
+			metric, ok := valueView.Uint32()
+			if !ok {
+				return tcpip.Route{}, syserr.ErrInvalidArgument
+			}
+			switch metricType {
+			case linux.RTAX_FEATURES:
+				if metric&^linux.RTAX_FEATURE_MASK != 0 {
+					return tcpip.Route{}, syserr.ErrInvalidArgument
+				}
+				return tcpip.Route{}, syserr.ErrNotSupported
+			case linux.RTAX_LOCK:
+				supplied.mtuLocked = true
+				if metric&^(1<<linux.RTAX_MTU) != 0 {
+					return tcpip.Route{}, syserr.ErrNotSupported
+				}
+				routeMTULocked = metric&(1<<linux.RTAX_MTU) != 0
+				supplied.mtuLockedValues = append(supplied.mtuLockedValues, routeMTULocked)
+			case linux.RTAX_MTU:
+				supplied.mtu = true
+				supplied.mtuValues = append(supplied.mtuValues, metric)
+				routeMTU = metric
+			}
 		}
 	}
 	var zero []byte
@@ -1475,6 +1556,8 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 		Destination: dest,
 		Gateway:     tcpip.AddrFromSlice(route.GatewayAddr),
 		NIC:         tcpip.NICID(route.OutputInterface),
+		MTU:         min(routeMTU, 65520),
+		MTULocked:   routeMTULocked,
 	}
 
 	if len(route.SrcAddr) != 0 {
@@ -1486,7 +1569,8 @@ func (s *Stack) localRoute(msg *nlmsg.Message) (tcpip.Route, *syserr.Error) {
 
 // RemoveRoute implements inte.Stack.RemoveRoute.
 func (s *Stack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error {
-	localRoute, err := s.localRoute(msg)
+	var supplied routeMetricPresence
+	localRoute, err := s.localRoute(msg, &supplied)
 	if err != nil {
 		return err
 	}
@@ -1505,6 +1589,22 @@ func (s *Stack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Err
 		if localRoute.NIC > 0 && localRoute.NIC != rt.NIC {
 			return false
 		}
+		// Every supplied IPv4 MTU metric must match the existing route.
+		if supplied.ipv4 && supplied.mtu {
+			for _, mtu := range supplied.mtuValues {
+				if mtu != rt.MTU {
+					return false
+				}
+			}
+		}
+		// Every supplied IPv4 MTU lock metric must match the existing route.
+		if supplied.ipv4 && supplied.mtuLocked {
+			for _, locked := range supplied.mtuLockedValues {
+				if locked != rt.MTULocked {
+					return false
+				}
+			}
+		}
 		found = rt.Destination.Equal(localRoute.Destination)
 		if found {
 			removedRoute = rt
@@ -1519,7 +1619,7 @@ func (s *Stack) RemoveRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Err
 
 // NewRoute implements inet.Stack.NewRoute.
 func (s *Stack) NewRoute(ctx context.Context, msg *nlmsg.Message) *syserr.Error {
-	localRoute, err := s.localRoute(msg)
+	localRoute, err := s.localRoute(msg, &routeMetricPresence{})
 	if err != nil {
 		return err
 	}

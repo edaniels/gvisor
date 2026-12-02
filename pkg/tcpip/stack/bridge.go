@@ -100,6 +100,14 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
 				Payload:            pkt.ToBuffer(),
 			})
+			newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+			newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+			if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+				newPkt.GSOOptions = pkt.GSOOptions
+				if pkt.GSOOptions.WriteResult != nil {
+					newPkt.RetainUntilRelease(pkt, true)
+				}
+			}
 			port.nic.writeRawPacket(newPkt)
 			newPkt.DecRef()
 		}
@@ -109,6 +117,14 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
 			Payload:            pkt.ToBuffer(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+			newPkt.GSOOptions = pkt.GSOOptions
+			if pkt.GSOOptions.WriteResult != nil {
+				newPkt.RetainUntilRelease(pkt, true)
+			}
+		}
 		destPort.nic.writeRawPacket(newPkt)
 		newPkt.DecRef()
 	}
@@ -185,13 +201,28 @@ func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) 
 	n := len(pktsSlice)
 	for _, p := range b.ports {
 		for _, pkt := range pktsSlice {
-			// In order to properly loop back to the inbound side we must create a
-			// fresh packet that only contains the underlying payload with no headers
-			// or struct fields set.
+			// Create a fresh packet with the underlying payload and no headers.
+			// Preserve transport checksum suppression, transport and network
+			// protocols, UDP GSO metadata and the egress route.
+			clone := pkt
+			if pkt.GSOOptions.WriteResult != nil {
+				clone = CloneForUDPWrite(pkt)
+			}
 			newPkt := NewPacketBuffer(PacketBufferOptions{
-				Payload:            pkt.ToBuffer(),
+				Payload:            clone.ToBuffer(),
 				ReserveHeaderBytes: int(p.nic.MaxHeaderLength()),
 			})
+			newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+			newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+			if clone.TransportProtocolNumber == header.UDPProtocolNumber {
+				newPkt.GSOOptions = clone.GSOOptions
+				if clone != pkt {
+					newPkt.RetainUntilRelease(clone, true)
+				}
+			}
+			if clone != pkt {
+				clone.DecRef()
+			}
 			newPkt.EgressRoute = pkt.EgressRoute
 			newPkt.NetworkProtocolNumber = pkt.NetworkProtocolNumber
 			p.nic.writePacket(newPkt)

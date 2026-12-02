@@ -30,6 +30,47 @@ import (
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
+func TestSendSynTCPRejectsZeroMSS(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	link := channel.New(1, 1500, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	defer route.Release()
+	if err := ep.sendSynTCP(route, tcpFields{flags: header.TCPFlagSyn}, header.TCPSynOptions{MSS: 0}); err != nil {
+		t.Fatalf("sendSynTCP: %v", err)
+	}
+	if got := ep.stats.SegmentsSent.Value(); got != 0 {
+		t.Errorf("SegmentsSent = %d, want 0 with a zero MSS", got)
+	}
+}
+
 // TestCloseReleasesErrorsAfterRestoreClosedTheEndpoint checks that a connected
 // endpoint that restore closed for want of a route keeps its queued error
 // readable, and that Close then releases the error. The leak check in TestMain
@@ -243,5 +284,63 @@ func TestProcessorRetriesUnlockedEndpoint(t *testing.T) {
 	close(resume)
 	if yielded := <-done; yielded || processed != 1 {
 		t.Errorf("after listener unlocked: yielded=%t, processed=%d, want false, 1", yielded, processed)
+	}
+}
+
+func TestPassiveZeroMSSRetransmitDoesNotCount(t *testing.T) {
+	const nicID tcpip.NICID = 1
+	link := channel.New(1, 1500, "")
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	defer ep.Close()
+	route, err := s.FindRoute(nicID, local, local, ipv4.ProtocolNumber, false /* multicastLoop */)
+	if err != nil {
+		t.Fatalf("FindRoute: %v", err)
+	}
+	ep.mu.Lock()
+	ep.route = route
+	h := ep.newPassiveHandshake(0, 0, header.TCPSynOptions{MSS: 0}, 0)
+	h.sendSYNOpts.MSS = 0
+	beforeStack := s.Stats().TCP.Retransmits.Value()
+	beforeEndpoint := ep.stats.SendErrors.Retransmits.Value()
+	err = h.retransmitHandlerLocked()
+	ep.mu.Unlock()
+	if err != nil {
+		t.Fatalf("retransmitHandlerLocked: %v", err)
+	}
+	if got := s.Stats().TCP.Retransmits.Value() - beforeStack; got != 0 {
+		t.Errorf("stack retransmits delta = %d, want 0 with zero MSS", got)
+	}
+	if got := ep.stats.SendErrors.Retransmits.Value() - beforeEndpoint; got != 0 {
+		t.Errorf("endpoint retransmits delta = %d, want 0 with zero MSS", got)
+	}
+	if got := ep.stats.SegmentsSent.Value(); got != 0 {
+		t.Errorf("SegmentsSent = %d, want 0 with zero MSS", got)
+	}
+	if pkt := link.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("zero-MSS retransmit emitted a packet")
 	}
 }

@@ -16,6 +16,7 @@
 package multicast
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -126,8 +127,8 @@ type PendingRoute struct {
 
 	// expiration is the timestamp at which the pending route should be expired.
 	//
-	// If this value is before the current time, then this pending route will
-	// be dropped.
+	// If this value is at or before the current time, then this pending route
+	// will be dropped.
 	expiration tcpip.MonotonicTime
 }
 
@@ -138,7 +139,7 @@ func (p *PendingRoute) releasePackets() {
 }
 
 func (p *PendingRoute) isExpired(currentTime tcpip.MonotonicTime) bool {
-	return currentTime.After(p.expiration)
+	return !currentTime.Before(p.expiration)
 }
 
 const (
@@ -234,6 +235,20 @@ func (r *RouteTable) Close() {
 	}
 }
 
+// PendingPackets returns owning references to packets held by pending routes.
+// The caller must release each reference.
+func (r *RouteTable) PendingPackets() []*stack.PacketBuffer {
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	var packets []*stack.PacketBuffer
+	for _, route := range r.pendingRoutes {
+		for _, pkt := range route.packets {
+			packets = append(packets, pkt.IncRef())
+		}
+	}
+	return packets
+}
+
 // maybeStopCleanupRoutine stops the pending routes cleanup routine if no
 // pending routes exist.
 //
@@ -246,12 +261,26 @@ func (r *RouteTable) maybeStopCleanupRoutineLocked() bool {
 	}
 
 	if len(r.pendingRoutes) == 0 {
-		r.cleanupPendingRoutesTimer.Stop()
+		if r.cleanupPendingRoutesTimer != nil {
+			r.cleanupPendingRoutesTimer.Stop()
+		}
 		r.isCleanupRoutineRunning = false
 		return true
 	}
 
 	return false
+}
+
+// afterLoad restarts expiration for restored pending routes.
+func (r *RouteTable) afterLoad(context.Context) {
+	r.pendingMu.Lock()
+	defer r.pendingMu.Unlock()
+	if len(r.pendingRoutes) == 0 {
+		r.isCleanupRoutineRunning = false
+		return
+	}
+	r.cleanupPendingRoutesTimer = r.config.Clock.AfterFunc(DefaultCleanupInterval, r.cleanupPendingRoutes)
+	r.isCleanupRoutineRunning = true
 }
 
 func (r *RouteTable) cleanupPendingRoutes() {
@@ -352,7 +381,7 @@ func (r *RouteTable) GetRouteOrInsertPending(key stack.UnicastSourceAndMulticast
 		// https://github.com/torvalds/linux/blob/ae085d7f936/net/ipv4/ipmr.c#L1147
 		return GetRouteResult{}, false
 	}
-	pendingRoute.packets = append(pendingRoute.packets, pkt.Clone())
+	pendingRoute.packets = append(pendingRoute.packets, stack.CloneForUDPWrite(pkt))
 	r.pendingRoutes[key] = pendingRoute
 
 	if !r.isCleanupRoutineRunning {

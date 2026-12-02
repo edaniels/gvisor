@@ -295,3 +295,40 @@ func TestRecalculateChecksum(t *testing.T) {
 		})
 	}
 }
+
+func TestUDPOutgoingPacketErrorReportsEveryWriteOwner(t *testing.T) {
+	e := &endpoint{}
+	var global tcpip.IPStats
+	e.stats.localStats.IP.OutgoingPacketErrors = &tcpip.StatCounter{}
+	global.OutgoingPacketErrors = &tcpip.StatCounter{}
+	e.stats.ip.Init(&e.stats.localStats.IP, &global)
+	first := stack.NewUDPWriteResult()
+	second := stack.NewUDPWriteResult()
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		ReserveHeaderBytes: header.IPv4MinimumSize + header.UDPMinimumSize,
+		Payload:            buffer.MakeWithData(make([]byte, 100)),
+	})
+	defer pkt.DecRef()
+	pkt.TransportProtocolNumber = header.UDPProtocolNumber
+	pkt.TransportHeader().Push(header.UDPMinimumSize)
+	pkt.NetworkHeader().Push(header.IPv4MinimumSize)
+	header.IPv4(pkt.NetworkHeader().Slice()).SetFlagsFragmentOffset(header.IPv4FlagDontFragment, 0)
+	pkt.GSOOptions = stack.GSO{
+		Type: stack.GSOGvisor, MSS: 100, EgressMTU: 60,
+		WriteResult: first, AdditionalWriteResults: []*stack.UDPWriteResult{second},
+	}
+	for i := 0; i < 2; i++ {
+		if err := e.CheckUDPPacketMTU(pkt); err == nil {
+			t.Fatal("CheckUDPPacketMTU succeeded, want EMSGSIZE")
+		}
+	}
+	if got := e.stats.localStats.IP.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("local OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if got := global.OutgoingPacketErrors.Value(); got != 2 {
+		t.Errorf("global OutgoingPacketErrors = %d, want 2, one per write", got)
+	}
+	if !first.OutgoingPacketErrorReported.Load() || !second.OutgoingPacketErrorReported.Load() {
+		t.Errorf("reported flags = (%t, %t), want (true, true)", first.OutgoingPacketErrorReported.Load(), second.OutgoingPacketErrorReported.Load())
+	}
+}

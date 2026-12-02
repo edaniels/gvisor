@@ -51,7 +51,10 @@ go_test(
     deps = [
         "//pkg/buffer",
         "//pkg/refs",
+        "//pkg/state",
+        "//pkg/tcpip",
         "//pkg/tcpip/faketime",
+        "//pkg/tcpip/header",
         "//pkg/tcpip/network/internal/testutil",
         "//pkg/tcpip/stack",
         "@com_github_google_go_cmp//cmp:go_default_library",

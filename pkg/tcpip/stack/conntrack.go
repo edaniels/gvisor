@@ -528,7 +528,7 @@ func (ct *ConnTrack) getConnAndUpdate(pkt *PacketBuffer, skipChecksumValidation 
 				pkt.NetworkProtocolNumber,
 				tid.srcAddr,
 				tid.dstAddr,
-				pkt.RXChecksumValidated || skipChecksumValidation)
+				pkt.RXChecksumValidated || skipChecksumValidation || pkt.TransportChecksumSuppressed)
 			if !lengthValid || !csumValid {
 				return nil
 			}

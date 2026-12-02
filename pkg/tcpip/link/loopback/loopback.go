@@ -114,12 +114,25 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 	d := e.dispatcher
 	e.mu.RUnlock()
 	for _, pkt := range pkts.AsSlice() {
-		// In order to properly loop back to the inbound side we must create a
-		// fresh packet that only contains the underlying payload with no headers
-		// or struct fields set.
+		// Create a fresh packet with the underlying payload and no headers.
+		// Preserve transport checksum suppression and UDP GSO metadata.
+		clone := pkt
+		if pkt.GSOOptions.WriteResult != nil {
+			clone = stack.CloneForUDPWrite(pkt)
+		}
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: pkt.ToBuffer(),
+			Payload: clone.ToBuffer(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		if clone.TransportProtocolNumber == header.UDPProtocolNumber {
+			newPkt.GSOOptions = clone.GSOOptions
+			if clone != pkt {
+				newPkt.RetainUntilRelease(clone, true)
+			}
+		}
+		if clone != pkt {
+			clone.DecRef()
+		}
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
 		}

@@ -239,10 +239,10 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 
 	n := 0
 	for _, pkt := range pkts.AsSlice() {
-		// In order to properly loop back to the inbound side we must create a
-		// fresh packet that only contains the underlying payload with no headers
-		// or struct fields set. We must deep clone the payload to avoid
-		// two goroutines writing to the same buffer.
+		// Create a fresh packet with the underlying payload and no headers.
+		// Preserve transport checksum suppression, the transport protocol and UDP
+		// write metadata. Deep clone the payload to avoid two goroutines writing
+		// to the same buffer.
 		//
 		// TODO(b/240580913): Remove this once IP headers use reference counted
 		// views instead of raw byte slices.
@@ -250,6 +250,13 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: payload.DeepClone(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber && (pkt.GSOOptions.WriteResult != nil || len(pkt.GSOOptions.AdditionalWriteResults) != 0) {
+			newPkt.GSOOptions.WriteResult = pkt.GSOOptions.WriteResult
+			newPkt.GSOOptions.AdditionalWriteResults = pkt.GSOOptions.AdditionalWriteResults
+			newPkt.RetainUntilRelease(pkt, false)
+		}
 		payload.Release()
 		select {
 		case (e.veth.backlogQueue) <- vethPacket{

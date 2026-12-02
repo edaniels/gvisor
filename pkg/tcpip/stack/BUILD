@@ -257,6 +257,7 @@ go_library(
         "transport_demuxer.go",
         "transport_endpoints_mutex.go",
         "tuple_list.go",
+        "udp_gso.go",
     ],
     visibility = ["//visibility:public"],
     deps = [
@@ -334,11 +335,14 @@ go_test(
         "neighbor_entry_test.go",
         "nic_test.go",
         "packet_buffer_test.go",
+        "pending_udp_write_test.go",
+        "udp_gso_test.go",
     ],
     embed = [":stack"],
     deps = [
         "//pkg/atomicbitops",
         "//pkg/buffer",
+        "//pkg/state",
         "//pkg/sync",
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",

@@ -91,7 +91,7 @@ type PacketBufferOptions struct {
 // When a PacketBuffer is created, a `reserved` header region can be specified,
 // which stack pushes headers in this region for an outgoing packet. There could
 // be no such region for an incoming packet, and `reserved` is 0. The value of
-// `reserved` never changes in the entire lifetime of the packet.
+// `reserved` can increase when more header space is reserved.
 //
 // Outgoing Packet: When a header is pushed, `pushed` gets incremented by the
 // pushed length, and the current value is stored for each header. PacketBuffer
@@ -166,6 +166,10 @@ type PacketBuffer struct {
 	// safely skipped.
 	RXChecksumValidated bool
 
+	// TransportChecksumSuppressed marks a packet whose transport checksum was
+	// intentionally omitted. RX offload must not treat such a packet as verified.
+	TransportChecksumSuppressed bool
+
 	// GROSegmentSize is the payload size of the TCP segments that GRO
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16
@@ -220,6 +224,54 @@ func (pk *PacketBuffer) DecRef() {
 		pk.buf.Release()
 		pkPool.Put(pk)
 	})
+}
+
+// RetainUntilRelease keeps aggregate alive until pk is released and records
+// whether pk shares payload backing with aggregate.
+func (pk *PacketBuffer) RetainUntilRelease(aggregate *PacketBuffer, payloadShared bool) {
+	aggregate.IncRef()
+	pk.onRelease = aggregate.DecRef
+	if aggregate.GSOOptions.WriteResult == nil {
+		return
+	}
+	pk.GSOOptions.WriteResultParentPayloadShared = payloadShared
+	pk.GSOOptions.WriteResultPayloadShared = payloadShared && aggregate.GSOOptions.WriteResultPayloadShared
+	pk.GSOOptions.WriteResultRetainedParentMemSize = aggregate.GSOOptions.WriteResultRetainedParentMemSize
+	if aggregate.GSOOptions.WriteResultPayloadShared && !aggregate.GSOOptions.WriteResultParentPayloadShared {
+		return
+	}
+	pk.GSOOptions.WriteResultRetainedParentMemSize += aggregate.MemSize()
+	if aggregate.GSOOptions.WriteResultPayloadShared || aggregate.GSOOptions.WriteResultParentPayloadShared {
+		pk.GSOOptions.WriteResultRetainedParentMemSize -= int(aggregate.Data().Size())
+	}
+}
+
+// CloneForUDPWrite clones a packet and retains the aggregate charge carried by
+// its UDP write result. Standalone segments receive independent backing storage.
+func CloneForUDPWrite(pk *PacketBuffer) *PacketBuffer {
+	if pk.GSOOptions.WriteResult == nil && len(pk.GSOOptions.AdditionalWriteResults) == 0 {
+		return pk.Clone()
+	}
+	var clone *PacketBuffer
+	if IsUDPGSO(pk) {
+		clone = pk.Clone()
+	} else {
+		clone = pk.DeepClone()
+	}
+	clone.RetainUntilRelease(pk, IsUDPGSO(pk))
+	return clone
+}
+
+// CloneForUDPWriteTerminal returns an independently owned packet for a terminal
+// device queue and detaches sender write accounting.
+func CloneForUDPWriteTerminal(pk *PacketBuffer) *PacketBuffer {
+	if pk.GSOOptions.WriteResult == nil && len(pk.GSOOptions.AdditionalWriteResults) == 0 {
+		return pk.Clone()
+	}
+	clone := pk.DeepClone()
+	clone.GSOOptions.WriteResult = nil
+	clone.GSOOptions.AdditionalWriteResults = nil
+	return clone
 }
 
 func (pk *PacketBuffer) reset() {
@@ -407,10 +459,20 @@ func (pk *PacketBuffer) Clone() *PacketBuffer {
 	newPk.NICID = pk.NICID
 	newPk.InputNICID = pk.InputNICID
 	newPk.RXChecksumValidated = pk.RXChecksumValidated
+	newPk.TransportChecksumSuppressed = pk.TransportChecksumSuppressed
 	newPk.GROSegmentSize = pk.GROSegmentSize
 	newPk.NetworkPacketInfo = pk.NetworkPacketInfo
 	newPk.tuple = pk.tuple
 	newPk.InitRefs()
+	return newPk
+}
+
+// DeepClone makes a deep copy of pk, including its backing storage.
+func (pk *PacketBuffer) DeepClone() *PacketBuffer {
+	newPk := pk.Clone()
+	newPk.buf.Release()
+	newPk.buf = pk.buf.DeepClone()
+	newPk.GSOOptions.WriteResultPayloadShared = false
 	return newPk
 }
 
@@ -421,6 +483,13 @@ func (pk *PacketBuffer) ReserveHeaderBytes(reserved int) {
 		panic(fmt.Sprintf("ReserveHeaderBytes(...) called on packet with reserved=%d, want reserved=0", pk.reserved))
 	}
 	pk.reserved = reserved
+	pk.buf.Prepend(buffer.NewViewSize(reserved))
+}
+
+// ReserveAdditionalHeaderBytes adds reserved space for more headers without
+// moving existing packet data.
+func (pk *PacketBuffer) ReserveAdditionalHeaderBytes(reserved int) {
+	pk.reserved += reserved
 	pk.buf.Prepend(buffer.NewViewSize(reserved))
 }
 
@@ -444,13 +513,25 @@ func (pk *PacketBuffer) Network() header.Network {
 // See PacketBuffer.Data for details about how a packet buffer holds an inbound
 // packet.
 func (pk *PacketBuffer) CloneToInbound() *PacketBuffer {
+	source := pk
+	if pk.GSOOptions.WriteResult != nil {
+		source = CloneForUDPWrite(pk)
+		defer source.DecRef()
+	}
 	newPk := pkPool.Get().(*PacketBuffer)
 	newPk.reset()
-	newPk.buf = pk.buf.Clone()
+	newPk.buf = source.buf.Clone()
 	newPk.InitRefs()
 	// Treat unfilled header portion as reserved.
 	newPk.reserved = pk.AvailableHeaderBytes()
 	newPk.Mark = pk.Mark
+	newPk.TransportChecksumSuppressed = pk.TransportChecksumSuppressed
+	if source.TransportProtocolNumber == header.UDPProtocolNumber {
+		newPk.GSOOptions = source.GSOOptions
+		if source.GSOOptions.WriteResult != nil {
+			newPk.RetainUntilRelease(source, true)
+		}
+	}
 	newPk.tuple = pk.tuple
 	return newPk
 }
@@ -488,6 +569,17 @@ func (pk *PacketBuffer) DeepCopyForForwarding(reservedHeaderBytes int) *PacketBu
 	newPk.tuple = pk.tuple
 	newPk.Mark = pk.Mark
 	newPk.InputNICID = pk.InputNICID
+	newPk.TransportChecksumSuppressed = pk.TransportChecksumSuppressed
+	if pk.TransportProtocolNumber == header.UDPProtocolNumber {
+		newPk.GSOOptions = pk.GSOOptions
+		newPk.GSOOptions.WriteResultPayloadShared = false
+		newPk.GSOOptions.UseDeviceMTU = false
+		newPk.GSOOptions.DeviceMTU = 0
+		newPk.GSOOptions.DeviceMTUNICID = 0
+		if pk.GSOOptions.WriteResult != nil {
+			newPk.RetainUntilRelease(pk, false)
+		}
+	}
 
 	return newPk
 }
@@ -700,11 +792,59 @@ func (d PacketData) MergeBuffer(b *buffer.Buffer) {
 	d.pk.buf.Merge(b)
 }
 
-// MergeFragment appends the data portion of frag to dst. It modifies
-// frag and frag should not be used again.
+// MergeFragment appends the data portion of frag to dst and transfers frag's
+// release callback and UDP write metadata to dst. It modifies frag and frag
+// should not be used again.
 func MergeFragment(dst, frag *PacketBuffer) {
 	frag.buf.TrimFront(int64(frag.dataOffset()))
 	dst.buf.Merge(&frag.buf)
+	payloadShared := dst.GSOOptions.WriteResultPayloadShared && frag.GSOOptions.WriteResultPayloadShared
+	parentPayloadShared := dst.GSOOptions.WriteResultParentPayloadShared && frag.GSOOptions.WriteResultParentPayloadShared
+	dst.GSOOptions.WriteResultPendingClone = dst.GSOOptions.WriteResultPendingClone || frag.GSOOptions.WriteResultPendingClone
+	dst.GSOOptions.WriteResultRetainedParentMemSize += frag.GSOOptions.WriteResultRetainedParentMemSize
+	if cap(dst.GSOOptions.AdditionalWriteResults) > len(dst.GSOOptions.AdditionalWriteResults) {
+		dst.GSOOptions.AdditionalWriteResults = append([]*UDPWriteResult(nil), dst.GSOOptions.AdditionalWriteResults...)
+	}
+	seenResults := make(map[*UDPWriteResult]struct{}, len(dst.GSOOptions.AdditionalWriteResults)+len(frag.GSOOptions.AdditionalWriteResults)+2)
+	if dst.GSOOptions.WriteResult != nil {
+		seenResults[dst.GSOOptions.WriteResult] = struct{}{}
+	}
+	for _, result := range dst.GSOOptions.AdditionalWriteResults {
+		seenResults[result] = struct{}{}
+	}
+	addResult := func(result *UDPWriteResult) {
+		if result == nil {
+			return
+		}
+		if dst.GSOOptions.WriteResult == nil {
+			dst.GSOOptions.WriteResult = result
+			seenResults[result] = struct{}{}
+			return
+		}
+		if _, ok := seenResults[result]; ok {
+			return
+		}
+		seenResults[result] = struct{}{}
+		dst.GSOOptions.AdditionalWriteResults = append(dst.GSOOptions.AdditionalWriteResults, result)
+	}
+	addResult(frag.GSOOptions.WriteResult)
+	for _, result := range frag.GSOOptions.AdditionalWriteResults {
+		addResult(result)
+	}
+	dst.GSOOptions.WriteResultPayloadShared = payloadShared
+	dst.GSOOptions.WriteResultParentPayloadShared = parentPayloadShared
+	if fragmentRelease := frag.onRelease; fragmentRelease != nil {
+		dstRelease := dst.onRelease
+		frag.onRelease = nil
+		if dstRelease == nil {
+			dst.onRelease = fragmentRelease
+		} else {
+			dst.onRelease = func() {
+				dstRelease()
+				fragmentRelease()
+			}
+		}
+	}
 }
 
 // ReadFrom moves at most count bytes from the beginning of src to the end
@@ -1173,6 +1313,10 @@ func (pk *PacketBuffer) CalculateTransportChecksum() {
 		t.SetChecksum(0)
 		t.SetChecksum(^t.CalculateChecksum(xsum))
 	case header.UDP:
+		if pk.TransportChecksumSuppressed {
+			t.SetChecksum(0)
+			return
+		}
 		src := netHdr.SourceAddress()
 		dst := netHdr.DestinationAddress()
 		totalLen := uint16(len(t) + pk.Data().Size())

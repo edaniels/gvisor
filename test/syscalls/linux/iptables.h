@@ -288,6 +288,16 @@ struct ip6t_entry {
   unsigned char elems[0];
 };
 
+// Passed to getsockopt(IP6T_SO_GET_INFO).
+struct ip6t_getinfo {
+  char name[XT_TABLE_MAXNAMELEN];
+  unsigned int valid_hooks;
+  unsigned int hook_entry[NF_IP_NUMHOOKS];
+  unsigned int underflow[NF_IP_NUMHOOKS];
+  unsigned int num_entries;
+  unsigned int size;
+};
+
 // Passed to getsockopt(IP6T_SO_GET_ENTRIES).
 struct ip6t_get_entries {
   // The name of the table.
