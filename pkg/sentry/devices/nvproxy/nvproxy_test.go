@@ -463,3 +463,18 @@ func BenchmarkFrontendIoctlHandle(b *testing.B) {
 		}
 	})
 }
+
+// TestPopularCapabilitySetsHaveDistinctFilters checks that no two popular
+// capability sets have the same seccomp filters, since runsc precompiles a
+// seccomp program for every popular capability set.
+func TestPopularCapabilitySetsHaveDistinctFilters(t *testing.T) {
+	capsByFilters := make(map[string]nvconf.DriverCaps)
+	for _, caps := range nvconf.PopularCapabilitySets() {
+		filters := Filters(caps).String()
+		if other, ok := capsByFilters[filters]; ok {
+			t.Errorf("capability sets %q and %q have the same seccomp filters", other.String(), caps.String())
+			continue
+		}
+		capsByFilters[filters] = caps
+	}
+}

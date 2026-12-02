@@ -45,6 +45,7 @@ var (
 	installCmd = flag.NewFlagSet(installCmdStr, flag.ContinueOnError)
 	latest     = installCmd.Bool("latest", false, "install the latest publicly available driver for this host")
 	version    = installCmd.String("version", "", "version of the driver")
+	drm        = installCmd.Bool("drm", false, "also install the nvidia-drm kernel module, which provides the NVIDIA DRM render nodes")
 
 	// Computes the sha256 checksum for a given driver's .run file from the nvidia site.
 	checksumCmd     = flag.NewFlagSet(checksumCmdStr, flag.ContinueOnError)
@@ -94,7 +95,11 @@ func main() {
 			log.Warningf("Failed to create installer: %v", err.Error())
 			os.Exit(1)
 		}
-		if err := installer.MaybeInstall(ctx); err != nil {
+		maybeInstall := installer.MaybeInstall
+		if *drm {
+			maybeInstall = installer.MaybeInstallWithDRM
+		}
+		if err := maybeInstall(ctx); err != nil {
 			log.Warningf("Failed to install driver: %v", err.Error())
 			os.Exit(1)
 		}

@@ -242,6 +242,14 @@ steps:
     agents:
       queue: "ubuntu-gpu"
   - <<: *common
+    <<: *gpu_test
+    label: ":desktop_computer: GPU Display Tests"
+    commands:
+      - make sudo TARGETS=//tools/gpu:main ARGS="install --latest --drm"
+      - make gpu-display-tests
+    agents:
+      queue: "ubuntu-gpu"
+  - <<: *common
     <<: *source_test_continuous
     label: ":bun: COS Latest Driver Compatibility Test"
     commands:

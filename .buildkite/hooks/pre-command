@@ -189,6 +189,7 @@ if [[ "${BUILDKITE_COMMAND:-}" =~ "pipeline upload" ]]; then
     runsc/specutils/nvidia.go
     runsc/cmd/nvproxy
     test/gpu
+    tools/gpu
     tools/nvidia_driver_differ
   )
   if ./tools/builkite-check-paths.sh "${gpu_paths[@]}"; then
