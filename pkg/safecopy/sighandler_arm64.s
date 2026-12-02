@@ -121,6 +121,17 @@ not_casuint32:
 	B handle_fault
 
 not_loaduint32:
+	MOVD ·storeUint32Begin(SB), R8
+	CMP R8, R7
+	BLO not_storeuint32
+	MOVD ·storeUint32End(SB), R8
+	CMP R8, R7
+	BHS not_storeuint32
+
+	MOVD $handleStoreUint32Fault(SB), R7
+	B handle_fault
+
+not_storeuint32:
 original_handler:
 	// Jump to the previous signal handler, which is likely the golang one.
 	MOVD ·savedSigBusHandler(SB), R7

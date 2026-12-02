@@ -16,6 +16,7 @@ package safecopy
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -690,4 +691,88 @@ func TestCompareAndSwapUint32BusError(t *testing.T) {
 			t.Errorf("Unexpected error: got %v, want %v", err, want)
 		}
 	})
+}
+
+// mapAnonymousTestPages returns a two-page anonymous mapping of page size ps
+// that is unmapped when the test ends. The first page contains random data,
+// and the second page has protection prot.
+func mapAnonymousTestPages(t *testing.T, ps, prot int) []byte {
+	m, err := unix.Mmap(-1, 0, 2*ps, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANONYMOUS|unix.MAP_PRIVATE)
+	if err != nil {
+		t.Fatalf("Mmap failed: %v", err)
+	}
+	t.Cleanup(func() { unix.Munmap(m) })
+	if err := unix.Mprotect(m[ps:], prot); err != nil {
+		t.Fatalf("Mprotect failed: %v", err)
+	}
+	initRandom(m[:ps])
+	return m
+}
+
+// mapPastEOFTestPages returns a two-page shared mapping of a one-page file,
+// with page size ps, that is unmapped when the test ends. The first page
+// contains random data, and an access to the second page raises SIGBUS.
+func mapPastEOFTestPages(t *testing.T, ps int) []byte {
+	fd, err := unix.MemfdCreate("safecopy_test", 0)
+	if err != nil {
+		t.Fatalf("MemfdCreate failed: %v", err)
+	}
+	defer unix.Close(fd)
+	if err := unix.Ftruncate(fd, int64(ps)); err != nil {
+		t.Fatalf("Ftruncate failed: %v", err)
+	}
+	m, err := unix.Mmap(fd, 0, 2*ps, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+	if err != nil {
+		t.Fatalf("Mmap failed: %v", err)
+	}
+	t.Cleanup(func() { unix.Munmap(m) })
+	// A huge page could extend past EOF. Kernels without THP reject this
+	// advice.
+	if err := unix.Madvise(m, unix.MADV_NOHUGEPAGE); err != nil && err != unix.EINVAL {
+		t.Fatalf("Madvise failed: %v", err)
+	}
+	initRandom(m[:ps])
+	return m
+}
+
+// StoreUint32 stores to an aligned writable address, changing only the four
+// bytes there, and returns the error for an address it cannot store to.
+func TestStoreUint32(t *testing.T) {
+	ps := unix.Getpagesize()
+	inaccessible := func(t *testing.T) []byte { return mapAnonymousTestPages(t, ps, unix.PROT_NONE) }
+	readOnly := func(t *testing.T) []byte { return mapAnonymousTestPages(t, ps, unix.PROT_READ) }
+	pastEOF := func(t *testing.T) []byte { return mapPastEOFTestPages(t, ps) }
+	for _, tc := range []struct {
+		name     string
+		mapPages func(*testing.T) []byte
+		off      int
+		wantErr  func(addr uintptr) error
+	}{
+		{"8-byte aligned", inaccessible, 8, func(uintptr) error { return nil }},
+		{"4-byte aligned", inaccessible, 12, func(uintptr) error { return nil }},
+		{"2-byte aligned", inaccessible, 10, func(addr uintptr) error { return AlignmentError{addr, 4} }},
+		{"unaligned", inaccessible, 9, func(addr uintptr) error { return AlignmentError{addr, 4} }},
+		{"inaccessible", inaccessible, ps, func(addr uintptr) error { return SegvError{addr} }},
+		{"read-only", readOnly, ps, func(addr uintptr) error { return SegvError{addr} }},
+		{"past the end of the file", pastEOF, ps, func(addr uintptr) error { return BusError{addr} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapping := tc.mapPages(t)
+			before := bytes.Clone(mapping[:ps])
+			const val = 0x89abcdef
+			addr := uintptr(unsafe.Pointer(&mapping[tc.off]))
+			err := StoreUint32(unsafe.Pointer(addr), val)
+			if want := tc.wantErr(addr); err != want {
+				t.Fatalf("Unexpected error: got %v, want %v", err, want)
+			}
+			want := before
+			if err == nil {
+				want = bytes.Clone(before)
+				binary.NativeEndian.PutUint32(want[tc.off:], val)
+			}
+			if !bytes.Equal(mapping[:ps], want) {
+				t.Errorf("First page differs from the expected contents")
+			}
+		})
+	}
 }
