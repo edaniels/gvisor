@@ -543,10 +543,18 @@ func rmAllocInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64
 	// identically to the equivalent NVOS21Parameters; compare
 	// src/nvidia/src/kernel/rmapi/entry_points.c:_nv04AllocWithSecInfo() and
 	// _nv04AllocWithAccessSecInfo().
-	origParamsSize := fi.ioctlParamsSize
-	fi.ioctlParamsSize = nvgpu.SizeofNVOS64Parameters
-	n, err := frontendIoctlInvoke(fi, ioctlParams)
-	fi.ioctlParamsSize = origParamsSize
+	var (
+		n   uintptr
+		err error
+	)
+	if client != nil && client.usedOnlyByNvproxyLocked(ioctlParams.HObjectNew) {
+		err = refuseAllocOfNvproxyObjectLocked(fi.fd.dev.nvp, fi.fd, client, ioctlParams)
+	} else {
+		origParamsSize := fi.ioctlParamsSize
+		fi.ioctlParamsSize = nvgpu.SizeofNVOS64Parameters
+		n, err = frontendIoctlInvoke(fi, ioctlParams)
+		fi.ioctlParamsSize = origParamsSize
+	}
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
 		addObjLocked(fi, client, ioctlParams, rightsRequested, allocParams)
 	}

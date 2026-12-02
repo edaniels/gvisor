@@ -86,6 +86,8 @@ func (mf *frontendFDMemmapFile) SetFD(fd int) {
 func (mf *frontendFDMemmapFile) Close() error {
 	var munmapErr, closeErr error
 	// Release the file from mapping records before unmapping and closing it.
+	// mmapMu also excludes rootClient.cpuMappingValidLocked and storeUint32s,
+	// which check closed for clients and timers that hold no reference on mf.
 	mf.mmapMu.Lock()
 	mf.closed = true
 	if mf.mappingFile != nil {

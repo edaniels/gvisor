@@ -39,7 +39,8 @@ func failMappingRound2CPU(t *testing.T, nvp *nvproxy, client *rootClient, mem nv
 	p.Params.HDevice = mappingRound2Handle(1)
 	p.Params.HMemory = mem
 	p.Params.Length = 0x1000
-	_, err := mapMemoryAndRecord(context.Background(), nvp, testMapFile(t, nvp, 0), &p, func() (uintptr, error) {
+	mapFile := testMapFile(t, nvp, 0)
+	_, err := mapMemoryAndRecord(context.Background(), nvp, client.controlFile, mapFile, &p, func() (uintptr, error) {
 		p.Params.Status = status
 		p.Params.PLinearAddress = addr
 		return 0, invokeErr
@@ -92,6 +93,48 @@ func TestFailedCPUMapMakesSameAddressFilesIneligible(t *testing.T) {
 			}
 			if got := mappingRound2Validities(client); !slices.Equal(got, tc.wantValid) {
 				t.Errorf("CPU mapping validity %v, want %v", got, tc.wantValid)
+			}
+		})
+	}
+}
+
+// A caller that fails strict file-client validation leaves existing mappings
+// eligible, while an authorized caller's NV_ERR_INVALID_CLIENT remains
+// ambiguous because rollback can use the same status.
+func TestFailedCPUMapPreValidationDoesNotInvalidate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		otherFile bool
+		wantValid bool
+	}{
+		{"unauthorized control file", true, true},
+		{"authorized invalid client", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nvp, client := displayMappingTestClient(t)
+			owner := testControlFile(nvp)
+			other := testControlFile(nvp)
+			client.controlFile = owner
+			callingFile := owner
+			if tc.otherFile {
+				callingFile = other
+			}
+			recordMappingRound2CPU(client, &frontendFDMemmapFile{}, mappingRound2Handle(21), 0x7000)
+			p := nvgpu.IoctlNVOS33ParametersWithFD{}
+			p.Params.HClient = client.handle
+			p.Params.HDevice = mappingRound2Handle(1)
+			p.Params.HMemory = mappingRound2Handle(21)
+			p.Params.Length = 0x1000
+			_, err := mapMemoryAndRecord(context.Background(), nvp, callingFile, callingFile, &p, func() (uintptr, error) {
+				p.Params.Status = nvgpu.NV_ERR_INVALID_CLIENT
+				p.Params.PLinearAddress = 0x7000
+				return 0, nil
+			})
+			if err != nil {
+				t.Fatalf("map returned error %v", err)
+			}
+			if got := client.cpuMappingValidLocked(&client.cpuMappings[0]); got != tc.wantValid {
+				t.Errorf("CPU mapping valid %v, want %v", got, tc.wantValid)
 			}
 		})
 	}

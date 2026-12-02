@@ -20,6 +20,7 @@
 // Lock ordering:
 //
 // - nvproxy.fdsMu
+// - frontendFD.registerMu
 // - rootClient.objsMu
 //   - nvproxy.clientsMu
 //   - frontendFDMemmapFile.mmapMu
@@ -253,6 +254,10 @@ type nvproxy struct {
 	clients   map[nvgpu.Handle]*rootClient
 
 	capSetsUsed capSetUsage `state:"nosave"`
+	// timedSemaphores is the number of GF100_TIMED_SEMAPHORE_SW objects in
+	// the sandbox, which exist only in nvproxy. It is protected by
+	// clientsMu.
+	timedSemaphores int
 }
 
 func nvproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *nvproxy {
