@@ -64,6 +64,9 @@ type StartArgs struct {
 	// IsDevIoFilePresent indicates whether the dev gofer FD is present.
 	IsDevIoFilePresent bool
 
+	// DevGoferOrdinaryDirectFS is the ordinary donation decision made during setup.
+	DevGoferOrdinaryDirectFS bool
+
 	// GoferMountConfs contains information about how the gofer mounts have been
 	// configured. The first entry is for rootfs and the following entries are
 	// for bind mounts in Spec.Mounts (in the same order).

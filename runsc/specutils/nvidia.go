@@ -23,6 +23,7 @@ import (
 	"strings"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -85,6 +86,18 @@ func GPUFunctionalityRequestedViaHook(spec *specs.Spec, conf *config.Config) boo
 	// A value of "none" means "no GPU device, but still access to driver
 	// functionality", so it is not a value we check for here.
 	return nvd != "" && nvd != "void"
+}
+
+// IsDRMCharDevice returns true if dev is a DRM character device.
+func IsDRMCharDevice(dev specs.LinuxDevice) bool {
+	return (dev.Type == "c" || dev.Type == "u") && dev.Major == linux.DRM_MAJOR
+}
+
+// IsDRMRenderNodeDevice returns true if dev is a DRM character device whose
+// minor number can be a render node's, from 128 through 255. nvproxy serves
+// render nodes only with these numbers.
+func IsDRMRenderNodeDevice(dev specs.LinuxDevice) bool {
+	return IsDRMCharDevice(dev) && dev.Minor >= linux.DRM_RENDER_MINOR_MIN && dev.Minor <= linux.DRM_MINOR_MAX
 }
 
 type nvidiaHookKind uint8

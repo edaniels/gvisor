@@ -244,7 +244,8 @@ VirtualGL's EGL back end does not need it.
 
 ### Supported Device Files {#device-files}
 
-gVisor only exposes `/dev/nvidiactl`, `/dev/nvidia-uvm` and `/dev/nvidia#`.
+gVisor exposes `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`
+and `/dev/nvidia#`.
 
 With the `display` capability allowed, `/dev/nvidia-modeset` can also be opened
 if it is in the container spec, or if the container requests `display` and
@@ -252,12 +253,14 @@ gets its GPUs from the NVIDIA container runtime hook. gVisor emulates it
 without the host device, so its ioctls, reads, writes and mmap fail, and
 modesetting through NVKMS is not supported.
 
-Some unsupported NVIDIA device files are:
-
--   `/dev/nvidia-caps/*`: Controls `nvidia-capabilities`, which is mainly used
-    by Multi-instance GPUs (MIGs).
--   `/dev/nvidia-drm`: Plugs into Linux's Direct Rendering Manager (DRM)
-    subsystem.
+DRM primary nodes at `/dev/dri/card*` are unsupported. Capability devices at
+`/dev/nvidia-caps/nvidia-cap*` require the `fabric-imex-mgmt` capability. IMEX
+channel devices at `/dev/nvidia-caps-imex-channels/channel*` require host
+backing that is usable in the ordinary gofer tree, from an OCI bind, the
+NVIDIA runtime hook, or, when a verified render node selects the private root,
+a canonical host device. Devices listed in the container spec need an OCI
+`linux.devices` entry for each guest pathname. The NVIDIA runtime hook can
+provide capability and IMEX channel devices without those entries.
 
 ### Supported `ioctl` Set {#ioctls}
 

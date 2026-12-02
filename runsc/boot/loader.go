@@ -103,6 +103,7 @@ import (
 	pf "gvisor.dev/gvisor/runsc/boot/portforward"
 	"gvisor.dev/gvisor/runsc/boot/pprof"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/profile"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -135,6 +136,9 @@ type containerInfo struct {
 
 	// devGoferFD is the FD to attach the sandbox to the dev gofer.
 	devGoferFD *fd.FD
+
+	// devGoferOrdinaryDirectFS is the ordinary donation decision made during setup.
+	devGoferOrdinaryDirectFS bool
 
 	// goferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
@@ -510,6 +514,8 @@ type Args struct {
 	// DevGoferFD is the FD for the dev gofer connection. The Loader takes
 	// ownership of this FD and may close it at any time.
 	DevGoferFD int
+	// DevGoferOrdinaryDirectFS is the ordinary donation decision made during setup.
+	DevGoferOrdinaryDirectFS bool
 	// StdioFDs is the stdio for the application. The Loader takes ownership of
 	// these FDs and may close them at any time.
 	StdioFDs []int
@@ -767,13 +773,14 @@ func New(args Args) (*Loader, error) {
 
 	containerName := l.registerContainer(args.Spec, args.ID)
 	l.root = containerInfo{
-		cid:                args.ID,
-		containerName:      containerName,
-		conf:               args.Conf,
-		spec:               args.Spec,
-		goferMountConfs:    args.GoferMountConfs,
-		nvidiaHostSettings: args.NvidiaHostSettings,
-		applicationCores:   args.NumCPU,
+		cid:                      args.ID,
+		containerName:            containerName,
+		conf:                     args.Conf,
+		spec:                     args.Spec,
+		goferMountConfs:          args.GoferMountConfs,
+		devGoferOrdinaryDirectFS: args.DevGoferOrdinaryDirectFS,
+		nvidiaHostSettings:       args.NvidiaHostSettings,
+		applicationCores:         args.NumCPU,
 	}
 
 	// Make host FDs stable between invocations. Host FDs must map to the exact
@@ -1367,7 +1374,7 @@ func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*conta
 		return filter.HostFSReadWrite
 	}
 	for _, cont := range containers {
-		need, err := containerHostFSAccess(cont.conf, cont.spec, cont.goferMountConfs, l.mountHints, cont.devGoferFD != nil)
+		need, err := containerHostFSAccessWithDecision(cont.conf, cont.spec, cont.goferMountConfs, l.mountHints, cont.devGoferFD != nil, cont.devGoferOrdinaryDirectFS)
 		if err != nil {
 			return filter.HostFSReadWrite
 		}
@@ -1377,11 +1384,14 @@ func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*conta
 		}
 	}
 	if access > filter.HostFSNone && access < filter.HostFSReadWrite {
-		// Precompiled seccomp programs only exist for HostFSNone and
-		// HostFSReadWrite when a device proxy is enabled.
+		// Precompiled seccomp programs cover HostFSNone and HostFSReadWrite
+		// for device proxies and intermediate levels for NVProxy with display.
 		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
 			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
 			specutils.RDMAEnabled(l.root.spec, l.root.conf)
+		if l.root.devGoferFD != nil {
+			hasDeviceProxy = l.root.devGoferOrdinaryDirectFS
+		}
 		if hasDeviceProxy {
 			return filter.HostFSReadWrite
 		}
@@ -1456,13 +1466,27 @@ func (l *Loader) checkDirectFSMount() error {
 // containerHostFSAccess returns the access to the host filesystem that the
 // Sentry needs for the gofer mounts and the device gofer of a container.
 func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints, hasDevGofer bool) (filter.HostFSAccess, error) {
+	ordinary := false
+	if hasDevGofer {
+		var err error
+		ordinary, err = sandboxsetup.DevGoferNeedsOrdinaryDirectFS(spec, conf)
+		if err != nil {
+			return filter.HostFSNone, err
+		}
+	}
+	return containerHostFSAccessWithDecision(conf, spec, mountConfs, mountHints, hasDevGofer, ordinary)
+}
+
+// containerHostFSAccessWithDecision uses the ordinary donation decision made
+// during setup and performs no host device discovery.
+func containerHostFSAccessWithDecision(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints, hasDevGofer, ordinaryDirectFS bool) (filter.HostFSAccess, error) {
 	if !conf.DirectFS {
 		return filter.HostFSNone, nil
 	}
 	if len(mountConfs) == 0 {
 		return filter.HostFSNone, fmt.Errorf("missing root gofer mount config")
 	}
-	if hasDevGofer {
+	if hasDevGofer && ordinaryDirectFS {
 		return filter.HostFSReadWrite, nil
 	}
 	need := filter.HostFSNone
@@ -1535,11 +1559,11 @@ func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []s
 }
 
 // +checklocks:l.mu
-func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, hasDevGofer bool, cid string) error {
+func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, hasDevGofer, ordinaryDirectFS bool, cid string) error {
 	if l.root.conf.DisableSeccomp {
 		return nil
 	}
-	need, err := containerHostFSAccess(conf, spec, mountConfs, l.mountHints, hasDevGofer)
+	need, err := containerHostFSAccessWithDecision(conf, spec, mountConfs, l.mountHints, hasDevGofer, ordinaryDirectFS)
 	if err != nil {
 		return err
 	}
@@ -1849,7 +1873,7 @@ func (l *Loader) createSubcontainer(cid string, tty *fd.FD) error {
 // for the caller to close any remaining files upon return.
 //
 // +checklocksexclude:l.mu
-func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
+func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, ordinaryDirectFS bool, goferMountConfs []specutils.GoferMountConf, rootfsUpperTarFD *fd.FD) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -1863,7 +1887,7 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		return fmt.Errorf("trying to start a deleted container %q", cid)
 	}
 
-	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
+	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, ordinaryDirectFS, cid); err != nil {
 		return err
 	}
 
@@ -1913,17 +1937,18 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	containerName := l.registerContainerLocked(spec, cid)
 	l.k.RegisterContainerName(cid, containerName)
 	info := &containerInfo{
-		cid:                cid,
-		containerName:      containerName,
-		conf:               conf,
-		spec:               spec,
-		goferFDs:           goferFDs,
-		devGoferFD:         devGoferFD,
-		goferFilestoreFDs:  goferFilestoreFDs,
-		goferMountConfs:    goferMountConfs,
-		nvidiaHostSettings: l.root.nvidiaHostSettings,
-		nvproxyDevInfo:     l.root.nvproxyDevInfo,
-		rootfsUpperTarFD:   rootfsUpperTarFD,
+		cid:                      cid,
+		containerName:            containerName,
+		conf:                     conf,
+		spec:                     spec,
+		goferFDs:                 goferFDs,
+		devGoferFD:               devGoferFD,
+		devGoferOrdinaryDirectFS: ordinaryDirectFS,
+		goferFilestoreFDs:        goferFilestoreFDs,
+		goferMountConfs:          goferMountConfs,
+		nvidiaHostSettings:       l.root.nvidiaHostSettings,
+		nvproxyDevInfo:           l.root.nvproxyDevInfo,
+		rootfsUpperTarFD:         rootfsUpperTarFD,
 	}
 	var err error
 	info.procArgs, err = createProcessArgs(cid, spec, conf, creds, l.k, pidns)
@@ -2154,13 +2179,16 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 }
 
 // destroySubcontainer stops a container if it is still running and cleans up
-// its filesystem.
+// its filesystem. It returns nil when the container is already absent.
 //
 // +checklocksexclude:l.mu
 func (l *Loader) destroySubcontainer(cid string) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
+	if l.processes[execID{cid: cid}] == nil {
+		return nil
+	}
 	tg, err := l.tryThreadGroupFromIDLocked(execID{cid: cid})
 	if err != nil {
 		// Container doesn't exist.

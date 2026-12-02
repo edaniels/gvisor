@@ -151,11 +151,15 @@ func optionsToPrecompile() ([]Options, error) {
 			return opts, nil
 		},
 
-		// A device proxy opens host device files for writing on a directory
-		// FD. Of the directfs levels, only HostFSReadWrite allows that.
+		// Ordinary device proxies need HostFSReadWrite for directory FDs.
+		// NVIDIA display connections use private RPC without ordinary /dev
+		// donation, including when other proxy rules remain installed.
 		func(opt Options) ([]Options, error) {
-			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
-				return nil, nil
+			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite {
+				nvidiaDisplay := opt.NVProxy && opt.NVProxyCaps&nvconf.CapDisplay != 0
+				if !nvidiaDisplay && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+					return nil, nil
+				}
 			}
 			return []Options{opt}, nil
 		},

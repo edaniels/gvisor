@@ -1,4 +1,4 @@
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(default_applicable_licenses = ["//:license"])
 
@@ -18,8 +18,21 @@ go_library(
         "//pkg/fspath",
         "//pkg/fsutil",
         "//pkg/lisafs",
-        "//pkg/log",
         "//pkg/unet",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "devutil_test",
+    srcs = ["directfs_test.go"],
+    embed = [":devutil"],
+    deps = [
+        "//pkg/atomicbitops",
+        "//pkg/context",
+        "//pkg/lisafs",
+        "//pkg/unet",
+        "//runsc/gofer/fs",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

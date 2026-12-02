@@ -15,7 +15,9 @@
 package container
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -23,6 +25,7 @@ import (
 	"path"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -4605,5 +4608,327 @@ func TestMultiContainerJoinPIDNSOwnerWithoutProcess(t *testing.T) {
 	}
 	if err := waitForProcessList(containers[0], expectedPL); err != nil {
 		t.Errorf("sandbox did not survive: root container unusable: %v", err)
+	}
+}
+
+// TestNoRootContainerWithNVProxy checks that a process-less pod sandbox
+// starts with NVProxy globally enabled and no devices requested.
+func TestNoRootContainerWithNVProxy(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.NVProxy = true
+	conf.NVProxyDriverVersion = "latest"
+	setupTestRootDir(t, conf)
+	startNoRootContainerSandbox(t, conf, testutil.RandomContainerID())
+}
+
+type noDeviceHookNewResult struct {
+	container *Container
+	err       error
+}
+
+// cleanupNoDeviceHookNewResult releases the hook, consumes an unconsumed
+// result and destroys its container. Result collection is bounded by timeout.
+// It returns a channel closed after a late result is destroyed, or nil when no
+// late-result drain was started.
+func cleanupNoDeviceHookNewResult(timeout time.Duration, releaseHook func() error, released, resultConsumed bool, resultCh <-chan noDeviceHookNewResult, result *noDeviceHookNewResult, destroy func(*Container) error) <-chan struct{} {
+	if !released {
+		_ = releaseHook()
+	}
+	var lateDone chan struct{}
+	if !resultConsumed {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		select {
+		case creationResult, ok := <-resultCh:
+			if !ok {
+				result.err = errors.New("no-device hook result channel closed without a result")
+			} else {
+				*result = creationResult
+			}
+		case <-ctx.Done():
+			result.err = fmt.Errorf("waiting for no-device hook result: %w", ctx.Err())
+			lateDone = make(chan struct{})
+			go func() {
+				defer close(lateDone)
+				lateResult, ok := <-resultCh
+				if ok && lateResult.container != nil {
+					_ = destroy(lateResult.container)
+				}
+			}()
+		}
+	}
+	if result.container != nil {
+		_ = destroy(result.container)
+	}
+	return lateDone
+}
+
+// TestNoDeviceHookResultCleanupAfterTimeout checks that a successful result
+// delivered only during timeout cleanup is consumed and destroyed.
+func TestNoDeviceHookResultCleanupAfterTimeout(t *testing.T) {
+	resultCh := make(chan noDeviceHookNewResult, 1)
+	container := &Container{}
+	destroyed := make(chan *Container, 1)
+	released := false
+	releaseHook := func() error {
+		released = true
+		resultCh <- noDeviceHookNewResult{container: container}
+		return nil
+	}
+	var result noDeviceHookNewResult
+	cleanupNoDeviceHookNewResult(10*time.Second, releaseHook, released, false, resultCh, &result, func(got *Container) error {
+		destroyed <- got
+		return nil
+	})
+	if !released {
+		t.Fatal("timeout cleanup did not release the hook")
+	}
+	select {
+	case got := <-destroyed:
+		if got != container {
+			t.Errorf("destroyed container %p, want %p", got, container)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("successful result was not destroyed after the timeout path")
+	}
+}
+
+// statusHasParentPID reports whether status contains the exact PPid field.
+func statusHasParentPID(status string, pid int) bool {
+	return strings.Contains(status, "PPid:\t"+strconv.Itoa(pid)+"\n")
+}
+
+func TestStatusHasParentPID(t *testing.T) {
+	const status = "Name:\texample\nPPid:\t1234\nState:\tS\n"
+	if statusHasParentPID(status, 123) {
+		t.Error("statusHasParentPID() matched PID 123 against PPid 1234")
+	}
+	if !statusHasParentPID(status, 1234) {
+		t.Error("statusHasParentPID() did not match PPid 1234")
+	}
+}
+
+// TestNoDeviceHookResultCleanupReturnsOnTimeout checks that cleanup does not
+// wait forever when result delivery fails.
+func TestNoDeviceHookResultCleanupReturnsOnTimeout(t *testing.T) {
+	resultCh := make(chan noDeviceHookNewResult, 1)
+	defer close(resultCh)
+	done := make(chan noDeviceHookNewResult, 1)
+	go func() {
+		var result noDeviceHookNewResult
+		cleanupNoDeviceHookNewResult(50*time.Millisecond, func() error { return nil }, false, false, resultCh, &result, func(*Container) error { return nil })
+		done <- result
+	}()
+	select {
+	case result := <-done:
+		if !errors.Is(result.err, context.DeadlineExceeded) {
+			t.Fatalf("cleanup result error = %v, want context.DeadlineExceeded", result.err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cleanup blocked on an empty result channel")
+	}
+}
+
+// TestNoDeviceHookResultCleanupDestroysLateResult checks that result delivery
+// after the cleanup timeout still destroys the container.
+func TestNoDeviceHookResultCleanupDestroysLateResult(t *testing.T) {
+	resultCh := make(chan noDeviceHookNewResult, 1)
+	container := &Container{}
+	destroyed := make(chan *Container, 1)
+	var result noDeviceHookNewResult
+	lateDone := cleanupNoDeviceHookNewResult(50*time.Millisecond, func() error { return nil }, false, false, resultCh, &result, func(got *Container) error {
+		destroyed <- got
+		return nil
+	})
+	if !errors.Is(result.err, context.DeadlineExceeded) {
+		t.Fatalf("cleanup result error = %v, want context.DeadlineExceeded", result.err)
+	}
+	resultCh <- noDeviceHookNewResult{container: container}
+	close(resultCh)
+	select {
+	case got := <-destroyed:
+		if got != container {
+			t.Errorf("destroyed container %p, want %p", got, container)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("late container result was not destroyed")
+	}
+	select {
+	case <-lateDone:
+	case <-time.After(time.Second):
+		t.Fatal("late-result cleanup did not complete")
+	}
+}
+
+// TestNoDeviceHookDoesNotBlockSentryOverlap checks that a no-device
+// CreateContainer hook can overlap with Sentry startup without a completion
+// barrier. The hook is released only after the sandbox child is observed.
+func TestNoDeviceHookDoesNotBlockSentryOverlap(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	setupTestRootDir(t, conf)
+	appSym, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("FindFile(test_app) failed: %v", err)
+	}
+	app, err := filepath.EvalSymlinks(appSym)
+	if err != nil {
+		t.Fatalf("resolving test_app symlink failed: %v", err)
+	}
+	spec := testutil.NewSpecWithArgs("/"+filepath.Base(app), "help")
+	spec.Root.Path = filepath.Dir(app)
+	spec.Mounts = nil
+	readyDir := t.TempDir()
+	ready := filepath.Join(readyDir, "ready")
+	complete := filepath.Join(readyDir, "complete")
+	release := filepath.Join(readyDir, "release")
+	if err := unix.Mkfifo(release, 0600); err != nil {
+		t.Fatalf("Mkfifo(release) failed: %v", err)
+	}
+	releaseWriter, err := os.OpenFile(release, unix.O_RDWR|unix.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatalf("opening hook release failed: %v", err)
+	}
+	defer releaseWriter.Close()
+	hookPath := filepath.Join(readyDir, "blocking-hook.sh")
+	hook := `#!/bin/sh
+set -eu
+printf ready > "$READY_FILE"
+read line < "$RELEASE_FILE"
+printf complete > "$COMPLETE_FILE"
+`
+	if err := os.WriteFile(hookPath, []byte(hook), 0755); err != nil {
+		t.Fatalf("WriteFile(hook) failed: %v", err)
+	}
+	timeout := 10
+	spec.Hooks = &specs.Hooks{CreateContainer: []specs.Hook{{
+		Path: hookPath, Args: []string{hookPath},
+		Env:     []string{"READY_FILE=" + ready, "COMPLETE_FILE=" + complete, "RELEASE_FILE=" + release},
+		Timeout: &timeout,
+	}}}
+	bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+	if err != nil {
+		t.Fatalf("SetupBundleDir() failed: %v", err)
+	}
+	t.Cleanup(cleanupBundle)
+	resultCh := make(chan noDeviceHookNewResult, 1)
+	go func() {
+		defer close(resultCh)
+		container, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundle})
+		resultCh <- noDeviceHookNewResult{container: container, err: err}
+	}()
+	releaseHook := func() error {
+		_, err := releaseWriter.Write([]byte{'\n'})
+		return err
+	}
+	released := false
+	resultConsumed := false
+	var result noDeviceHookNewResult
+	var container *Container
+	defer func() {
+		lateDone := cleanupNoDeviceHookNewResult(10*time.Second, releaseHook, released, resultConsumed, resultCh, &result, func(container *Container) error {
+			return container.Destroy()
+		})
+		if lateDone != nil {
+			select {
+			case <-lateDone:
+			case <-time.After(10 * time.Second):
+				t.Error("late-result cleanup did not complete before bundle cleanup")
+			}
+		}
+	}()
+	waitForPath := func(path string) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for {
+			if _, err := os.Stat(path); err == nil {
+				return
+			}
+			select {
+			case result = <-resultCh:
+				resultConsumed = true
+				t.Fatalf("container creation returned before %s: %v", path, result.err)
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", path)
+			default:
+				runtime.Gosched()
+			}
+		}
+	}
+	sandboxChildExists := func() bool {
+		entries, err := os.ReadDir("/proc")
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			cmdline, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "cmdline"))
+			if err != nil || !strings.HasPrefix(string(cmdline), "runsc-sandbox\x00") {
+				continue
+			}
+			status, err := os.ReadFile(filepath.Join("/proc", entry.Name(), "status"))
+			if err == nil && statusHasParentPID(string(status), os.Getpid()) {
+				return true
+			}
+		}
+		return false
+	}
+	waitForPath(ready)
+	deadline := time.After(10 * time.Second)
+	for !sandboxChildExists() {
+		select {
+		case result = <-resultCh:
+			resultConsumed = true
+			t.Fatalf("container creation returned before hook release: %v", result.err)
+		case <-deadline:
+			t.Fatal("Sentry did not start before the no-device hook was released")
+		default:
+			runtime.Gosched()
+		}
+	}
+	if err := releaseHook(); err != nil {
+		t.Fatalf("releasing hook failed: %v", err)
+	}
+	released = true
+	select {
+	case result = <-resultCh:
+		resultConsumed = true
+		if result.err != nil {
+			t.Fatalf("container creation failed: %v", result.err)
+		}
+		container = result.container
+	case <-time.After(10 * time.Second):
+		t.Fatal("container creation did not finish after hook release")
+	}
+	waitForPath(complete)
+	startResult := make(chan error, 1)
+	go func() {
+		startResult <- container.Start(conf)
+	}()
+	select {
+	case err := <-startResult:
+		if err != nil {
+			t.Fatalf("starting workload failed: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("workload did not start")
+	}
+	logPattern := strings.NewReplacer("%TIMESTAMP%", "*", "%COMMAND%", "boot").Replace(conf.DebugLog)
+	logPaths, err := filepath.Glob(logPattern)
+	if err != nil || len(logPaths) == 0 {
+		t.Fatalf("Glob(boot log) = %v, %v, want at least one", logPaths, err)
+	}
+	for _, logPath := range logPaths {
+		contents, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("ReadFile(boot log) failed: %v", err)
+		}
+		if strings.Contains(string(contents), "--dev-gofer-ordinary-directfs") {
+			t.Errorf("no-device boot command enables ordinary DirectFS in %q", logPath)
+		}
+	}
+	if !t.Failed() {
+		t.Log("ROOT_NO_DEV_GOFER_DIRECTFS_FLAG_ABSENT")
 	}
 }

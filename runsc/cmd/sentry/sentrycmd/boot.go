@@ -111,6 +111,9 @@ type Boot struct {
 	// devIoFD is the FD to connect to dev gofer.
 	devIoFD int
 
+	// devGoferOrdinaryDirectFS is the ordinary donation decision made during setup.
+	devGoferOrdinaryDirectFS bool
+
 	// goferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
 	goferFilestoreFDs sandboxsetup.IntFlags
@@ -301,6 +304,7 @@ func (b *Boot) SetFlags(f *flag.FlagSet) {
 	f.IntVar(&b.pinRingFD, "pin-ring-fd", -1, "FD of a disabled io_uring in which the sentry pins its expensive-to-release files")
 	f.Var(&b.ioFDs, "io-fds", "list of image FDs and/or socket FDs to connect gofer clients. They must follow this order: root first, then mounts as defined in the spec")
 	f.IntVar(&b.devIoFD, "dev-io-fd", -1, "FD to connect dev gofer client")
+	f.BoolVar(&b.devGoferOrdinaryDirectFS, "dev-gofer-ordinary-directfs", false, "whether setup selected ordinary dev gofer DirectFS")
 	f.Var(&b.stdioFDs, "stdio-fds", "list of FDs containing sandbox stdin, stdout, and stderr in that order")
 	f.Var(&b.passFDs, "pass-fd", "mapping of host to guest FDs. They must be in M:N format. M is the host and N the guest descriptor.")
 	f.IntVar(&b.execFD, "exec-fd", -1, "host file descriptor used for program execution.")
@@ -720,34 +724,35 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 
 	// Create the loader.
 	bootArgs := boot.Args{
-		ID:                  f.Arg(0),
-		Spec:                spec,
-		Conf:                conf,
-		ControllerFD:        b.controllerFD,
-		Device:              fd.New(b.deviceFD),
-		PinRingFD:           b.pinRingFD,
-		CPUDMALatencyFD:     b.cpuDMALatencyFD,
-		GoferFDs:            b.ioFDs.GetArray(),
-		DevGoferFD:          b.devIoFD,
-		StdioFDs:            b.stdioFDs.GetArray(),
-		PassFDs:             b.passFDs.GetArray(),
-		ExecFD:              b.execFD,
-		ProcSelfFD:          procSelfFD,
-		GoferFilestoreFDs:   b.goferFilestoreFDs.GetArray(),
-		GoferMountConfs:     b.goferMountConfs.GetArray(),
-		NumCPU:              b.cpuNum,
-		LifecycleNumCPU:     b.lifecycleCPUNum,
-		CPUQuota:            b.cpuQuota,
-		CPUPeriod:           b.cpuPeriod,
-		TotalMem:            b.totalMem,
-		TotalHostMem:        b.totalHostMem,
-		UserLogFD:           b.userLogFD,
-		RDMASysfs:           rdmaSnap,
-		ProductName:         b.productName,
-		PodInitConfigFD:     b.podInitConfigFD,
-		SinkFDs:             b.sinkFDs.GetArray(),
-		ProfileOpts:         profile.MakeOpts(&b.profileFDs, conf.ProfileGCInterval),
-		NvidiaDriverVersion: nvidiaDriverVersion,
+		ID:                       f.Arg(0),
+		Spec:                     spec,
+		Conf:                     conf,
+		ControllerFD:             b.controllerFD,
+		Device:                   fd.New(b.deviceFD),
+		PinRingFD:                b.pinRingFD,
+		CPUDMALatencyFD:          b.cpuDMALatencyFD,
+		GoferFDs:                 b.ioFDs.GetArray(),
+		DevGoferFD:               b.devIoFD,
+		DevGoferOrdinaryDirectFS: b.devGoferOrdinaryDirectFS,
+		StdioFDs:                 b.stdioFDs.GetArray(),
+		PassFDs:                  b.passFDs.GetArray(),
+		ExecFD:                   b.execFD,
+		ProcSelfFD:               procSelfFD,
+		GoferFilestoreFDs:        b.goferFilestoreFDs.GetArray(),
+		GoferMountConfs:          b.goferMountConfs.GetArray(),
+		NumCPU:                   b.cpuNum,
+		LifecycleNumCPU:          b.lifecycleCPUNum,
+		CPUQuota:                 b.cpuQuota,
+		CPUPeriod:                b.cpuPeriod,
+		TotalMem:                 b.totalMem,
+		TotalHostMem:             b.totalHostMem,
+		UserLogFD:                b.userLogFD,
+		RDMASysfs:                rdmaSnap,
+		ProductName:              b.productName,
+		PodInitConfigFD:          b.podInitConfigFD,
+		SinkFDs:                  b.sinkFDs.GetArray(),
+		ProfileOpts:              profile.MakeOpts(&b.profileFDs, conf.ProfileGCInterval),
+		NvidiaDriverVersion:      nvidiaDriverVersion,
 		NvidiaHostSettings: &nvconf.HostSettings{
 			ProcDriverNvidiaParams:       b.procDriverNvidiaParams,
 			HaveFabricIMEXManagement:     b.nvidiaFabricIMEXManagementDevMinor >= 0,

@@ -658,10 +658,12 @@ func TestRegisterDRMRenderNode(t *testing.T) {
 		want         bool
 	}{
 		{name: "render node", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 128, want: true},
-		{name: "extended minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 200, want: true},
-		{name: "largest minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 255, want: true},
+		{name: "first extended minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 192, want: true},
+		{name: "8-bit boundary", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 255, want: true},
+		{name: "minor above 8-bit range", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 256},
+		{name: "largest 20-bit minor", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 1<<20 - 1},
 		{name: "primary node", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 1},
-		{name: "minor too large", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 256},
+		{name: "minor too large", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 226, minor: 1 << 20},
 		{name: "other major", caps: nvconf.CapGraphics | nvconf.CapDisplay, major: 195, minor: 128},
 		{name: "without display", caps: nvconf.CapGraphics, major: 226, minor: 128},
 	} {
@@ -684,6 +686,7 @@ func TestRegisterDRMRenderNode(t *testing.T) {
 				}
 			}
 			_, got := vfsObj.GetRegisteredDevice(vfs.CharDevice, c.major, c.minor).(*drmRenderDevice)
+			t.Logf("NVPROXY DRM MINOR name=%q minor=%d registered=%t", c.name, c.minor, got)
 			if got != c.want {
 				t.Errorf("render node registered = %t, want %t", got, c.want)
 			}

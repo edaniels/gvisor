@@ -283,18 +283,19 @@ type restorer struct {
 
 // restoreSubcontainer restores a subcontainer.
 // It returns whether this started the kernel.
-func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, goferMountConfs []specutils.GoferMountConf) (bool, error) {
+func (r *restorer) restoreSubcontainer(spec *specs.Spec, conf *config.Config, l *Loader, cid string, stdioFDs, goferFDs, goferFilestoreFDs []*fd.FD, devGoferFD *fd.FD, ordinaryDirectFS bool, goferMountConfs []specutils.GoferMountConf) (bool, error) {
 	containerName := r.registerContainer(l, spec, cid)
 	info := &containerInfo{
-		cid:               cid,
-		containerName:     containerName,
-		conf:              conf,
-		spec:              spec,
-		stdioFDs:          stdioFDs,
-		goferFDs:          goferFDs,
-		devGoferFD:        devGoferFD,
-		goferFilestoreFDs: goferFilestoreFDs,
-		goferMountConfs:   goferMountConfs,
+		cid:                      cid,
+		containerName:            containerName,
+		conf:                     conf,
+		spec:                     spec,
+		stdioFDs:                 stdioFDs,
+		goferFDs:                 goferFDs,
+		devGoferFD:               devGoferFD,
+		devGoferOrdinaryDirectFS: ordinaryDirectFS,
+		goferFilestoreFDs:        goferFilestoreFDs,
+		goferMountConfs:          goferMountConfs,
 	}
 	return r.restoreContainerInfo(l, info)
 }

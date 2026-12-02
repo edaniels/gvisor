@@ -47,6 +47,7 @@ go_library(
         "//runsc/boot/procfs",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",
+        "//runsc/cmd/sandboxsetup",
         "//runsc/config",
         "//runsc/console",
         "//runsc/donation",

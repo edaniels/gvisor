@@ -32,6 +32,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/flag"
@@ -66,6 +67,38 @@ func testProcess(mode string) *exec.Cmd {
 	cmd.Env = append(os.Environ(), testProcessEnv+"="+mode)
 	cmd.Stderr = os.Stderr
 	return cmd
+}
+
+// TestIsDRMRenderNodeDevice checks the complete supported render-minor range.
+func TestIsDRMRenderNodeDevice(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		typ          string
+		major, minor int64
+		want         bool
+	}{
+		{name: "minimum", typ: "c", major: linux.DRM_MAJOR, minor: linux.DRM_RENDER_MINOR_MIN, want: true},
+		{name: "first extended minor", typ: "c", major: linux.DRM_MAJOR, minor: 192, want: true},
+		{name: "renderD256", typ: "c", major: linux.DRM_MAJOR, minor: 256},
+		{name: "upper boundary", typ: "c", major: linux.DRM_MAJOR, minor: 255, want: true},
+		{name: "unbuffered", typ: "u", major: linux.DRM_MAJOR, minor: 255, want: true},
+		{name: "largest 20-bit minor", typ: "c", major: linux.DRM_MAJOR, minor: 1<<20 - 1},
+		{name: "below range", typ: "c", major: linux.DRM_MAJOR, minor: linux.DRM_RENDER_MINOR_MIN - 1},
+		{name: "negative minor", typ: "c", major: linux.DRM_MAJOR, minor: -1},
+		{name: "above range", typ: "c", major: linux.DRM_MAJOR, minor: 1 << 20},
+		{name: "wrong major", typ: "c", major: 195, minor: 256},
+		{name: "block device", typ: "b", major: linux.DRM_MAJOR, minor: 256},
+		{name: "missing type", major: linux.DRM_MAJOR, minor: 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dev := specs.LinuxDevice{Type: tc.typ, Major: tc.major, Minor: tc.minor}
+			got := IsDRMRenderNodeDevice(dev)
+			t.Logf("DRM MINOR CLASSIFIER name=%q minor=%d accepted=%t", tc.name, tc.minor, got)
+			if got != tc.want {
+				t.Errorf("IsDRMRenderNodeDevice(%+v) = %t, want %t", dev, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestFixConfigBundleValidation(t *testing.T) {
@@ -124,6 +157,34 @@ func TestFixConfigBundleValidation(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestValidateSpecDeviceTypes(t *testing.T) {
+	for _, tc := range []struct {
+		typ     string
+		wantErr bool
+	}{
+		{typ: "c"},
+		{typ: "b"},
+		{typ: "u"},
+		{typ: "p"},
+		{typ: "a", wantErr: true},
+		{typ: "", wantErr: true},
+		{typ: "C", wantErr: true},
+		{typ: "c ", wantErr: true},
+		{typ: "block", wantErr: true},
+	} {
+		spec := &specs.Spec{
+			Root:    &specs.Root{Path: "/"},
+			Process: &specs.Process{Args: []string{"/bin/true"}},
+			Linux: &specs.Linux{Devices: []specs.LinuxDevice{{
+				Path: "/dev/test", Type: tc.typ, Major: 1, Minor: 5,
+			}}},
+		}
+		if err := ValidateSpec(spec, &config.Config{}, false); (err != nil) != tc.wantErr {
+			t.Errorf("ValidateSpec(type %q) = %v, wantErr %t", tc.typ, err, tc.wantErr)
+		}
 	}
 }
 

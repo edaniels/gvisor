@@ -10,7 +10,10 @@ go_library(
     srcs = [
         "lisafs.go",
     ],
-    visibility = ["//runsc:__subpackages__"],
+    visibility = [
+        "//pkg/devutil:__pkg__",
+        "//runsc:__subpackages__",
+    ],
     deps = [
         "//pkg/abi/linux",
         "//pkg/atomicbitops",
@@ -31,6 +34,7 @@ go_test(
     srcs = ["lisafs_test.go"],
     deps = [
         ":fs",
+        "//pkg/context",
         "//pkg/lisafs",
         "//pkg/lisafs/testsuite",
         "//pkg/log",

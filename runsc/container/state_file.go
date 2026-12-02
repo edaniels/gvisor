@@ -479,10 +479,10 @@ func (s *StateFile) lockPath() string {
 // lock file held. In that case, the lock file must still be unlocked and
 // properly closed after destroy returns.
 func (s *StateFile) Destroy() error {
-	if err := os.Remove(s.statePath()); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(s.tmpStatePath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
-	if err := os.Remove(s.tmpStatePath()); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(s.statePath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	if err := os.Remove(s.lockPath()); err != nil && !os.IsNotExist(err) {

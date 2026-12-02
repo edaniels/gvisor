@@ -44,6 +44,7 @@ import (
 	"gvisor.dev/gvisor/pkg/urpc"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
+	"gvisor.dev/gvisor/runsc/cmd/sandboxsetup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/console"
 	"gvisor.dev/gvisor/runsc/donation"
@@ -465,6 +466,7 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			}
 		}
 
+		originalRenderMinors := renderDeviceMinors(args.Spec)
 		specFile, err := specutils.CopySpec(args.Spec)
 		if err != nil {
 			return fmt.Errorf("cannot copy spec file: %w", err)
@@ -478,38 +480,58 @@ func (c *Container) createRoot(conf *config.Config, args Args, sandboxID string)
 			devIOFile       *os.File
 			mountsFile      *os.File
 		)
+		// Preserve the original transport selection after final spec reconciliation.
+		ordinaryDirectFS := false
 		if !args.NoRootContainer {
+			if shouldCreateDeviceGofer(args.Spec, conf) {
+				ordinaryDirectFS, err = sandboxsetup.DevGoferNeedsOrdinaryDirectFS(args.Spec, conf)
+				if err != nil {
+					return fmt.Errorf("checking ordinary dev gofer DirectFS: %w", err)
+				}
+			}
 			ioFiles, goferFilestores, devIOFile, mountsFile, err = c.createGoferProcess(conf, specFile, mountHints, args.Attached, cloneIntoCgroupFD, containerCgroup, cpuLimits)
 			if err != nil {
 				return fmt.Errorf("cannot create gofer process: %w", err)
 			}
+			ordinaryDirectFS = ordinaryDirectFS && devIOFile != nil
+		}
+
+		// Give the Sentry a sealed copy of the final post-hook spec only when a
+		// render replacement changed a device number or a render path was removed.
+		sentrySpecFile, err := specFileAfterGofer(args.Spec, originalRenderMinors, specFile)
+		if err != nil {
+			return fmt.Errorf("cannot copy spec for the Sentry: %w", err)
+		}
+		if sentrySpecFile != specFile {
+			defer sentrySpecFile.Close()
 		}
 
 		// Start a new sandbox for this container. Any errors after this point
 		// must destroy the container.
 		sandArgs := &sandbox.Args{
-			ID:                  sandboxID,
-			Spec:                args.Spec,
-			BundleDir:           args.BundleDir,
-			ConsoleSocket:       args.ConsoleSocket,
-			UserLog:             args.UserLog,
-			IOFiles:             ioFiles,
-			DevIOFile:           devIOFile,
-			SpecFile:            specFile,
-			MountsFile:          mountsFile,
-			Cgroup:              containerCgroup,
-			CPULimits:           cpuLimits,
-			CloneIntoCgroupFD:   cloneIntoCgroupFD,
-			Attached:            args.Attached,
-			GoferFilestoreFiles: goferFilestores,
-			GoferMountConfs:     c.GoferMountConfs,
-			MountHints:          mountHints,
-			PassFiles:           args.PassFiles,
-			ExecFile:            args.ExecFile,
-			FSRestoreImagePaths: args.FSRestoreImagePaths,
-			FSRestoreDirect:     args.FSRestoreDirect,
-			NoRootContainer:     args.NoRootContainer,
-			NvidiaDriverVersion: nvidiaDriverVersion,
+			ID:                       sandboxID,
+			Spec:                     args.Spec,
+			BundleDir:                args.BundleDir,
+			ConsoleSocket:            args.ConsoleSocket,
+			UserLog:                  args.UserLog,
+			IOFiles:                  ioFiles,
+			DevIOFile:                devIOFile,
+			DevGoferOrdinaryDirectFS: ordinaryDirectFS,
+			SpecFile:                 sentrySpecFile,
+			MountsFile:               mountsFile,
+			Cgroup:                   containerCgroup,
+			CPULimits:                cpuLimits,
+			CloneIntoCgroupFD:        cloneIntoCgroupFD,
+			Attached:                 args.Attached,
+			GoferFilestoreFiles:      goferFilestores,
+			GoferMountConfs:          c.GoferMountConfs,
+			MountHints:               mountHints,
+			PassFiles:                args.PassFiles,
+			ExecFile:                 args.ExecFile,
+			FSRestoreImagePaths:      args.FSRestoreImagePaths,
+			FSRestoreDirect:          args.FSRestoreDirect,
+			NoRootContainer:          args.NoRootContainer,
+			NvidiaDriverVersion:      nvidiaDriverVersion,
 		}
 		sand, err := sandbox.New(conf, sandArgs)
 		if err != nil {
@@ -605,7 +627,7 @@ func (c *Container) Restore(conf *config.Config, imagePath string, directIO sand
 	return c.startImpl(conf, "restore", restore, c.Sandbox.RestoreSubcontainer)
 }
 
-func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+func (c *Container) startImpl(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, ordinaryDirectFS bool, goferConfs []specutils.GoferMountConf) (bool, error)) error {
 	if err := c.modify(func() error {
 		return c.startLocked(conf, action, startRoot, startSub)
 	}); err != nil {
@@ -626,7 +648,7 @@ func (c *Container) startImpl(conf *config.Config, action string, startRoot func
 // startLocked starts the container with startRoot or startSub.
 //
 // Preconditions: c.Saver is locked.
-func (c *Container) startLocked(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, goferConfs []specutils.GoferMountConf) (bool, error)) error {
+func (c *Container) startLocked(conf *config.Config, action string, startRoot func(conf *config.Config, spec *specs.Spec) error, startSub func(spec *specs.Spec, conf *config.Config, cid string, stdios, goferFiles, goferFilestores []*os.File, devIOFile *os.File, ordinaryDirectFS bool, goferConfs []specutils.GoferMountConf) (bool, error)) error {
 	if err := c.requireStatus(action, Created); err != nil {
 		if c.Status == Stopped && c.IsSandboxRoot() {
 			if running, runErr := c.IsSandboxRunning(); runErr == nil && !running {
@@ -672,6 +694,15 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 				return err
 			}
 
+			ordinaryDirectFS := false
+			if shouldCreateDeviceGofer(c.Spec, conf) {
+				var err error
+				ordinaryDirectFS, err = sandboxsetup.DevGoferNeedsOrdinaryDirectFS(c.Spec, conf)
+				if err != nil {
+					return fmt.Errorf("checking ordinary dev gofer DirectFS: %w", err)
+				}
+			}
+
 			// Create the gofer process.
 			specFile, err := specutils.CopySpec(c.Spec)
 			if err != nil {
@@ -715,7 +746,7 @@ func (c *Container) startLocked(conf *config.Config, action string, startRoot fu
 			}
 
 			subStarted = true // Set to `true` even if `startSub` below fails.
-			kernelStarted, err = startSub(c.Spec, conf, c.ID, stdios, goferFiles, goferFilestores, devIOFile, c.GoferMountConfs)
+			kernelStarted, err = startSub(c.Spec, conf, c.ID, stdios, goferFiles, goferFilestores, devIOFile, ordinaryDirectFS, c.GoferMountConfs)
 			return err
 		})
 		// In a sandbox with no root container, the first subcontainer starting
@@ -1199,11 +1230,33 @@ func (c *Container) Destroy() error {
 		log.Warningf("%v", err)
 		errs = append(errs, err.Error())
 	}
+	// Overlay storage and metadata must remain while the gofer can still use
+	// its root view or a cleanup retry may still be needed. Poststop runs after
+	// the container state is gone, including when another cleanup step fails.
+	renderHookStorageRemoved := false
+	if c.GoferPid.Load() == 0 {
+		if err := sandboxsetup.CleanupRenderHookStorage(c.Saver.RootDir, c.sandboxID(), c.ID); err != nil {
+			err = fmt.Errorf("cleaning up render hook storage: %v", err)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		} else {
+			renderHookStorageRemoved = true
+		}
+	}
 
-	if err := c.Saver.Destroy(); err != nil {
-		err = fmt.Errorf("deleting container state files: %v", err)
-		log.Warningf("%v", err)
-		errs = append(errs, err.Error())
+	containerStateRemoved := false
+	if renderHookStorageRemoved {
+		destroyErr := c.Saver.Destroy()
+		if destroyErr != nil {
+			err := fmt.Errorf("deleting container state files: %v", destroyErr)
+			log.Warningf("%v", err)
+			errs = append(errs, err.Error())
+		}
+		if destroyErr == nil {
+			containerStateRemoved = true
+		} else if _, err := os.Lstat(c.Saver.statePath()); os.IsNotExist(err) {
+			containerStateRemoved = true
+		}
 	}
 
 	// Clean up self-backed filestore files created in their respective mounts.
@@ -1264,7 +1317,7 @@ func (c *Container) Destroy() error {
 	// 1) Conform to the OCI.
 	// 2) Make sure it only runs once, because the root has been deleted, the
 	// container can't be loaded again.
-	if c.Spec.Hooks != nil {
+	if containerStateRemoved && c.Spec.Hooks != nil {
 		specutils.ExecuteHooksBestEffort(c.Spec.Hooks.Poststop, c.State())
 	}
 
@@ -1695,7 +1748,11 @@ func (c *Container) waitForStopped() error {
 // shouldCreateDeviceGofer indicates whether a device gofer connection should
 // be created.
 func shouldCreateDeviceGofer(spec *specs.Spec, conf *config.Config) bool {
-	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf)
+	return shouldCreateDeviceGoferWithRenderNodeCheck(spec, conf, sandboxsetup.IsHostNvidiaRenderNode)
+}
+
+func shouldCreateDeviceGoferWithRenderNodeCheck(spec *specs.Spec, conf *config.Config, isNvidiaRenderNode func(major, minor int64) bool) bool {
+	return specutils.GPUFunctionalityRequested(spec, conf) || specutils.TPUFunctionalityRequested(spec, conf) || specutils.RDMAEnabled(spec, conf) || nvproxyRenderNodesRequested(conf, spec, isNvidiaRenderNode)
 }
 
 // shouldSpawnGofer indicates whether the gofer process should be spawned.
@@ -2093,7 +2150,7 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 		}
 	}
 
-	// runsc and the gofer share this socket for two parts of startup.
+	// runsc and the gofer share this socket for three parts of startup.
 	//
 	//   - Only the NVIDIA hook needs a readiness signal. The gofer sends it
 	//     when the toolkit can mount driver libraries and devices at
@@ -2101,6 +2158,10 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	//   - runsc opens overlay filestores through /proc/<gofer-pid>/root while
 	//     the mount sources are reachable and writable. It then releases the
 	//     gofer to install the OCI mounts and call pivot_root(2).
+	//   - With a render-device candidate and CreateContainer hooks, the gofer
+	//     sends its final render-backing selection and prepared-device list after
+	//     rootfs setup. runsc validates the report and installs exact device rules
+	//     before handing the connection to the Sentry.
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -2119,6 +2180,10 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	donation.LogDonations(cmd)
 
 	log.Debugf("Starting gofer: %s %v", cmd.Path, cmd.Args)
+	shouldSynchronizePrepared, err := sandboxsetup.ShouldSynchronizePreparedDevices(c.Spec, conf, devSandEnd != nil && c.GoferMountConfs[0].ShouldUseLisafs())
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("checking prepared-device synchronization: %w", err)
+	}
 	if err := specutils.StartInNS(cmd, nss); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("gofer: %v", err)
 	}
@@ -2167,6 +2232,11 @@ func (c *Container) createGoferProcess(conf *config.Config, specFile *os.File, m
 	}
 	if _, err := chrootSync.Write(msg[:]); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("releasing gofer after filestore setup: %w", err)
+	}
+	if shouldSynchronizePrepared {
+		if err := synchronizePreparedDevices(conf, cg, c.Spec, chrootSync); err != nil {
+			return nil, nil, nil, nil, err
+		}
 	}
 	cu.Release()
 	return sandEnds, goferFilestores, devSandEnd, mountsSand, nil

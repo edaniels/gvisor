@@ -217,6 +217,177 @@ func TestPrecompiledProgramsDeterministic(t *testing.T) {
 	}
 }
 
+// precompiledOptionKeys returns the exact option keys selected for precompilation.
+func precompiledOptionKeys(t *testing.T) map[string]bool {
+	t.Helper()
+	opts, err := optionsToPrecompile()
+	if err != nil {
+		t.Fatalf("optionsToPrecompile() failed: %v", err)
+	}
+	keys := make(map[string]bool, len(opts))
+	for _, opt := range opts {
+		keys[opt.ConfigKey()] = true
+	}
+	return keys
+}
+
+// TestOptionsToPrecompileRenderNodeDisplay checks exact precompile coverage for
+// render-only display configurations and unchanged unrelated combinations.
+func TestOptionsToPrecompileRenderNodeDisplay(t *testing.T) {
+	keys := precompiledOptionKeys(t)
+	for _, tc := range []struct {
+		name string
+		opt  Options
+		want bool
+	}{
+		{
+			name: "render-only read-only",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay},
+			want: true,
+		},
+		{
+			name: "render-only readwriteexistingfiles",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay},
+			want: true,
+		},
+		{
+			name: "render-only readwrite remains covered",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWrite, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay},
+			want: true,
+		},
+		{
+			name: "display with TPUProxy",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, TPUProxy: true},
+			want: true,
+		},
+		{
+			name: "display with RDMAProxy",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, RDMAProxy: true},
+			want: true,
+		},
+		{
+			name: "display with TPUProxy and RDMAProxy read-only",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, TPUProxy: true, RDMAProxy: true},
+			want: true,
+		},
+		{
+			name: "display with TPUProxy and RDMAProxy readwriteexistingfiles",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay, TPUProxy: true, RDMAProxy: true},
+			want: true,
+		},
+		{
+			name: "ordinary NVProxy without display excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, NVProxy: true, NVProxyCaps: nvconf.AllContainerDriverCaps},
+		},
+		{
+			name: "ordinary TPUProxy intermediate excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, TPUProxy: true},
+		},
+		{
+			name: "ordinary RDMAProxy intermediate excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWriteExistingFiles, RDMAProxy: true},
+		},
+		{
+			name: "ordinary TPUProxy and RDMAProxy intermediate excluded",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly, TPUProxy: true, RDMAProxy: true},
+		},
+		{
+			name: "TPUProxy readwrite remains covered",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadWrite, TPUProxy: true},
+			want: true,
+		},
+		{
+			name: "non-proxy intermediate unchanged",
+			opt:  Options{Platform: (&systrap.Systrap{}).SeccompInfo(), HostFS: HostFSReadOnly},
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := keys[tc.opt.ConfigKey()]; got != tc.want {
+				t.Errorf("precompiled lookup for %v = %t, want %t", tc.opt.ConfigKey(), got, tc.want)
+			}
+		})
+	}
+}
+
+// precompileRenderNodeDisplayTestOption builds one program for the focused
+// dynamic-instruction comparison without expanding the full policy matrix.
+func precompileRenderNodeDisplayTestOption(opt Options) (precompiledseccomp.Program, error) {
+	var varNames []string
+	for varName := range opt.Vars() {
+		varNames = append(varNames, varName)
+	}
+	return precompiledseccomp.Precompile(opt.ConfigKey(), varNames, func(vars precompiledseccomp.Values) *seccomp.Program {
+		seccompOpts := SeccompOptions(opt)
+		rules, denyRules := rules(opt, vars)
+		return &seccomp.Program{
+			RuleSets: []seccomp.RuleSet{
+				{Rules: denyRules.Copy()},
+				{Rules: rules.Copy(), Action: seccomp.Allow},
+			},
+			Options: seccompOpts,
+		}
+	})
+}
+
+// TestPrecompiledRenderNodeDisplayMatchesDynamic checks that the rendered
+// render-only programs match dynamically built rules at both intermediate levels.
+func TestPrecompiledRenderNodeDisplayMatchesDynamic(t *testing.T) {
+	comparisons := 0
+	for _, hostFS := range []HostFSAccess{HostFSReadOnly, HostFSReadWriteExistingFiles} {
+		for _, proxy := range []struct {
+			name      string
+			tpuProxy  bool
+			rdmaProxy bool
+		}{
+			{name: "nvidia_only"},
+			{name: "TPUProxy", tpuProxy: true},
+			{name: "RDMAProxy", rdmaProxy: true},
+			{name: "TPUProxy_and_RDMAProxy", tpuProxy: true, rdmaProxy: true},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", hostFS, proxy.name), func(t *testing.T) {
+				opt := Options{
+					Platform:     (&systrap.Systrap{}).SeccompInfo(),
+					HostFS:       hostFS,
+					NVProxy:      true,
+					NVProxyCaps:  nvconf.AllContainerDriverCaps | nvconf.CapDisplay,
+					TPUProxy:     proxy.tpuProxy,
+					RDMAProxy:    proxy.rdmaProxy,
+					ControllerFD: 42,
+					ProcSelfFD:   43,
+				}
+				precompiled, err := precompileRenderNodeDisplayTestOption(opt)
+				if err != nil {
+					t.Fatalf("precompileRenderNodeDisplayTestOption() failed: %v", err)
+				}
+				rendered, err := precompiled.RenderInstructions(opt.Vars())
+				if err != nil {
+					t.Fatalf("RenderInstructions() failed: %v", err)
+				}
+				rules, denyRules := Rules(opt)
+				dynamic := seccomp.Program{
+					RuleSets: []seccomp.RuleSet{
+						{Rules: denyRules},
+						{Rules: rules, Action: seccomp.Allow},
+					},
+					Options: SeccompOptions(opt),
+				}
+				want, _, err := dynamic.Build()
+				if err != nil {
+					t.Fatalf("dynamic Build() failed: %v", err)
+				}
+				if !reflect.DeepEqual(rendered, want) {
+					t.Errorf("rendered precompiled instructions differ from dynamic rules for %v", opt.ConfigKey())
+				}
+				comparisons++
+			})
+		}
+	}
+	if comparisons != 8 {
+		t.Errorf("completed %d instruction comparisons, want 8", comparisons)
+	}
+}
+
 // compileFilter returns the compiled seccomp program for opt.
 func compileFilter(t *testing.T, opt Options) bpf.Program {
 	t.Helper()
@@ -249,6 +420,66 @@ func filterAllows(t *testing.T, compiled bpf.Program, sysno uintptr, args [6]uin
 		t.Fatalf("syscall %d with args %#x: %v", sysno, args, err)
 	}
 	return got == uint32(linux.SECCOMP_RET_ALLOW)
+}
+
+// TestDevGoferDonationOpenAt checks the exact directory-relative open used by
+// GoferClient.OpenAt against candidate and required access levels.
+func TestDevGoferDonationOpenAt(t *testing.T) {
+	const (
+		dirFD = 10
+		ptr   = 0x1000
+	)
+	for _, tc := range []struct {
+		name   string
+		hostFS HostFSAccess
+		want   bool
+	}{
+		{name: "candidate readonly", hostFS: HostFSReadOnly},
+		{name: "required readwrite", hostFS: HostFSReadWrite, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compiled := compileFilter(t, Options{
+				HostFS:     tc.hostFS,
+				ProcSelfFD: 7,
+				Platform:   (&systrap.Systrap{}).SeccompInfo(),
+			})
+			args := [6]uint64{dirFD, ptr, unix.O_RDWR | unix.O_NOFOLLOW}
+			allowed := filterAllows(t, compiled, unix.SYS_OPENAT, args)
+			if allowed != tc.want {
+				t.Errorf("openat(O_RDWR|O_NOFOLLOW) allowed = %t, want %t", allowed, tc.want)
+			}
+			t.Logf("DIRECTFS DONATION OPENAT hostFS=%v allowed=%t", tc.hostFS, allowed)
+		})
+	}
+}
+
+// TestDirectFSFallbackStatxFlags checks the exact flags accepted by the
+// production Sentry filter for an unprepared DirectFS lookup.
+func TestDirectFSFallbackStatxFlags(t *testing.T) {
+	compiled := compileFilter(t, Options{
+		HostFS:      HostFSReadWrite,
+		ProcSelfFD:  7,
+		Platform:    (&systrap.Systrap{}).SeccompInfo(),
+		NVProxy:     true,
+		NVProxyCaps: nvconf.AllContainerDriverCaps | nvconf.CapDisplay,
+	})
+	for _, tc := range []struct {
+		name  string
+		flags uint64
+		want  bool
+	}{
+		{name: "missing AT_NO_AUTOMOUNT", flags: unix.AT_SYMLINK_NOFOLLOW},
+		{name: "required flags", flags: unix.AT_SYMLINK_NOFOLLOW | unix.AT_NO_AUTOMOUNT, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := [6]uint64{10, 0x1000, tc.flags, unix.STATX_BASIC_STATS | unix.STATX_MNT_ID, 0x2000}
+			allowed := filterAllows(t, compiled, unix.SYS_STATX, args)
+			if allowed != tc.want {
+				t.Errorf("statx flags %#x allowed = %t, want %t", tc.flags, allowed, tc.want)
+			}
+			t.Logf("DIRECTFS FALLBACK STATX flags=%#x allowed=%t", tc.flags, allowed)
+		})
+	}
 }
 
 func TestMknodat(t *testing.T) {
