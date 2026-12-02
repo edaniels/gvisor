@@ -17,6 +17,7 @@ package drivers
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -46,9 +47,11 @@ type Installer struct {
 	tempDir          string
 
 	getCurrentDriverFunc func(context.Context) (nvconf.DriverVersion, error)
+	getCurrentDRMFunc    func(context.Context) (nvconf.DriverVersion, error)
 	checkHostFunc        func(context.Context) error
 	uninstallFunc        func(context.Context) error
 	installFunc          func(context.Context, string) error
+	installWithDRMFunc   func(context.Context, string) error
 }
 
 type installableDriver struct {
@@ -113,14 +116,17 @@ func NewInstaller(requestedVersion string, latest bool) (*Installer, error) {
 		requestedVersion:     selected.version,
 		checksum:             selected.checksum,
 		getCurrentDriverFunc: getCurrentDriver,
+		getCurrentDRMFunc:    getCurrentDRM,
 		checkHostFunc:        checkHost,
 		uninstallFunc:        uninstallDriver,
 		installFunc:          installDriver,
+		installWithDRMFunc:   installDriverWithDRM,
 	}, nil
 }
 
 // MaybeInstall replaces an absent or different driver with the requested
-// version. The replacement is downloaded and verified before any uninstall.
+// version, without the nvidia-drm kernel module. The replacement is downloaded
+// and verified before any uninstall.
 func (i *Installer) MaybeInstall(ctx context.Context) error {
 	existingDriver, err := i.getCurrentDriverFunc(ctx)
 	if err != nil {
@@ -130,6 +136,35 @@ func (i *Installer) MaybeInstall(ctx context.Context) error {
 		log.Infof("Driver already installed: %s", i.requestedVersion)
 		return nil
 	}
+	return i.replaceDriver(ctx, existingDriver, i.installFunc)
+}
+
+// MaybeInstallWithDRM replaces an absent or different driver, or the requested
+// version installed without its nvidia-drm kernel module, with the requested
+// version and its nvidia-drm kernel module. The replacement is downloaded and
+// verified before any uninstall.
+func (i *Installer) MaybeInstallWithDRM(ctx context.Context) error {
+	existingDriver, err := i.getCurrentDriverFunc(ctx)
+	if err != nil {
+		return fmt.Errorf("failed to get current driver: %w", err)
+	}
+	if existingDriver.Equals(i.requestedVersion) {
+		existingDRM, err := i.getCurrentDRMFunc(ctx)
+		if err != nil {
+			return fmt.Errorf("failed to get current nvidia-drm kernel module: %w", err)
+		}
+		if existingDRM.Equals(i.requestedVersion) {
+			log.Infof("Driver already installed with nvidia-drm: %s", i.requestedVersion)
+			return nil
+		}
+	}
+	return i.replaceDriver(ctx, existingDriver, i.installWithDRMFunc)
+}
+
+// replaceDriver downloads and verifies the requested driver, uninstalls
+// existingDriver if there is one, and installs the requested driver with
+// installFunc.
+func (i *Installer) replaceDriver(ctx context.Context, existingDriver nvconf.DriverVersion, installFunc func(context.Context, string) error) error {
 	if err := i.checkHostFunc(ctx); err != nil {
 		return fmt.Errorf("host cannot install the requested driver: %w", err)
 	}
@@ -165,7 +200,7 @@ func (i *Installer) MaybeInstall(ctx context.Context) error {
 		log.Infof("Driver uninstalled: %s", existingDriver)
 	}
 	log.Infof("Installing driver: %s", i.requestedVersion)
-	if err := i.installFunc(ctx, f.Name()); err != nil {
+	if err := installFunc(ctx, f.Name()); err != nil {
 		return fmt.Errorf("failed to install driver: %w", err)
 	}
 	log.Infof("Installation Complete!")
@@ -222,6 +257,21 @@ func getCurrentDriver(ctx context.Context) (nvconf.DriverVersion, error) {
 	return nvconf.DriverVersionFrom(sameVersion)
 }
 
+// getCurrentDRM returns the version of the nvidia-drm kernel module installed
+// for the running kernel, or the zero version if modinfo does not find one.
+func getCurrentDRM(ctx context.Context) (nvconf.DriverVersion, error) {
+	out, err := exec.CommandContext(ctx, "modinfo", "-F", "version", "nvidia-drm").Output()
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		log.Infof("nvidia-drm kernel module not found: %s", strings.TrimSpace(string(exitErr.Stderr)))
+		return nvconf.DriverVersion{}, nil
+	}
+	if err != nil {
+		return nvconf.DriverVersion{}, fmt.Errorf("failed to run modinfo: %w", err)
+	}
+	return nvconf.DriverVersionFrom(strings.TrimSpace(string(out)))
+}
+
 // ListSupportedDrivers prints the publicly installable drivers for this host in
 // a format that can be consumed by the Makefile to iterate tests across drivers.
 func ListSupportedDrivers(outfile string) error {
@@ -257,8 +307,22 @@ func checkHost(ctx context.Context) error {
 	return nil
 }
 
+// installDriver installs the driver from the installer at driverPath, without
+// the nvidia-drm kernel module.
 func installDriver(ctx context.Context, driverPath string) error {
-	driverArgs := []string{"--dkms", "-a", "-s", "--no-drm", "--install-libglvnd", "-m=kernel-open"}
+	return runDriverInstaller(ctx, driverPath, "--no-drm")
+}
+
+// installDriverWithDRM installs the driver from the installer at driverPath,
+// with the nvidia-drm kernel module.
+func installDriverWithDRM(ctx context.Context, driverPath string) error {
+	return runDriverInstaller(ctx, driverPath)
+}
+
+// runDriverInstaller runs the installer at driverPath with extraArgs added to
+// the common installer arguments, then runs nvidia-smi.
+func runDriverInstaller(ctx context.Context, driverPath string, extraArgs ...string) error {
+	driverArgs := append([]string{"--dkms", "-a", "-s", "--install-libglvnd", "-m=kernel-open"}, extraArgs...)
 	cmd := driverCommand(ctx, driverPath, driverArgs...)
 	if osIsUbuntu2204() {
 		// As of this writing (2024), current Ubuntu 22.04 kernels are built

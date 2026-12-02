@@ -33,6 +33,8 @@ go_library(
         "//pkg/sync",
         "//pkg/test/testutil",
         "//runsc/cgroup",
+        "//runsc/config",
+        "//runsc/flag",
         "@com_github_docker_docker//api/types:go_default_library",
         "@com_github_docker_docker//api/types/checkpoint:go_default_library",
         "@com_github_docker_docker//api/types/container:go_default_library",
@@ -43,6 +45,13 @@ go_library(
         "@com_github_docker_go_connections//nat:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
+)
+
+go_test(
+    name = "dockerutil_test",
+    size = "small",
+    srcs = ["dockerutil_test.go"],
+    embed = [":dockerutil"],
 )
 
 go_test(

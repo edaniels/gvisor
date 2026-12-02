@@ -92,13 +92,18 @@ func TestDriverInstalls(t *testing.T) {
 	version := nvconf.NewDriverVersion(1, 2, 3)
 	oldVersion := nvconf.NewDriverVersion(1, 2, 2)
 	inspectionError := errors.New("unknown current driver")
+	drmInspectionError := errors.New("unknown current nvidia-drm")
 	hostError := errors.New("host has no NVIDIA GPU")
 	installError := errors.New("install failed")
 	uninstallError := errors.New("uninstall failed")
 	for _, test := range []struct {
-		name         string
+		name string
+		// withDRM selects MaybeInstallWithDRM instead of MaybeInstall.
+		withDRM      bool
 		current      nvconf.DriverVersion
 		inspectErr   error
+		currentDRM   nvconf.DriverVersion
+		drmErr       error
 		hostErr      error
 		readErr      error
 		wantChecksum string
@@ -117,6 +122,12 @@ func TestDriverInstalls(t *testing.T) {
 		{name: "checksum_failure", current: oldVersion, wantChecksum: "wrong", mismatch: true, wantSteps: "inspect preflight download"},
 		{name: "uninstall_failure", current: oldVersion, wantChecksum: checksum(content), uninstallErr: uninstallError, wantErr: uninstallError, wantSteps: "inspect preflight download uninstall"},
 		{name: "install_failure", current: oldVersion, wantChecksum: checksum(content), installErr: installError, wantErr: installError, wantSteps: "inspect preflight download uninstall install"},
+		{name: "already_installed_with_drm", withDRM: true, current: version, currentDRM: version, wantChecksum: checksum(content), wantSteps: "inspect inspect_drm"},
+		{name: "installed_without_drm", withDRM: true, current: version, wantChecksum: checksum(content), wantSteps: "inspect inspect_drm preflight download uninstall install_drm"},
+		{name: "installed_with_other_drm", withDRM: true, current: version, currentDRM: oldVersion, wantChecksum: checksum(content), wantSteps: "inspect inspect_drm preflight download uninstall install_drm"},
+		{name: "drm_inspection_failure", withDRM: true, current: version, drmErr: drmInspectionError, wantChecksum: checksum(content), wantErr: drmInspectionError, wantSteps: "inspect inspect_drm"},
+		{name: "absent_with_drm", withDRM: true, wantChecksum: checksum(content), wantSteps: "inspect preflight download install_drm"},
+		{name: "replace_with_drm", withDRM: true, current: oldVersion, wantChecksum: checksum(content), wantSteps: "inspect preflight download uninstall install_drm"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -142,6 +153,10 @@ func TestDriverInstalls(t *testing.T) {
 				getCurrentDriverFunc: func(context.Context) (nvconf.DriverVersion, error) {
 					steps = append(steps, "inspect")
 					return test.current, test.inspectErr
+				},
+				getCurrentDRMFunc: func(context.Context) (nvconf.DriverVersion, error) {
+					steps = append(steps, "inspect_drm")
+					return test.currentDRM, test.drmErr
 				},
 				checkHostFunc: func(context.Context) error {
 					steps = append(steps, "preflight")
@@ -183,8 +198,19 @@ func TestDriverInstalls(t *testing.T) {
 					}
 					return test.installErr
 				},
+				installWithDRMFunc: func(_ context.Context, path string) error {
+					steps = append(steps, "install_drm")
+					if err := checkPrepared(path); err != nil {
+						return err
+					}
+					return test.installErr
+				},
 			}
-			err := installer.MaybeInstall(ctx)
+			maybeInstall := installer.MaybeInstall
+			if test.withDRM {
+				maybeInstall = installer.MaybeInstallWithDRM
+			}
+			err := maybeInstall(ctx)
 			if test.mismatch {
 				if err == nil {
 					t.Fatal("MaybeInstall accepted a checksum mismatch")

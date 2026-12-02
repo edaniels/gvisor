@@ -686,12 +686,20 @@ func (c *Config) Validate() error {
 	if len(c.ProfilingMetrics) > 0 && len(c.ProfilingMetricsLog) == 0 {
 		return fmt.Errorf("profiling-metrics flag requires defining a profiling-metrics-log for output")
 	}
-	allowedCaps, _, err := nvconf.DriverCapsFromString(c.NVProxyAllowedDriverCapabilities)
+	allowedCaps, hasAll, err := nvconf.DriverCapsFromString(c.NVProxyAllowedDriverCapabilities)
 	if err != nil {
 		return fmt.Errorf("--nvproxy-allowed-driver-capabilities=%q: %w", c.NVProxyAllowedDriverCapabilities, err)
 	}
 	if unsupported := allowedCaps & ^nvconf.SupportedDriverCaps; unsupported != 0 {
 		return fmt.Errorf("--nvproxy-allowed-driver-capabilities=%q: unsupported capabilities: %v", c.NVProxyAllowedDriverCapabilities, unsupported)
+	}
+	if hasAll {
+		allowedCaps |= nvconf.AllContainerDriverCaps
+	}
+	// Reject display without graphics, since display workloads need the
+	// graphics libraries and the parts of the driver that graphics enables.
+	if allowedCaps&nvconf.CapDisplay != 0 && allowedCaps&nvconf.CapGraphics == 0 {
+		return fmt.Errorf("--nvproxy-allowed-driver-capabilities=%q: display requires graphics", c.NVProxyAllowedDriverCapabilities)
 	}
 	return nil
 }

@@ -1269,6 +1269,36 @@ func TestParseSerializeOverlay2(t *testing.T) {
 	})
 }
 
+// TestNVProxyAllowedDisplayRequiresGraphics checks that the display driver
+// capability can only be allowed together with graphics.
+func TestNVProxyAllowedDisplayRequiresGraphics(t *testing.T) {
+	for _, tc := range []struct {
+		allowedCaps string
+		wantErr     bool
+	}{
+		{allowedCaps: "display", wantErr: true},
+		{allowedCaps: "compute,utility,display", wantErr: true},
+		{allowedCaps: "video,display", wantErr: true},
+		{allowedCaps: "graphics,display"},
+		{allowedCaps: "all,display"},
+	} {
+		t.Run(tc.allowedCaps, func(t *testing.T) {
+			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(testFlags)
+			if err := testFlags.Lookup("nvproxy-allowed-driver-capabilities").Value.Set(tc.allowedCaps); err != nil {
+				t.Fatalf("Set(%q) failed: %v", tc.allowedCaps, err)
+			}
+			_, err := NewFromFlags(testFlags)
+			switch {
+			case tc.wantErr && (err == nil || !strings.Contains(err.Error(), "display requires graphics")):
+				t.Errorf("NewFromFlags() error = %v, want a display requires graphics error", err)
+			case !tc.wantErr && err != nil:
+				t.Errorf("NewFromFlags() failed: %v", err)
+			}
+		})
+	}
+}
+
 func TestSignalUnkillablePolicy(t *testing.T) {
 	for _, tc := range []struct {
 		val     string

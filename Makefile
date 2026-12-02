@@ -383,6 +383,26 @@ gpu-smoke-tests: gpu-smoke-images $(RUNTIME_BIN)
 	@$(call sudo,test/gpu:sr_test,--runtime=$(RUNTIME) -test.v $(ARGS))
 .PHONY: gpu-smoke-tests
 
+GPU_DISPLAY_CAPS := all,display
+# gpu-display-tests runs test/gpu:display_test with runc, and with a runtime
+# that allows display and must give gVisor's results. It loads nvidia-drm and
+# creates /dev/nvidia-modeset, and afterwards unloads or removes only the
+# modules and device file that were missing before it ran.
+gpu-display-tests: load-basic_python $(RUNTIME_BIN)
+	@status=0; drm_loaded=false; modeset_loaded=false; modeset_file=false; \
+	  test -d /sys/module/nvidia_drm && drm_loaded=true; \
+	  test -d /sys/module/nvidia_modeset && modeset_loaded=true; \
+	  test -e /dev/nvidia-modeset && modeset_file=true; \
+	  (sudo modprobe nvidia-drm && sudo nvidia-modprobe -m) && \
+	  ($(call sudo,test/gpu:display_test,--runtime=runc --expect-gvisor=false -test.v $(ARGS))) && \
+	  ($(call install_runtime,$(RUNTIME),--nvproxy=true --nvproxy-allowed-driver-capabilities=$(GPU_DISPLAY_CAPS))) && \
+	  ($(call sudo,test/gpu:display_test,--runtime=$(RUNTIME) --expect-gvisor=true -test.v $(ARGS))) || status=$$?; \
+	  $$drm_loaded || sudo rmmod nvidia_drm || echo "WARNING: failed to unload nvidia_drm" >&2; \
+	  $$modeset_loaded || sudo rmmod nvidia_modeset || echo "WARNING: failed to unload nvidia_modeset" >&2; \
+	  $$modeset_file || sudo rm -f /dev/nvidia-modeset; \
+	  exit $$status
+.PHONY: gpu-display-tests
+
 cos-gpu-smoke-tests: gpu-smoke-images $(RUNTIME_BIN)
 	@$(call sudo,test/gpu:smoke_test,--runtime=runc -test.v --cos-gpu $(ARGS))
 	@$(call install_runtime,$(RUNTIME),--nvproxy=true)
