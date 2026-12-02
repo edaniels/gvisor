@@ -592,6 +592,52 @@ func canSetTaskNice(tSrc *kernel.Task, tDst *kernel.Task) bool {
 
 const supportedSchedFlags = 0
 
+// realtimeSchedFlags is the set of flags that Linux accepts before checking
+// permission for a real-time policy. SCHED_FLAG_KEEP_POLICY is handled by
+// selecting the thread's current policy.
+const realtimeSchedFlags = linux.SCHED_FLAG_RESET_ON_FORK |
+	linux.SCHED_FLAG_RECLAIM |
+	linux.SCHED_FLAG_DL_OVERRUN |
+	linux.SCHED_FLAG_KEEP_PARAMS |
+	linux.SCHED_FLAG_UTIL_CLAMP_MIN |
+	linux.SCHED_FLAG_UTIL_CLAMP_MAX |
+	linux.SCHED_FLAG_SUGOV
+
+// knownSchedFlags is the set of flags recognized by sched_setattr.
+const knownSchedFlags = realtimeSchedFlags | linux.SCHED_FLAG_KEEP_POLICY
+
+// Bounds on the SCHED_DEADLINE period in nanoseconds.
+const (
+	deadlinePeriodMinNsec = 100 * 1000
+	deadlinePeriodMaxNsec = (1 << 22) * 1000
+)
+
+// areDeadlinePeriodValid returns whether attr has valid SCHED_DEADLINE
+// deadline and period fields.
+func areDeadlinePeriodValid(attr *linux.SchedAttr) bool {
+	if attr.SchedDeadline == 0 {
+		return false
+	}
+	if attr.SchedDeadline&(1<<63) != 0 || attr.SchedPeriod&(1<<63) != 0 {
+		return false
+	}
+	period := attr.SchedPeriod
+	if period == 0 {
+		period = attr.SchedDeadline
+	}
+	if period < attr.SchedDeadline {
+		return false
+	}
+	return period >= deadlinePeriodMinNsec && period <= deadlinePeriodMaxNsec
+}
+
+// areDeadlineParamsValid returns whether attr satisfies the SCHED_DEADLINE
+// parameter constraints that Linux checks before permission.
+func areDeadlineParamsValid(attr *linux.SchedAttr) bool {
+	return attr.SchedRuntime >= 1<<10 && attr.SchedDeadline >= attr.SchedRuntime &&
+		areDeadlinePeriodValid(attr)
+}
+
 // SchedSetattr implements linux syscall sched_setattr(2).
 func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, *kernel.SyscallControl, error) {
 	tid := kernel.ThreadID(args[0].Int())
@@ -624,21 +670,39 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 		if task == nil {
 			return 0, nil, linuxerr.ESRCH
 		}
-
-		// See kernel/sched/syscalls.c:user_check_sched_setscheduler().
-		if !canSetTaskNice(t, task) {
-			return 0, nil, linuxerr.EPERM
-		}
-
-		// Note that we do not enforce CAP_SYS_NICE for increasing one's *own* nice priority.
-		// This matches Setpriority(), and doesn't matter since niceness has no effect.
 	}
 
-	if schedAttr.SchedFlags&^supportedSchedFlags != 0 {
+	if schedAttr.SchedFlags&^knownSchedFlags != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
-
 	policy := uint(schedAttr.SchedPolicy)
+	if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_POLICY != 0 {
+		policy = task.GetScheduler()
+	}
+	if isRealtimeScheduler(policy) {
+		if schedAttr.SchedFlags&^realtimeSchedFlags != 0 {
+			return 0, nil, linuxerr.EINVAL
+		}
+		return 0, nil, realtimeSchedulerError(int64(schedAttr.SchedPriority))
+	}
+	if policy == linux.SCHED_DEADLINE {
+		if schedAttr.SchedPriority != 0 {
+			return 0, nil, linuxerr.EINVAL
+		}
+		if schedAttr.SchedFlags&linux.SCHED_FLAG_SUGOV == 0 {
+			if schedAttr.SchedFlags&linux.SCHED_FLAG_KEEP_PARAMS != 0 {
+				if !areDeadlinePeriodValid(&schedAttr) {
+					return 0, nil, linuxerr.EINVAL
+				}
+			} else if !areDeadlineParamsValid(&schedAttr) {
+				return 0, nil, linuxerr.EINVAL
+			}
+		}
+		if tid != 0 && !canSetTaskNice(t, task) {
+			return 0, nil, linuxerr.EPERM
+		}
+	}
+
 	if !isSchedulerSupported(policy) {
 		return 0, nil, linuxerr.EINVAL
 	}
@@ -646,6 +710,16 @@ func SchedSetattr(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (ui
 	if schedAttr.SchedPriority != 0 {
 		// SchedPriority only used for rt scheduling policies, which we don't support.
 		// If we ever add it, SchedPriority should be checked against RLIMIT_RTPRIO.
+		return 0, nil, linuxerr.EINVAL
+	}
+
+	// Linux checks argument validity before permission over the target thread
+	// and checks support for optional features after it.
+	if tid != 0 && !canSetTaskNice(t, task) {
+		return 0, nil, linuxerr.EPERM
+	}
+
+	if schedAttr.SchedFlags&^supportedSchedFlags != 0 {
 		return 0, nil, linuxerr.EINVAL
 	}
 
