@@ -206,6 +206,7 @@ func PopularCapabilitySets() []DriverCaps {
 	capSets[DefaultDriverCaps|CapVideo] = struct{}{}
 	capSets[AllContainerDriverCaps] = struct{}{}
 	capSets[AllContainerDriverCaps|CapProfiling] = struct{}{}
+	capSets[AllContainerDriverCaps|CapDisplay] = struct{}{}
 	// Return as a sorted list.
 	return slices.Sorted(maps.Keys(capSets))
 }
