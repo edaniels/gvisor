@@ -2504,6 +2504,48 @@ func TestForwarder(t *testing.T) {
 	c.InjectPacket(flow.NetProto(), context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false))
 }
 
+// TestQueuedErrorsAreReleased checks that a socket releases the payloads of
+// the errors on its error queue when it closes or turns IP_RECVERR off. The
+// leak check in TestMain fails the package when one is not released.
+func TestQueuedErrorsAreReleased(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		discard func(ep tcpip.Endpoint)
+	}{
+		{name: "close", discard: func(ep tcpip.Endpoint) { ep.Close() }},
+		{name: "IP_RECVERR off", discard: func(ep tcpip.Endpoint) { ep.SocketOptions().SetIPv4RecvError(false) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+			defer c.Cleanup()
+			c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+			c.EP.SocketOptions().SetIPv4RecvError(true)
+
+			// A write to an unbound local port draws an ICMP port unreachable
+			// error, which queues with the datagram's payload.
+			const unboundPort = 8192
+			if err := c.EP.Connect(tcpip.FullAddress{Addr: context.StackAddr, Port: unboundPort}); err != nil {
+				t.Fatalf("c.EP.Connect(...) = %s, want nil", err)
+			}
+			var r bytes.Reader
+			r.Reset(newRandomPayload(arbitraryPayloadSize))
+			if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("c.EP.Write(...) = %s, want nil", err)
+			}
+			if sockErr := c.EP.SocketOptions().PeekErr(); sockErr == nil || sockErr.Payload.Size() == 0 {
+				t.Fatalf("PeekErr() = %+v, want an error with a payload", sockErr)
+			}
+			tc.discard(c.EP)
+			if sockErr := c.EP.SocketOptions().PeekErr(); sockErr != nil {
+				t.Errorf("PeekErr() = %+v, want nil", sockErr)
+			}
+			if size := c.EP.SocketOptions().ErrQueueSize(); size != 0 {
+				t.Errorf("ErrQueueSize() = %d, want 0", size)
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()

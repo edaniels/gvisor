@@ -3331,10 +3331,15 @@ func (s *sock) dequeueErr() *tcpip.SockError {
 	}
 
 	// Update socket error to reflect ICMP errors in queue.
-	if nextErr := so.PeekErr(); nextErr != nil && nextErr.Cause.Origin().IsICMPErr() {
+	nextErr := so.PeekErr()
+	if nextErr != nil && nextErr.Cause.Origin().IsICMPErr() {
 		so.SetLastError(nextErr.Err)
 	} else if err.Cause.Origin().IsICMPErr() {
 		so.SetLastError(nil)
+	}
+	// report EPOLLERR again for the error that remains
+	if nextErr != nil {
+		s.Queue.Notify(waiter.EventErr)
 	}
 	return err
 }
