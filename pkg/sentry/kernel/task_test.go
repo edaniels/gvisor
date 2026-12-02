@@ -17,6 +17,7 @@ package kernel
 import (
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/sched"
@@ -180,5 +181,46 @@ func TestHasNonExitingContainerTasks(t *testing.T) {
 
 	if k.HasNonExitingContainerTasks("c2") {
 		t.Fatal(`HasNonExitingContainerTasks("c2") = true after all tasks initiated exit, want false`)
+	}
+}
+
+// TestFutexWaitvBuffersRetainWidestRequest checks that a Task keeps
+// futex_waitv(2) storage for as many futexes as its widest request.
+func TestFutexWaitvBuffersRetainWidestRequest(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		widths   []int
+		retained int
+	}{
+		{name: "single", widths: []int{1}, retained: 1},
+		{name: "narrower reuses", widths: []int{2, 1}, retained: 2},
+		{name: "wider grows", widths: []int{1, 3}, retained: 3},
+		{name: "max", widths: []int{linux.FUTEX_WAITV_MAX}, retained: linux.FUTEX_WAITV_MAX},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			task := &Task{}
+			for _, n := range test.widths {
+				bufs := task.FutexWaitvBuffers(n)
+				if len(bufs.Waitv) != n || len(bufs.Futexes) != n || len(bufs.Waiters) != n {
+					t.Errorf("FutexWaitvBuffers(%d) lengths = (%d, %d, %d), want %d each", n, len(bufs.Waitv), len(bufs.Futexes), len(bufs.Waiters), n)
+				}
+			}
+			kept := task.futexWaitv
+			if len(kept.Waitv) != test.retained || len(kept.Futexes) != test.retained || len(kept.Waiters) != test.retained {
+				t.Errorf("retained lengths (%d, %d, %d) after widths %v, want %d each", len(kept.Waitv), len(kept.Futexes), len(kept.Waiters), test.widths, test.retained)
+			}
+		})
+	}
+}
+
+// TestFutexWaitvBuffersReusedWithoutAllocation checks that a futex_waitv(2)
+// call no wider than an earlier one reuses the Task's storage.
+func TestFutexWaitvBuffersReusedWithoutAllocation(t *testing.T) {
+	task := &Task{}
+	task.FutexWaitvBuffers(linux.FUTEX_WAITV_MAX)
+	for _, n := range []int{1, 2, linux.FUTEX_WAITV_MAX} {
+		if allocs := testing.AllocsPerRun(10, func() { task.FutexWaitvBuffers(n) }); allocs != 0 {
+			t.Errorf("FutexWaitvBuffers(%d) after FutexWaitvBuffers(%d) made %v allocations, want 0", n, linux.FUTEX_WAITV_MAX, allocs)
+		}
 	}
 }

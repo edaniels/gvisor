@@ -70,8 +70,10 @@ go_test(
     deps = [
         "//pkg/atomicbitops",
         "//pkg/context",
+        "//pkg/errors",
         "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/sentry/memmap",
         "//pkg/sync",
     ],
 )
