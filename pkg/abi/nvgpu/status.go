@@ -17,6 +17,7 @@ package nvgpu
 // Status codes, from src/common/sdk/nvidia/inc/nvstatuscodes.h.
 const (
 	NV_OK                           = 0x00000000
+	NV_ERR_INSUFFICIENT_RESOURCES   = 0x0000001a
 	NV_ERR_INSUFFICIENT_PERMISSIONS = 0x0000001b
 	NV_ERR_INVALID_ADDRESS          = 0x0000001e
 	NV_ERR_INVALID_ARGUMENT         = 0x0000001f
@@ -24,6 +25,9 @@ const (
 	NV_ERR_INVALID_CLIENT           = 0x00000023
 	NV_ERR_INVALID_LIMIT            = 0x0000002e
 	NV_ERR_INVALID_OBJECT_HANDLE    = 0x00000033
+	NV_ERR_INVALID_STATE            = 0x00000040
+	NV_ERR_NO_MEMORY                = 0x00000051
 	NV_ERR_NOT_SUPPORTED            = 0x00000056
+	NV_ERR_OBJECT_NOT_FOUND         = 0x00000057
 	NV_WARN_NOTHING_TO_DO           = 0x00010006
 )

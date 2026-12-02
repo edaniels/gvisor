@@ -22,6 +22,7 @@
 // - nvproxy.fdsMu
 // - rootClient.objsMu
 //   - nvproxy.clientsMu
+//   - frontendFDMemmapFile.mmapMu
 package nvproxy
 
 import (

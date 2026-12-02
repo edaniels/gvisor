@@ -31,7 +31,14 @@ type object struct {
 	class  nvgpu.ClassID
 	handle nvgpu.Handle // in client.resources, and also nvp.clients if impl is rootClient
 	parent nvgpu.Handle
-	impl   objectImpl
+
+	// vaSpace is the handle of the VA space of a channel, channel group,
+	// context share or virtual memory object, as RM's KernelChannel,
+	// KernelChannelGroupApi, KernelCtxShareApi and VirtualMemory keep it in
+	// hVASpace. It is set before nvproxy.objAdd() and is immutable.
+	vaSpace nvgpu.Handle
+
+	impl objectImpl
 
 	// The driver tracks parent/child relationships and "arbitrary dependency"
 	// relationships between objects separately; we treat parent/child
@@ -262,6 +269,12 @@ func (nvp *nvproxy) objFree(ctx context.Context, client *rootClient, h nvgpu.Han
 		if deferRelease != nil {
 			deferReleases = append(deferReleases, deferRelease)
 		}
+		// RM unmaps CPU mappings made in the context of a device or
+		// subdevice as it frees it.
+		if o2.class == nvgpu.NV01_DEVICE_0 || o2.class == nvgpu.NV20_SUBDEVICE_0 {
+			o2.client.unmapContextCPUMappingsLocked(o2)
+		}
+		o2.client.releaseMappingObjectLocked(o2)
 		for o3 := range o2.deps {
 			delete(o3.rdeps, o2)
 		}
@@ -369,6 +382,17 @@ type rootClient struct {
 	objsFreeSet  map[*object]struct{} `state:"nosave"`
 	resources    map[nvgpu.Handle]*object
 	released     bool
+
+	// kernelDMAMappings and cpuMappings record the client's DMA and CPU
+	// mappings with the display capability only, so that nvproxy can make
+	// writes that RM makes through its kernel mappings. Each is pruned of stale entries when it
+	// reaches its PruneAt length. mappingObjects holds the identities used by
+	// those records. They are protected by objsMu.
+	kernelDMAMappings        []kernelDMAMapping                 `state:"nosave"`
+	kernelDMAMappingsPruneAt int                                `state:"nosave"`
+	cpuMappings              []cpuMapping                       `state:"nosave"`
+	cpuMappingsPruneAt       int                                `state:"nosave"`
+	mappingObjects           map[*object]*mappingObjectIdentity `state:"nosave"`
 
 	params capturedRmAllocParams
 }
