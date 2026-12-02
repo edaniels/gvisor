@@ -58,7 +58,7 @@ type waitReaders Pipe
 
 // Readiness implements waiter.Waitable.Readiness.
 func (wq *waitReaders) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return ((*Pipe)(wq)).rwReadiness() & mask
+	return ((*Pipe)(wq)).rwReadiness(false /* packet */) & mask
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -86,7 +86,7 @@ type waitWriters Pipe
 
 // Readiness implements waiter.Waitable.Readiness.
 func (wq *waitWriters) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return ((*Pipe)(wq)).rwReadiness() & mask
+	return ((*Pipe)(wq)).rwReadiness(false /* packet */) & mask
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -159,6 +159,83 @@ type Pipe struct {
 	//
 	// +checklocks:mu
 	max int64
+
+	// segs[segsHead:] describes occupied buffers, oldest first. When
+	// exactBuffers is false, it is the last materialized ordinary-stream
+	// snapshot and streamWrites describes operations since that snapshot. When
+	// exactBuffers is true, the sizes of segs[segsHead:]
+	// sum to size. segs[:segsHead] holds buffers that reads have consumed, which
+	// consumeSegsLocked drops once they outnumber the others.
+	//
+	// +checklocks:mu
+	segs []pipeSegment
+	// +checklocks:mu
+	segsHead int
+
+	// streamWrites holds ordinary stream operations since the last materialized
+	// snapshot in order. Positive entries are write sizes and negative entries
+	// are read sizes.
+	//
+	// +checklocks:mu
+	streamWrites []int64
+
+	// packets is the number of packets in segs[segsHead:]. Each packet takes
+	// one of the page-sized buffers that Linux would use for the pipe's
+	// contents.
+	//
+	// +checklocks:mu
+	packets int64
+
+	// layoutKnown is true when the current buffer layout is known exactly or
+	// can be materialized from the ordered stream-operation journal. It is false
+	// for journal-free restored stream data.
+	//
+	// +checklocks:mu
+	layoutKnown bool
+
+	// exactBuffers is true while buffer identities in segs determine packet
+	// admission, write readiness, and pipe resizing. Packet and unmergeable
+	// writes and pipe-to-pipe transfers set it, and draining the pipe clears
+	// it. Otherwise, buffersLocked uses the ordinary stream byte-capacity
+	// approximation.
+	//
+	// +checklocks:mu
+	exactBuffers bool
+
+	// tailMergeable and tailEnd describe the last of the page-sized buffers
+	// that Linux would use for the pipe's contents. tailMergeable is true if
+	// the last buffer holds stream data that a later write may append to,
+	// and tailEnd is where the data in the last buffer ends within its page.
+	// Linux appends the first len % PAGE_SIZE bytes of a write, in packet
+	// mode or not, to the last buffer as stream data if it is mergeable and
+	// has room for them.
+	//
+	// +checklocks:mu
+	tailMergeable bool
+	// +checklocks:mu
+	tailEnd int64
+}
+
+// pipeSegment describes one logical page-sized buffer in a Pipe.
+//
+// +stateify savable
+type pipeSegment struct {
+	// size is the number of bytes left in the buffer.
+	size int64
+
+	// offset is where the remaining bytes start in the page.
+	offset int64
+
+	// end is where the bytes in the buffer end in the page.
+	end int64
+
+	// packet is true if the buffer is one packet. A read returns at most one
+	// packet, and discards the part of the packet that it does not return.
+	// See pipe(7).
+	packet bool
+
+	// mergeable is true if a later write may append to the buffer.
+	mergeable bool
 }
 
 // NewPipe initializes and returns a pipe.
@@ -174,6 +251,7 @@ func newPipe(isNamed bool, sizeBytes int64) Pipe {
 		isNamed:          isNamed,
 		writerGeneration: atomicbitops.FromInt32(initialWriterGeneration(isNamed)),
 		max:              min(max(sizeBytes, MinimumPipeSize), MaximumPipeSize),
+		layoutKnown:      true,
 	}
 }
 
@@ -249,11 +327,28 @@ func (p *Pipe) readableBlocksLocked(off, count int64) (safemem.BlockSeq, error) 
 //
 // +checklocks:p.mu
 func (p *Pipe) consumeLocked(n int64) {
+	if p.exactBuffers {
+		p.consumeSegsLocked(n)
+	} else if p.layoutKnown && n != p.size {
+		if len(p.streamWrites) > 0 && p.streamWrites[len(p.streamWrites)-1] < 0 {
+			p.streamWrites[len(p.streamWrites)-1] -= n
+		} else {
+			p.addStreamReadLocked(n)
+		}
+	}
 	p.off += n
 	if max := int64(len(p.buf)); p.off >= max {
 		p.off -= max
 	}
 	p.size -= n
+	if p.size == 0 {
+		p.layoutKnown = true
+		p.segs = p.segs[:0]
+		p.segsHead = 0
+		p.streamWrites = p.streamWrites[:0]
+		p.tailMergeable = false
+		p.tailEnd = 0
+	}
 }
 
 // writeLocked passes a safemem.BlockSeq representing the first count bytes of
@@ -270,25 +365,268 @@ func (p *Pipe) consumeLocked(n int64) {
 //
 // +checklocks:p.mu
 func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+	return p.writeSegLocked(count, false /* packet */, f)
+}
+
+// writeSegLocked writes like writeLocked, as stream data if packet is false.
+// If packet is true, the bytes written are one packet, which writeSegLocked
+// writes whole or not at all. If packet is true, count must be at most p.max.
+//
+// +checklocks:p.mu
+func (p *Pipe) writeSegLocked(count int64, packet bool, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+	if !packet {
+		if p.exactBuffers && p.max == maxBuffers(p.max)*int64(hostarch.PageSize) {
+			pageSize := int64(hostarch.PageSize)
+			if chars := count % pageSize; chars != 0 && p.canMergeLocked(chars) {
+				merged, err := p.copyInLocked(chars, false /* whole */, false /* needsBuffer */, f)
+				p.addStreamWriteLocked(merged)
+				if merged != chars || err != nil {
+					return merged, err
+				}
+				count -= chars
+				if count == 0 {
+					return merged, nil
+				}
+				done, err := p.copyInLocked(count, false /* whole */, true /* needsBuffer */, f)
+				p.addStreamWriteLocked(done)
+				return merged + done, err
+			}
+			done, err := p.copyInLocked(count, false /* whole */, true /* needsBuffer */, f)
+			p.addStreamWriteLocked(done)
+			return done, err
+		}
+		done, err := p.copyInLocked(count, false /* whole */, false /* needsBuffer */, f)
+		p.addStreamWriteLocked(done)
+		return done, err
+	}
+	if err := p.ensureExactBuffersLocked(); err != nil {
+		return 0, err
+	}
+	done, err := p.copyInLocked(count, true /* whole */, true /* needsBuffer */, f)
+	p.addWriteLocked(done, true /* packet */)
+	return done, err
+}
+
+// writeMergedLocked writes count bytes of a packet mode write as stream data
+// that Linux appends to the last buffer of the pipe. It writes them whole or
+// not at all. A partial copy returns its error, or EFAULT if there is none,
+// and appends nothing.
+//
+// +checklocks:p.mu
+func (p *Pipe) writeMergedLocked(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+	done, err := p.copyInLocked(count, true /* whole */, false /* needsBuffer */, f)
+	p.addStreamWriteLocked(done)
+	return done, err
+}
+
+// writeSplicedLocked writes like writeLocked the bytes that a splice or tee
+// moves from another pipe, whose buffers at the start of that pipe are layout.
+// The bytes keep their packet boundaries, and a packet cut short by count
+// stays a packet. It uses buffersLocked to limit the transfer to available
+// buffers, and stops before a packet that does not fit in the pipe's free
+// space. It returns ErrWouldBlock if the first packet does not fit, and EPIPE
+// if the pipe has no readers. The caller records the state of the pipe's last
+// buffer with finishSpliceLocked or finishTeeLocked.
+//
+// +checklocks:p.mu
+func (p *Pipe) writeSplicedLocked(count int64, layout []pipeSegment, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+	if len(layout) > 0 {
+		if err := p.ensureExactBuffersLocked(); err != nil {
+			return 0, err
+		}
+	}
+	if len(layout) == 0 {
+		done, err := p.copyInLocked(count, false /* whole */, false /* needsBuffer */, f)
+		p.addSplicedBuffersLocked(done, layout)
+		return done, err
+	}
+	count = layoutLimit(count, layout, maxBuffers(p.max)-p.buffersLocked(), p.max-p.size)
+	if count == 0 {
+		if !p.HasReaders() {
+			return 0, unix.EPIPE
+		}
+		return 0, linuxerr.ErrWouldBlock
+	}
+	done, err := p.copyInLocked(count, false /* whole */, false /* needsBuffer */, f)
+	p.addSplicedBuffersLocked(done, layout)
+	return done, err
+}
+
+// writeUnmergeableLocked writes like writeLocked, as stream data in new
+// buffers that later writes don't append to, as Linux's splice_read
+// implementations add the data that a splice from a file that is not a pipe
+// moves.
+//
+// +checklocks:p.mu
+func (p *Pipe) writeUnmergeableLocked(count int64, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
+	if count > 0 {
+		if err := p.ensureExactBuffersLocked(); err != nil {
+			return 0, err
+		}
+	}
+	done, err := p.copyInLocked(count, false /* whole */, true /* needsBuffer */, f)
+	p.addUnmergeableWriteLocked(done)
+	return done, err
+}
+
+// setTailLocked sets the state of the last of the page-sized buffers that
+// Linux would use for the pipe's contents, which tailMergeable and tailEnd
+// describe.
+//
+// +checklocks:p.mu
+func (p *Pipe) setTailLocked(mergeable bool, end int64) {
+	p.tailMergeable = mergeable
+	p.tailEnd = end
+	if p.segsHead < len(p.segs) {
+		last := &p.segs[len(p.segs)-1]
+		last.mergeable = mergeable
+		last.end = end
+	}
+}
+
+// ensureExactBuffersLocked materializes the current buffer layout before exact
+// buffer accounting starts. It returns EINVAL if the layout is unknown.
+//
+// +checklocks:p.mu
+func (p *Pipe) ensureExactBuffersLocked() error {
+	if !p.layoutKnown && p.size > 0 {
+		return linuxerr.EINVAL
+	}
+	if p.exactBuffers {
+		return nil
+	}
+	p.materializeStreamBuffersLocked()
+	p.exactBuffers = true
+	return nil
+}
+
+// materializeStreamBuffersLocked applies ordinary writes and reads since the
+// last snapshot to that snapshot.
+//
+// +checklocks:p.mu
+func (p *Pipe) materializeStreamBuffersLocked() {
+	if p.segsHead < len(p.segs) {
+		last := &p.segs[len(p.segs)-1]
+		p.tailMergeable = last.mergeable
+		p.tailEnd = last.end
+	} else {
+		p.tailMergeable = false
+		p.tailEnd = 0
+	}
+	for _, operation := range p.streamWrites {
+		if operation > 0 {
+			p.addWriteLocked(operation, false /* packet */)
+			continue
+		}
+		p.consumeSegsLocked(-operation)
+	}
+	p.streamWrites = p.streamWrites[:0]
+}
+
+// addStreamReadLocked records an ordinary stream read in the ordered journal.
+//
+// +checklocks:p.mu
+func (p *Pipe) addStreamReadLocked(n int64) {
+	if n == 0 {
+		return
+	}
+	p.streamWrites = append(p.streamWrites, -n)
+	if int64(len(p.streamWrites)) >= maxBuffers(p.max) {
+		p.materializeStreamBuffersLocked()
+	}
+}
+
+// addStreamWriteLocked records an ordinary stream write without allocating
+// page metadata while the pipe has no exact layout.
+//
+// +checklocks:p.mu
+func (p *Pipe) addStreamWriteLocked(n int64) {
+	if !p.layoutKnown {
+		p.addTailLocked(n)
+		return
+	}
+	if !p.exactBuffers {
+		if n > 0 {
+			p.streamWrites = append(p.streamWrites, n)
+			p.addTailLocked(n)
+			if int64(len(p.streamWrites)) >= maxBuffers(p.max) {
+				p.materializeStreamBuffersLocked()
+			}
+		}
+		return
+	}
+	p.addWriteLocked(n, false /* packet */)
+}
+
+// addTailLocked updates the state of the last buffer for a stream write of n
+// bytes.
+//
+// +checklocks:p.mu
+func (p *Pipe) addTailLocked(n int64) {
+	if n == 0 {
+		return
+	}
+	pageSize := int64(hostarch.PageSize)
+	if chars := n % pageSize; chars != 0 && p.canMergeLocked(chars) {
+		p.tailEnd += chars
+		n -= chars
+		if n == 0 {
+			return
+		}
+	}
+	p.tailMergeable = true
+	p.tailEnd = n % pageSize
+	if p.tailEnd == 0 {
+		p.tailEnd = pageSize
+	}
+}
+
+// copyInLocked passes a safemem.BlockSeq representing the first count bytes
+// of unused space in the pipe to f, increases the pipe's size by the number
+// of bytes f returns and returns that number. If whole is true or count is at
+// most PIPE_BUF, it returns ErrWouldBlock without calling f unless the pipe
+// has room for all count bytes. If whole is true and f copies fewer than
+// count bytes, it writes none of them and returns f's error, or EFAULT if f
+// returned no error. If needsBuffer is true, it limits count to the available
+// pipe buffers and returns ErrWouldBlock when no buffer is available. It
+// returns ErrWouldBlock without calling f if the pipe is full, and EPIPE if
+// the pipe has no readers.
+//
+// +checklocks:p.mu
+func (p *Pipe) copyInLocked(count int64, whole, needsBuffer bool, f func(safemem.BlockSeq) (uint64, error)) (int64, error) {
 	// Can't write to a pipe with no readers.
 	if !p.HasReaders() {
 		return 0, unix.EPIPE
 	}
 
 	avail := p.max - p.size
-	if avail == 0 {
+	if avail == 0 || p.packetsFullLocked() {
 		return 0, linuxerr.ErrWouldBlock
 	}
 	short := false
 	if count > avail {
 		// POSIX requires that a write smaller than atomicIOBytes
 		// (PIPE_BUF) be atomic, but requires no atomicity for writes
-		// larger than this.
-		if count <= atomicIOBytes {
+		// larger than this. A packet is always written whole.
+		if count <= atomicIOBytes || whole {
 			return 0, linuxerr.ErrWouldBlock
 		}
 		count = avail
 		short = true
+	}
+	if needsBuffer {
+		freeBuffers := maxBuffers(p.max) - p.buffersLocked()
+		if freeBuffers <= 0 {
+			return 0, linuxerr.ErrWouldBlock
+		}
+		bufferAvail := freeBuffers * int64(hostarch.PageSize)
+		if count > bufferAvail {
+			if count <= atomicIOBytes || whole {
+				return 0, linuxerr.ErrWouldBlock
+			}
+			count = bufferAvail
+			short = true
+		}
 	}
 
 	// Ensure that the buffer is big enough.
@@ -325,6 +663,14 @@ func (p *Pipe) writeLocked(count int64, f func(safemem.BlockSeq) (uint64, error)
 	// Perform the write.
 	doneU64, err := f(bs)
 	done := int64(doneU64)
+	if whole && done < count {
+		// A packet is written whole or not at all. A partial copy returns
+		// EFAULT and writes nothing when no other error is reported.
+		if err == nil {
+			err = linuxerr.EFAULT
+		}
+		return 0, err
+	}
 	p.size += done
 	if done < count || err != nil {
 		return done, err
@@ -422,9 +768,16 @@ func (p *Pipe) rReadiness(initialWriters int32) waiter.EventMask {
 // wReadinessLocked calculates the write readiness.
 //
 // +checklocks:p.mu
-func (p *Pipe) wReadinessLocked() waiter.EventMask {
+func (p *Pipe) wReadinessLocked(packet bool) waiter.EventMask {
+	if packet && !p.exactBuffers && (p.layoutKnown || p.size == 0) {
+		p.materializeStreamBuffersLocked()
+		p.exactBuffers = true
+	}
 	ready := waiter.EventMask(0)
-	if p.HasWriters() && p.size < p.max {
+	bufferWritable := !p.exactBuffers || !p.buffersFullLocked() ||
+		(!packet && p.max != maxBuffers(p.max)*int64(hostarch.PageSize) && p.size < p.max)
+	if p.HasWriters() && p.size < p.max && !p.packetsFullLocked() && bufferWritable &&
+		(!packet || p.layoutKnown || p.size == 0) {
 		ready |= waiter.WritableEvents
 	}
 	if !p.HasReaders() {
@@ -435,18 +788,18 @@ func (p *Pipe) wReadinessLocked() waiter.EventMask {
 
 // wReadiness returns a mask that states whether the write end of the pipe
 // is ready for writing.
-func (p *Pipe) wReadiness() waiter.EventMask {
+func (p *Pipe) wReadiness(packet bool) waiter.EventMask {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.wReadinessLocked()
+	return p.wReadinessLocked(packet)
 }
 
 // rwReadiness returns a mask that states whether a read-write handle to the
 // pipe is ready for IO.
-func (p *Pipe) rwReadiness() waiter.EventMask {
+func (p *Pipe) rwReadiness(packet bool) waiter.EventMask {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return p.rReadinessLocked(initialWriterGeneration(p.isNamed)) | p.wReadinessLocked()
+	return p.rReadinessLocked(initialWriterGeneration(p.isNamed)) | p.wReadinessLocked(packet)
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -485,9 +838,273 @@ func (p *Pipe) SetFifoSize(size int64) (int64, error) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if size < p.size {
+	// Growing capacity cannot reject occupied buffers.
+	if size >= p.max {
+		p.max = size
+		return size, nil
+	}
+	if !p.layoutKnown && p.size > 0 {
+		return 0, linuxerr.EBUSY
+	}
+	if err := p.ensureExactBuffersLocked(); err != nil {
+		return 0, err
+	}
+	if size < p.size || p.buffersLocked() > maxBuffers(size) {
 		return 0, linuxerr.EBUSY
 	}
 	p.max = size
 	return size, nil
+}
+
+// maxBuffers returns the number of page-sized buffers that a pipe of size
+// bytes holds.
+func maxBuffers(size int64) int64 {
+	return max(size/int64(hostarch.PageSize), 1)
+}
+
+// packetsFullLocked returns true if the pipe holds as many packets as it has
+// page-sized buffers, which fills a pipe in Linux.
+//
+// +checklocks:p.mu
+func (p *Pipe) packetsFullLocked() bool {
+	return p.packets >= maxBuffers(p.max)
+}
+
+// buffersLocked returns the number of occupied pipe buffers. Without
+// exactBuffers, ordinary stream bytes are packed into as few buffers as
+// possible.
+//
+// +checklocks:p.mu
+func (p *Pipe) buffersLocked() int64 {
+	if p.exactBuffers {
+		return int64(len(p.segs) - p.segsHead)
+	}
+	pageSize := int64(hostarch.PageSize)
+	return (p.size + pageSize - 1) / pageSize
+}
+
+// buffersFullLocked returns true if buffersLocked fills every pipe buffer.
+//
+// +checklocks:p.mu
+func (p *Pipe) buffersFullLocked() bool {
+	return p.buffersLocked() >= maxBuffers(p.max)
+}
+
+// addWriteLocked records n bytes written to the pipe, as one packet if packet
+// is true, and updates the state of the last buffer.
+//
+// +checklocks:p.mu
+func (p *Pipe) addWriteLocked(n int64, packet bool) {
+	if n == 0 {
+		return
+	}
+	pageSize := int64(hostarch.PageSize)
+	if !packet {
+		if chars := n % pageSize; chars != 0 && len(p.segs) > 0 && p.canMergeLocked(chars) {
+			last := &p.segs[len(p.segs)-1]
+			last.size += chars
+			last.end += chars
+			p.tailEnd += chars
+			n -= chars
+			if n == 0 {
+				return
+			}
+		}
+	}
+	for n > 0 {
+		size := min(n, pageSize)
+		p.segs = append(p.segs, pipeSegment{
+			size:      size,
+			end:       size,
+			packet:    packet,
+			mergeable: !packet,
+		})
+		if packet {
+			p.packets++
+		}
+		p.tailMergeable = !packet
+		p.tailEnd = size
+		n -= size
+	}
+}
+
+// addUnmergeableWriteLocked records n bytes written to new stream buffers
+// that later writes cannot append to.
+//
+// +checklocks:p.mu
+func (p *Pipe) addUnmergeableWriteLocked(n int64) {
+	pageSize := int64(hostarch.PageSize)
+	for n > 0 {
+		size := min(n, pageSize)
+		p.segs = append(p.segs, pipeSegment{size: size, end: size})
+		p.tailMergeable = false
+		p.tailEnd = size
+		n -= size
+	}
+}
+
+// addSplicedBuffersLocked records the first n bytes of layout as buffers
+// moved into the pipe. A whole remaining buffer keeps its merge state and
+// original end offset. A partial buffer is unmergeable.
+//
+// +checklocks:p.mu
+func (p *Pipe) addSplicedBuffersLocked(n int64, layout []pipeSegment) {
+	if n == 0 {
+		return
+	}
+	p.exactBuffers = true
+	for _, src := range layout {
+		if n == 0 {
+			return
+		}
+		size := min(src.size, n)
+		mergeable := false
+		end := src.offset + size
+		if size == src.size {
+			mergeable = src.mergeable
+			end = src.end
+		}
+		p.segs = append(p.segs, pipeSegment{
+			size:      size,
+			offset:    src.offset,
+			end:       end,
+			packet:    src.packet,
+			mergeable: mergeable,
+		})
+		if src.packet {
+			p.packets++
+		}
+		n -= size
+	}
+}
+
+// canMergeLocked returns true if Linux would append n bytes of a write to the
+// last buffer of the pipe.
+//
+// +checklocks:p.mu
+func (p *Pipe) canMergeLocked(n int64) bool {
+	return p.tailMergeable && p.tailEnd+n <= int64(hostarch.PageSize)
+}
+
+// finishSpliceLocked records the state of the last buffer that a splice moved
+// into the pipe. A whole remaining buffer keeps its merge state and original
+// end offset, including when buffers after it remain in the source. A partial
+// buffer is unmergeable.
+//
+// +checklocks:p.mu
+func (p *Pipe) finishSpliceLocked(n int64, layout []pipeSegment) {
+	for _, src := range layout {
+		if n == 0 {
+			return
+		}
+		size := min(src.size, n)
+		if size == src.size {
+			p.setTailLocked(src.mergeable, src.end)
+		} else {
+			p.setTailLocked(false /* mergeable */, src.offset+size)
+		}
+		n -= size
+	}
+}
+
+// finishTeeLocked records the state of buffers that a tee copied into the
+// pipe. Copied buffers are unmergeable.
+//
+// +checklocks:p.mu
+func (p *Pipe) finishTeeLocked(n int64, layout []pipeSegment) {
+	p.finishSpliceLocked(n, layout)
+	for i := len(p.segs) - 1; i >= p.segsHead && n > 0; i-- {
+		p.segs[i].mergeable = false
+		n -= p.segs[i].size
+	}
+	p.tailMergeable = false
+}
+
+// consumeSegsLocked drops the first n bytes from the live buffers in p.segs.
+// It takes time in proportion to the buffers it drops.
+//
+// +checklocks:p.mu
+func (p *Pipe) consumeSegsLocked(n int64) {
+	if len(p.segs) == 0 {
+		p.segsHead = 0
+		p.exactBuffers = false
+		return
+	}
+	for n > 0 && p.segsHead < len(p.segs) {
+		seg := &p.segs[p.segsHead]
+		if seg.size > n {
+			seg.size -= n
+			seg.offset += n
+			break
+		}
+		n -= seg.size
+		if seg.packet {
+			p.packets--
+		}
+		p.segsHead++
+	}
+	live := len(p.segs) - p.segsHead
+	if live == 0 {
+		p.segs = p.segs[:0]
+		p.segsHead = 0
+		p.exactBuffers = false
+		p.tailMergeable = false
+		p.tailEnd = 0
+	} else if p.segsHead > live {
+		p.segs = p.segs[:copy(p.segs, p.segs[p.segsHead:])]
+		p.segsHead = 0
+	}
+}
+
+// layoutLocked returns the current segment snapshot. The slice is valid only
+// while p.mu is held.
+//
+// +checklocks:p.mu
+func (p *Pipe) layoutLocked() []pipeSegment {
+	return p.segs[p.segsHead:]
+}
+
+// layoutLimit returns how many of the first count bytes of layout can be
+// written to a pipe with freeBuffers more buffers and freeBytes free bytes.
+// It stops before the first packet that does not fit, so that no packet is
+// split by the pipe's free space.
+func layoutLimit(count int64, layout []pipeSegment, freeBuffers, freeBytes int64) int64 {
+	var limit int64
+	for _, seg := range layout {
+		if limit >= count || limit >= freeBytes || freeBuffers <= 0 {
+			break
+		}
+		size := min(seg.size, count-limit)
+		if seg.packet && limit+size > freeBytes {
+			break
+		}
+		freeBuffers--
+		limit += size
+	}
+	return min(limit, freeBytes)
+}
+
+// readLimitLocked returns how many of the first count bytes in the pipe one
+// read may return, and how many bytes after them belong to the same packet.
+// A read returns the stream bytes before the first packet, and then at most
+// that one packet.
+//
+// +checklocks:p.mu
+func (p *Pipe) readLimitLocked(count int64) (limit, discard int64) {
+	if !p.exactBuffers {
+		return count, 0
+	}
+	var total int64
+	for _, seg := range p.segs[p.segsHead:] {
+		if !seg.packet {
+			if total+seg.size >= count {
+				return count, 0
+			}
+			total += seg.size
+			continue
+		}
+		take := min(seg.size, count-total)
+		return total + take, seg.size - take
+	}
+	return count, 0
 }

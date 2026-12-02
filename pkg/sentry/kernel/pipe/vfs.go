@@ -57,7 +57,8 @@ func (vp *VFSPipe) ReaderWriterPair(ctx context.Context, mnt *vfs.Mount, vfsd *v
 	creds := auth.CredentialsFromContext(ctx)
 	// Connected pipes share the same locks.
 	locks := &vfs.FileLocks{}
-	r, err := vp.newFD(mnt, vfsd, linux.O_RDONLY|statusFlags, locks, creds)
+	// O_DIRECT selects packet mode for writes, so only the write end gets it.
+	r, err := vp.newFD(mnt, vfsd, linux.O_RDONLY|statusFlags&^linux.O_DIRECT, locks, creds)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -142,6 +143,12 @@ func (vp *VFSPipe) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.Dentry, s
 		panic("invalid pipe flags: must be readable, writable, or both")
 	}
 
+	// Refuse O_DIRECT after the open handshake, which releases a peer waiting
+	// for this end. Only pipe2(2) and fcntl(F_SETFL) can set O_DIRECT on a pipe.
+	if statusFlags&linux.O_DIRECT != 0 {
+		fd.vfsfd.DecRef(ctx)
+		return nil, linuxerr.EINVAL
+	}
 	return &fd.vfsfd, nil
 }
 
@@ -155,6 +162,8 @@ func (vp *VFSPipe) newFD(mnt *vfs.Mount, vfsd *vfs.Dentry, statusFlags uint32, l
 		DenyPWrite:        true,
 		UseDentryMetadata: true,
 		SpecialFile:       true,
+		// O_DIRECT selects packet mode. See pipe(7).
+		AllowDirectIO: true,
 	}); err != nil {
 		return nil, err
 	}
@@ -176,9 +185,8 @@ type VFSPipeFD struct {
 	pipe *Pipe
 
 	// initialWriters records the writer generation when a nonblocking FIFO
-	// reader opens without a writer. As with filp->f_pipe in Linux's
-	// fifo_open and pipe_poll, POLLHUP is suppressed while that generation
-	// is unchanged. Immutable after open.
+	// reader opens without a writer. POLLHUP is suppressed while that
+	// generation is unchanged. Immutable after open.
 	initialWriters int32
 
 	// lastAddr is the last hostarch.Addr at which a call to a
@@ -216,13 +224,14 @@ func (fd *VFSPipeFD) Release(context.Context) {
 
 // Readiness implements waiter.Waitable.Readiness.
 func (fd *VFSPipeFD) Readiness(mask waiter.EventMask) waiter.EventMask {
+	packet := fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0
 	switch {
 	case fd.vfsfd.IsReadable() && fd.vfsfd.IsWritable():
-		return fd.pipe.rwReadiness()
+		return fd.pipe.rwReadiness(packet)
 	case fd.vfsfd.IsReadable():
 		return fd.pipe.rReadiness(fd.initialWriters)
 	case fd.vfsfd.IsWritable():
-		return fd.pipe.wReadiness()
+		return fd.pipe.wReadiness(packet)
 	default:
 		panic("pipe FD is neither readable nor writable")
 	}
@@ -259,6 +268,9 @@ func (fd *VFSPipeFD) Read(ctx context.Context, dst usermem.IOSequence, _ vfs.Rea
 
 // Write implements vfs.FileDescriptionImpl.Write.
 func (fd *VFSPipeFD) Write(ctx context.Context, src usermem.IOSequence, _ vfs.WriteOptions) (int64, error) {
+	if fd.vfsfd.StatusFlags()&linux.O_DIRECT != 0 {
+		return fd.pipe.WritePackets(ctx, src)
+	}
 	return fd.pipe.Write(ctx, src)
 }
 
@@ -272,6 +284,16 @@ func (fd *VFSPipeFD) PipeSize() int64 {
 	fd.pipe.mu.Lock()
 	defer fd.pipe.mu.Unlock()
 	return fd.pipe.max
+}
+
+// CheckDirectIO rejects packet mode while the pipe layout is unknown.
+func (fd *VFSPipeFD) CheckDirectIO() error {
+	fd.pipe.mu.Lock()
+	defer fd.pipe.mu.Unlock()
+	if !fd.pipe.layoutKnown && fd.pipe.size > 0 {
+		return linuxerr.EINVAL
+	}
+	return nil
 }
 
 // SetPipeSize implements fcntl(F_SETPIPE_SZ).
@@ -322,6 +344,8 @@ func (fd *VFSPipeFD) SpliceToNonPipe(ctx context.Context, out *vfs.FileDescripti
 }
 
 // SpliceFromNonPipe performs a splice operation from a non-pipe file to fd.
+// The data goes into new buffers that later writes don't append to, as
+// Linux's splice_read implementations add it.
 func (fd *VFSPipeFD) SpliceFromNonPipe(ctx context.Context, in *vfs.FileDescription, off, count int64) (int64, error) {
 	dst := usermem.IOSequence{
 		IO:    fd,
@@ -374,7 +398,7 @@ func (fd *VFSPipeFD) CopyOut(ctx context.Context, addr hostarch.Addr, src []byte
 		log.Traceback("Non-sequential VFSPipeFD.CopyOut: lastAddr=%#x addr=%#x", fd.lastAddr, addr)
 		return 0, linuxerr.EINVAL
 	}
-	n, err := fd.pipe.writeLocked(int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := fd.pipe.writeUnmergeableLocked(int64(len(src)), func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.CopySeq(dsts, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(src)))
 	})
 	fd.lastAddr = addr + hostarch.Addr(n)
@@ -389,7 +413,7 @@ func (fd *VFSPipeFD) ZeroOut(ctx context.Context, addr hostarch.Addr, toZero int
 		log.Traceback("Non-sequential VFSPipeFD.ZeroOut: lastAddr=%#x addr=%#x", fd.lastAddr, addr)
 		return 0, linuxerr.EINVAL
 	}
-	n, err := fd.pipe.writeLocked(toZero, func(dsts safemem.BlockSeq) (uint64, error) {
+	n, err := fd.pipe.writeUnmergeableLocked(toZero, func(dsts safemem.BlockSeq) (uint64, error) {
 		return safemem.ZeroSeq(dsts)
 	})
 	fd.lastAddr = addr + hostarch.Addr(n)
@@ -435,7 +459,7 @@ func (fd *VFSPipeFD) CopyOutFrom(ctx context.Context, ars hostarch.AddrRangeSeq,
 			log.Traceback("Non-sequential VFSPipeFD.CopyOutFrom: lastAddr=%#x addr=%#x", fd.lastAddr, ar.Start)
 			return total, linuxerr.EINVAL
 		}
-		n, err := fd.pipe.writeLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
+		n, err := fd.pipe.writeUnmergeableLocked(int64(ar.Length()), func(dsts safemem.BlockSeq) (uint64, error) {
 			return src.ReadToBlocks(dsts)
 		})
 		fd.lastAddr = ar.Start + hostarch.Addr(n)
@@ -488,15 +512,31 @@ func spliceOrTee(ctx context.Context, dst, src *VFSPipeFD, count int64, removeFr
 
 	firstLocked, secondLocked := lockTwoPipes(dst.pipe, src.pipe)
 	srcs, srcErr := src.pipe.readableBlocksLocked(0, count)
-	n, err := dst.pipe.writeLocked(count, func(dsts safemem.BlockSeq) (uint64, error) {
-		// Report source errors only after writeLocked has checked the destination.
+	if err := src.pipe.ensureExactBuffersLocked(); err != nil {
+		secondLocked.mu.NestedUnlock(pipeLockPipe)
+		firstLocked.mu.Unlock()
+		return 0, err
+	}
+	if err := dst.pipe.ensureExactBuffersLocked(); err != nil {
+		secondLocked.mu.NestedUnlock(pipeLockPipe)
+		firstLocked.mu.Unlock()
+		return 0, err
+	}
+	layout := src.pipe.layoutLocked()
+	n, err := dst.pipe.writeSplicedLocked(count, layout, func(dsts safemem.BlockSeq) (uint64, error) {
+		// Report source errors only after writeSplicedLocked has checked
+		// the destination.
 		if srcErr != nil {
 			return 0, srcErr
 		}
 		return safemem.CopySeq(dsts, srcs)
 	})
 	if n > 0 && removeFromSrc {
+		dst.pipe.finishSpliceLocked(n, layout)
 		src.pipe.consumeLocked(n)
+	}
+	if n > 0 && !removeFromSrc {
+		dst.pipe.finishTeeLocked(n, layout)
 	}
 	secondLocked.mu.NestedUnlock(pipeLockPipe)
 	firstLocked.mu.Unlock()

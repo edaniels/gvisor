@@ -322,6 +322,13 @@ func (fd *FileDescription) SetStatusFlags(ctx context.Context, creds *auth.Crede
 	if flags&linux.O_DIRECT != 0 && !fd.opts.AllowDirectIO {
 		return linuxerr.EINVAL
 	}
+	if flags&linux.O_DIRECT != 0 && oldFlags&linux.O_DIRECT == 0 {
+		if checker, ok := fd.impl.(interface{ CheckDirectIO() error }); ok {
+			if err := checker.CheckDirectIO(); err != nil {
+				return err
+			}
+		}
+	}
 	// TODO(gvisor.dev/issue/1035): FileDescriptionImpl.SetOAsync()?
 	const settableFlags = linux.O_APPEND | linux.O_ASYNC | linux.O_DIRECT | linux.O_NOATIME | linux.O_NONBLOCK
 	fd.flagsMu.Lock()

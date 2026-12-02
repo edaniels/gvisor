@@ -21,4 +21,15 @@ func (p *Pipe) afterLoad(context.Context) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.rebuildBufferViews()
+	if p.size == 0 {
+		p.layoutKnown = true
+		return
+	}
+	if !p.layoutKnown {
+		p.segs = nil
+		p.segsHead = 0
+		p.streamWrites = nil
+		p.packets = 0
+		p.exactBuffers = false
+	}
 }
