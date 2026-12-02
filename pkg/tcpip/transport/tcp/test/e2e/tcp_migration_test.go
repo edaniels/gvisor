@@ -47,6 +47,7 @@ func TestTCPMigration(t *testing.T) {
 		wantOriginalState    tcp.EndpointState
 		wantRestoredState    tcp.EndpointState
 		expectRestored       bool
+		wantErrorAfterSave   bool
 	}{
 		{
 			name:                 "MigrationAllowed_RemoveConf_RouteExists",
@@ -65,6 +66,7 @@ func TestTCPMigration(t *testing.T) {
 			wantOriginalState:    tcp.StateError,
 			wantRestoredState:    tcp.StateError,
 			expectRestored:       true,
+			wantErrorAfterSave:   true,
 		},
 		{
 			name:                 "MigrationAllowed_RemoveConf_NoRoute",
@@ -93,6 +95,11 @@ func TestTCPMigration(t *testing.T) {
 				t.Fatalf("Unexpected endpoint state: want %v, got %v", want, got)
 			}
 
+			if tc.wantErrorAfterSave {
+				c.EP.SocketOptions().SetIPv4RecvError(true)
+				c.EP.SocketOptions().QueueLocalErr(&tcpip.ErrHostUnreachable{}, header.IPv4ProtocolNumber, 0, tcpip.FullAddress{Addr: testcontext.TestAddr, Port: testcontext.TestPort}, nil)
+			}
+
 			// Save the stack.
 			var buf bytes.Buffer
 			saveStats, err := state.Save(context.Background(), &buf, c.Stack())
@@ -103,6 +110,11 @@ func TestTCPMigration(t *testing.T) {
 
 			if got, want := tcp.EndpointState(c.EP.State()), tc.wantOriginalState; got != want {
 				t.Fatalf("Unexpected original endpoint state after save: want %v, got %v", want, got)
+			}
+			if tc.wantErrorAfterSave {
+				if sockErr := c.EP.SocketOptions().DequeueErr(); sockErr == nil {
+					t.Fatal("DequeueErr after save = nil, want the queued error")
+				}
 			}
 
 			// Restore the stack.

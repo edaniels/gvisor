@@ -45,7 +45,7 @@ func (e *endpoint) Restore(s *stack.Stack) {
 
 	if err := e.net.Resume(s); err != nil {
 		log.Warningf("Closing the UDP endpoint as it cannot be restored, err: %v", err)
-		e.closeLocked()
+		e.closeTransportLocked()
 		return
 	}
 

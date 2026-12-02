@@ -10698,6 +10698,135 @@ func TestCloseWithPendingDataCwndFull(t *testing.T) {
 	)
 }
 
+// TestQueuedErrorsAreReleasedOnClose checks that a TCP endpoint releases the
+// payloads of the errors on its error queue when it closes or aborts. The leak
+// check in TestMain fails the package when one is not released.
+func TestQueuedErrorsAreReleasedOnClose(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		discard func(ep tcpip.Endpoint)
+	}{
+		{name: "close", discard: func(ep tcpip.Endpoint) { ep.Close() }},
+		{name: "abort", discard: func(ep tcpip.Endpoint) { ep.Abort() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+			c.EP.SocketOptions().SetIPv4RecvError(true)
+
+			// The ICMP error queues with the quoted segment as its payload.
+			sendHostUnreachable(c)
+			if sockErr := c.EP.SocketOptions().PeekErr(); sockErr == nil {
+				t.Fatal("PeekErr() = nil, want the queued ICMP error")
+			}
+
+			tc.discard(c.EP)
+			if sockErr := c.EP.SocketOptions().PeekErr(); sockErr != nil {
+				t.Errorf("PeekErr() after %s = %+v, want nil", tc.name, sockErr)
+			}
+		})
+	}
+}
+
+// TestErrorsAfterCloseAreDropped checks that a closed endpoint that still
+// receives ICMP errors in FIN-WAIT-1 does not queue them, as nothing can read
+// or release its error queue after Close.
+func TestErrorsAfterCloseAreDropped(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+
+	c.EP.Close()
+	if got, want := tcp.EndpointState(c.EP.State()), tcp.StateFinWait1; got != want {
+		t.Fatalf("state after Close = %s, want %s", got, want)
+	}
+	sendHostUnreachable(c)
+	if sockErr := c.EP.SocketOptions().PeekErr(); sockErr != nil {
+		t.Errorf("PeekErr() after Close = %+v, want nil", sockErr)
+	}
+}
+
+// sendHostUnreachable sends c's endpoint an ICMP host unreachable that quotes
+// one of the connection's segments. The ICMP error stands in for any error
+// queue entry, since gVisor queues ICMP errors on established TCP sockets
+// where Linux queues only timestamps and zerocopy notices there.
+func sendHostUnreachable(c *context.Context) {
+	quoted := c.BuildSegmentWithAddrs(nil, &context.Headers{
+		SrcPort: c.Port,
+		DstPort: context.TestPort,
+		Flags:   header.TCPFlagAck,
+	}, context.StackAddr, context.TestAddr)
+	defer quoted.Release()
+	quote := buffer.NewViewWithData(quoted.Flatten())
+	defer quote.Release()
+	c.SendICMPPacket(header.ICMPv4DstUnreachable, header.ICMPv4HostUnreachable, nil, quote, e2e.DefaultMTU)
+}
+
+// TestQueuedErrorsShareTheReceiveBuffer checks that received data waiting to
+// be read leaves no room in the receive buffer for an error, as Linux charges
+// both to sk_rmem_alloc, and that reading the data makes room again.
+func TestQueuedErrorsShareTheReceiveBuffer(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, 4096 /* epRcvBuf */)
+	c.EP.SocketOptions().SetIPv4RecvError(true)
+
+	// Send more small segments than the receive buffer holds. The endpoint
+	// drops those beyond its window.
+	data := make([]byte, 100)
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	for i := 0; i < 100; i++ {
+		c.SendPacket(data, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			Flags:   header.TCPFlagAck,
+			SeqNum:  iss.Add(seqnum.Size(i * len(data))),
+			AckNum:  c.IRS.Add(1),
+			RcvWnd:  30000,
+		})
+	}
+	// Wait until the endpoint has taken in every segment it accepts.
+	queued, stable := -1, 0
+	for deadline := time.Now().Add(5 * time.Second); stable < 5 && time.Now().Before(deadline); {
+		for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+			v.Release()
+		}
+		n, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption)
+		if err != nil {
+			t.Fatalf("GetSockOptInt(ReceiveQueueSizeOption) = %s", err)
+		}
+		if n > 0 && n == queued {
+			stable++
+		} else {
+			queued, stable = n, 0
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if stable < 5 {
+		t.Fatalf("the receive queue did not settle, last held %d bytes", queued)
+	}
+	sendHostUnreachable(c)
+	if sockErr := c.EP.SocketOptions().PeekErr(); sockErr != nil {
+		t.Errorf("PeekErr() with %d unread bytes = %+v, want nil", queued, sockErr)
+	}
+
+	for i := 0; i < 1000; i++ {
+		_, err := c.EP.Read(io.Discard, tcpip.ReadOptions{})
+		if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("c.EP.Read(...) = %s, want nil or %s", err, &tcpip.ErrWouldBlock{})
+		}
+	}
+	sendHostUnreachable(c)
+	if sockErr := c.EP.SocketOptions().PeekErr(); sockErr == nil {
+		t.Error("PeekErr() with an empty receive buffer = nil, want the queued ICMP error")
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()

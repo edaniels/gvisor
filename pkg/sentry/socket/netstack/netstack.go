@@ -3275,10 +3275,17 @@ func (s *sock) dequeueErr() *tcpip.SockError {
 	}
 
 	// Update socket error to reflect ICMP errors in queue.
-	if nextErr := so.PeekErr(); nextErr != nil && nextErr.Cause.Origin().IsICMPErr() {
+	nextErr := so.PeekErr()
+	if nextErr != nil && nextErr.Cause.Origin().IsICMPErr() {
 		so.SetLastError(nextErr.Err)
 	} else if err.Cause.Origin().IsICMPErr() {
 		so.SetLastError(nil)
+	}
+	// Notify EventErr while the queue holds another error, as
+	// sock_dequeue_err_skb() calls sk_error_report(), so that an
+	// edge-triggered epoll reports the error that remains.
+	if nextErr != nil {
+		s.Queue.Notify(waiter.EventErr)
 	}
 	return err
 }

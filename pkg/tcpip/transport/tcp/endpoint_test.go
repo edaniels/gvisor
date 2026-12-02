@@ -15,12 +15,133 @@
 package tcp
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/faketime"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
+	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
+
+// TestCloseReleasesErrorsAfterRestoreClosedTheEndpoint checks that a connected
+// endpoint that restore closed for want of a route keeps its queued error
+// readable, and that Close then releases the error. The leak check in TestMain
+// also fails the package when its payload is not released.
+func TestCloseReleasesErrorsAfterRestoreClosedTheEndpoint(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	link := channel.New(16, 1500, "")
+	s := stack.New(stack.Options{
+		// The manual clock never advances, which keeps retransmissions out
+		// of the handshake.
+		Clock:              faketime.NewManualClock(),
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{NewProtocol},
+	})
+	t.Cleanup(func() {
+		s.Destroy()
+		link.Close()
+	})
+	const (
+		nicID      tcpip.NICID = 1
+		remotePort uint16      = 8080
+	)
+	local := tcpip.AddrFrom4([4]byte{192, 0, 2, 1})
+	remote := tcpip.AddrFrom4([4]byte{192, 0, 2, 2})
+	if err := s.CreateNIC(nicID, link); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: local, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+
+	var wq waiter.Queue
+	newEP, err := s.NewEndpoint(ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	ep := newEP.(*Endpoint)
+	entry, writable := waiter.NewChannelEntry(waiter.WritableEvents)
+	wq.EventRegister(&entry)
+	defer wq.EventUnregister(&entry)
+
+	// Answer the endpoint's SYN with a SYN-ACK from the peer.
+	if err := ep.Connect(tcpip.FullAddress{Addr: remote, Port: remotePort}); err != nil {
+		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+			t.Fatalf("Connect = %v, want %v", err, &tcpip.ErrConnectStarted{})
+		}
+	}
+	syn := link.ReadContext(ctx)
+	if syn == nil {
+		t.Fatalf("no SYN: %v", ctx.Err())
+	}
+	synTCP := header.TCP(syn.TransportHeader().Slice())
+	localPort, iss := synTCP.SourcePort(), synTCP.SequenceNumber()
+	syn.DecRef()
+	b := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
+	ip := header.IPv4(b)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(b)),
+		TTL:         64,
+		Protocol:    uint8(ProtocolNumber),
+		SrcAddr:     remote,
+		DstAddr:     local,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	synAck := header.TCP(b[header.IPv4MinimumSize:])
+	synAck.Encode(&header.TCPFields{
+		SrcPort:    remotePort,
+		DstPort:    localPort,
+		SeqNum:     100,
+		AckNum:     iss + 1,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagSyn | header.TCPFlagAck,
+		WindowSize: 65535,
+	})
+	pseudo := header.PseudoHeaderChecksum(ProtocolNumber, remote, local, header.TCPMinimumSize)
+	synAck.SetChecksum(^synAck.CalculateChecksum(pseudo))
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(b)})
+	link.InjectInbound(ipv4.ProtocolNumber, pkt)
+	pkt.DecRef()
+	for ep.EndpointState() != StateEstablished {
+		select {
+		case <-writable:
+		case <-ctx.Done():
+			t.Fatalf("endpoint state = %s, want %s", ep.EndpointState(), StateEstablished)
+		}
+	}
+
+	ep.SocketOptions().SetIPv4RecvError(true)
+	payload := buffer.NewViewWithData([]byte("quoted segment"))
+	if !ep.SocketOptions().QueueLocalErr(&tcpip.ErrHostUnreachable{}, ipv4.ProtocolNumber, 0, tcpip.FullAddress{Addr: remote, Port: remotePort}, payload) {
+		t.Fatal("QueueLocalErr = false, want true")
+	}
+
+	// Close the endpoint as restore does when the connection has no route.
+	ep.origEndpointState = uint32(ep.EndpointState())
+	connectedLoading.Add(1)
+	ep.closeEndpointAtRestore()
+	if ep.SocketOptions().PeekErr() == nil {
+		t.Fatal("PeekErr after the restore close = nil, want the queued error")
+	}
+
+	ep.Close()
+	if sockErr := ep.SocketOptions().PeekErr(); sockErr != nil {
+		t.Errorf("PeekErr after Close = %+v, want nil", sockErr)
+	}
+}
 
 func TestSendBufferStateSnapshot(t *testing.T) {
 	var ep Endpoint

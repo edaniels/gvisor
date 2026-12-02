@@ -192,11 +192,22 @@ func (e *endpoint) Close() {
 	e.closeLocked()
 }
 
-// closeLocked closes the endpoint while retaining e.mu for the caller.
+// closeLocked closes the endpoint and its error queue while retaining e.mu
+// for the caller.
 //
 // +checklocks:e.mu
 // +checklocksexclude:e.rcvMu
 func (e *endpoint) closeLocked() {
+	e.closeTransportLocked()
+	e.ops.CloseErrQueue()
+}
+
+// closeTransportLocked closes the endpoint while retaining e.mu for the caller
+// and keeping its error queue readable until Close or Abort.
+//
+// +checklocks:e.mu
+// +checklocksexclude:e.rcvMu
+func (e *endpoint) closeTransportLocked() {
 	switch state := e.net.State(); state {
 	case transport.DatagramEndpointStateInitial:
 	case transport.DatagramEndpointStateClosed:
@@ -467,14 +478,14 @@ func (e *endpoint) prepareForWrite(p tcpip.Payloader, opts tcpip.WriteOptions) (
 		// errors aren't report to the error queue at all.
 		if ctx.PacketInfo().NetProto == header.IPv6ProtocolNumber {
 			so := e.SocketOptions()
-			if so.GetIPv6RecvError() {
-				so.QueueLocalErr(
-					&tcpip.ErrMessageTooLong{},
-					e.net.NetProto(),
-					uint32(p.Len()),
-					dst,
-					nil,
-				)
+			if so.GetIPv6RecvError() && so.QueueLocalErr(
+				&tcpip.ErrMessageTooLong{},
+				e.net.NetProto(),
+				uint32(p.Len()),
+				dst,
+				nil,
+			) {
+				e.waiterQueue.Notify(waiter.EventErr)
 			}
 		}
 		ctx.Release()
@@ -598,6 +609,15 @@ var _ tcpip.SocketOptionsHandler = (*endpoint)(nil)
 // HasNIC implements tcpip.SocketOptionsHandler.
 func (e *endpoint) HasNIC(id int32) bool {
 	return e.stack.HasNIC(tcpip.NICID(id))
+}
+
+// ReceiveBufferUsed implements tcpip.SocketOptionsHandler.
+//
+// +checklocksexclude:e.rcvMu
+func (e *endpoint) ReceiveBufferUsed() int64 {
+	e.rcvMu.Lock()
+	defer e.rcvMu.Unlock()
+	return int64(e.rcvBufSize)
 }
 
 // SetSockOpt implements tcpip.Endpoint.
@@ -971,7 +991,9 @@ func (e *endpoint) Readiness(mask waiter.EventMask) waiter.EventMask {
 	e.lastErrorMu.Lock()
 	hasError := e.lastError != nil
 	e.lastErrorMu.Unlock()
-	if hasError {
+	// A queued error also reports EventErr, as datagram_poll() reports
+	// EPOLLERR for a non-empty error queue.
+	if hasError || e.ops.ErrQueueSize() > 0 {
 		result |= waiter.EventErr
 	}
 	return result
@@ -1019,8 +1041,9 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	}
 
 	rcvBufSize := e.ops.GetReceiveBufferSize()
-	// Drop the packet if our buffer is currently full.
-	if e.frozen || e.rcvBufSize >= int(rcvBufSize) {
+	// Drop the packet if our buffer is currently full. Queued errors share
+	// the buffer, as in Linux.
+	if e.frozen || int64(e.rcvBufSize)+e.ops.ErrQueueSize() >= rcvBufSize {
 		e.rcvMu.Unlock()
 		e.stack.Stats().UDP.ReceiveBufferErrors.Increment()
 		e.stats.ReceiveErrors.ReceiveBufferOverflow.Increment()

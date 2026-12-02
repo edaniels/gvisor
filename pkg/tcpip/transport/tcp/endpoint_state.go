@@ -60,7 +60,7 @@ func (e *Endpoint) beforeSave() {
 					logDisconnect()
 					e.resetConnectionLocked(&tcpip.ErrConnectionAborted{})
 					e.mu.Unlock()
-					e.Close()
+					e.closeTransport()
 					e.mu.Lock()
 				}
 			} else {
@@ -260,7 +260,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 			log.Warningf("TCP endpoint connect failed for connected endpoint with ID: %+v err: %v", id, err)
 			e.mu.Unlock()
-			e.Close()
+			e.closeTransport()
 			connectedLoading.Done()
 			return
 		}
@@ -314,7 +314,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			err := e.Connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.RemotePort})
 			if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 				log.Warningf("TCP endpoint connect failed for connecting endpoint with ID: %+v err: %v", id, err)
-				e.Close()
+				e.closeTransport()
 			}
 			connectingLoading.Done()
 			tcpip.AsyncLoading.Done()
@@ -334,7 +334,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			if err != nil {
 				e.mu.Unlock()
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)
-				e.Close()
+				e.closeTransport()
 				connectingLoading.Done()
 				tcpip.AsyncLoading.Done()
 				return

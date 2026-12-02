@@ -34,6 +34,7 @@
 #include <linux/errqueue.h>
 #include <linux/filter.h>
 #include <netinet/ip.h>
+#include <sys/epoll.h>
 #endif  // __linux__
 #include <netinet/in.h>
 #include <poll.h>
@@ -56,6 +57,7 @@
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/posix_error.h"
+#include "test/util/save_util.h"
 #include "test/util/socket_util.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -2087,6 +2089,368 @@ TEST_P(UdpSocketTest, SetPMTUD) {
       setsockopt(bind_.get(), SOL_IP, IP_MTU_DISCOVER, &invalid, length),
       SyscallFails());
 }
+
+#ifdef __linux__
+// Reads the next error on fd's error queue without blocking. Returns EAGAIN or
+// EWOULDBLOCK when the queue is empty.
+PosixError DequeueError(int fd) {
+  char data[1];
+  struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+  char control[CMSG_SPACE(sizeof(sock_extended_err) +
+                          sizeof(struct sockaddr_in6))];
+  struct msghdr msg = {};
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = control;
+  msg.msg_controllen = sizeof(control);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(recvmsg)(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT));
+  return NoError();
+}
+
+// Returns whether err is the error of a non-blocking read with nothing to read.
+bool IsWouldBlock(const PosixError& err) {
+  return err.errno_value() == EAGAIN || err.errno_value() == EWOULDBLOCK;
+}
+
+// Reads every error queued on fd and returns how many there were. Returns any
+// error other than EAGAIN or EWOULDBLOCK that a read fails with.
+PosixErrorOr<int> ReadErrors(int fd) {
+  for (int n = 0;; n++) {
+    const PosixError err = DequeueError(fd);
+    if (IsWouldBlock(err)) {
+      return n;
+    }
+    RETURN_IF_ERRNO(err);
+  }
+}
+
+// Sets IP_RECVERR or IPV6_RECVERR, as fits family, on fd.
+PosixError SetRecvErr(int fd, int family) {
+  int one = 1;
+  RETURN_ERROR_IF_SYSCALL_FAIL(setsockopt(
+      fd, family == AF_INET ? SOL_IP : SOL_IPV6,
+      family == AF_INET ? IP_RECVERR : IPV6_RECVERR, &one, sizeof(one)));
+  return NoError();
+}
+
+// SmallReceiveBufferPair is an AF_INET6 UDP socket with a 4096-byte SO_RCVBUF
+// and IPV6_RECVERR set, and a peer. The two are connected to each other over
+// loopback. The error queue tests use IPv6, whose oversized writes queue an
+// EMSGSIZE error.
+struct SmallReceiveBufferPair {
+  FileDescriptor sock;
+  FileDescriptor peer;
+};
+
+// Returns a new SmallReceiveBufferPair.
+PosixErrorOr<SmallReceiveBufferPair> NewSmallReceiveBufferPair() {
+  SmallReceiveBufferPair p;
+  ASSIGN_OR_RETURN_ERRNO(p.sock, Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+  ASSIGN_OR_RETURN_ERRNO(p.peer, Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+  struct sockaddr_in6 sock_addr = {};
+  sock_addr.sin6_family = AF_INET6;
+  sock_addr.sin6_addr = in6addr_loopback;
+  struct sockaddr_in6 peer_addr = sock_addr;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(p.sock.get(), AsSockAddr(&sock_addr), sizeof(sock_addr)));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(p.peer.get(), AsSockAddr(&peer_addr), sizeof(peer_addr)));
+  socklen_t len = sizeof(sock_addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(p.sock.get(), AsSockAddr(&sock_addr), &len));
+  len = sizeof(peer_addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(p.peer.get(), AsSockAddr(&peer_addr), &len));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(p.sock.get(), AsSockAddr(&peer_addr), sizeof(peer_addr)));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(p.peer.get(), AsSockAddr(&sock_addr), sizeof(sock_addr)));
+  int rcvbuf = 4096;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(p.sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)));
+  RETURN_IF_ERRNO(SetRecvErr(p.sock.get(), AF_INET6));
+  return p;
+}
+
+// Makes count writes on p.sock too large for one IPv6 packet. Each queues an
+// EMSGSIZE error while the receive buffer has room.
+PosixError QueueOversizedWriteErrors(const SmallReceiveBufferPair& p,
+                                     int count) {
+  std::vector<char> data(65536);
+  for (int i = 0; i < count; i++) {
+    const ssize_t n = send(p.sock.get(), data.data(), data.size(), 0);
+    if (n >= 0) {
+      return PosixError(EINVAL, "oversized write succeeded");
+    }
+    if (errno != EMSGSIZE) {
+      return PosixError(errno, "oversized write did not fail with EMSGSIZE");
+    }
+  }
+  return NoError();
+}
+
+// Sends count datagrams of len bytes from p.peer to p.sock.
+PosixError SendDatagrams(const SmallReceiveBufferPair& p, int count,
+                         size_t len) {
+  std::vector<char> data(len);
+  for (int i = 0; i < count; i++) {
+    RETURN_ERROR_IF_SYSCALL_FAIL(send(p.peer.get(), data.data(), len, 0));
+  }
+  return NoError();
+}
+
+// Reads every datagram waiting on fd and returns how many there were. Returns
+// any error other than EAGAIN or EWOULDBLOCK that a read fails with.
+PosixErrorOr<int> ReadDatagrams(int fd) {
+  char buf[1];
+  for (int n = 0;; n++) {
+    if (RetryEINTR(recv)(fd, buf, sizeof(buf), MSG_DONTWAIT) >= 0) {
+      continue;
+    }
+    const PosixError err(errno, "recv");
+    if (IsWouldBlock(err)) {
+      return n;
+    }
+    return err;
+  }
+}
+
+// The error queue takes errors only while they fit in the receive buffer, as
+// sock_queue_err_skb() drops an error that would reach SO_RCVBUF, and has room
+// again once they are read.
+TEST(UdpErrorQueueTest, StopsAtTheReceiveBuffer) {
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  constexpr int kWrites = 1000;
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, kWrites));
+  const int queued = ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(p.sock.get()));
+  EXPECT_GT(queued, 0);
+  EXPECT_LT(queued, kWrites);
+
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, 1));
+  EXPECT_NO_ERRNO(DequeueError(p.sock.get()));
+}
+
+// Received datagrams and queued errors share the receive buffer, as Linux
+// charges both to sk_rmem_alloc. Waiting datagrams leave room for fewer
+// errors than an empty receive queue.
+TEST(UdpErrorQueueTest, QueuedDatagramsLeaveLessRoomForErrors) {
+  SmallReceiveBufferPair empty =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(empty, 1000));
+  const int fit_beside_no_datagrams =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(empty.sock.get()));
+
+  SmallReceiveBufferPair full =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(SendDatagrams(full, 100, 1000));
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(full, 1000));
+  EXPECT_THAT(ReadErrors(full.sock.get()),
+              IsPosixErrorOkAndHolds(::testing::Lt(fit_beside_no_datagrams)));
+}
+
+// Received datagrams and queued errors share the receive buffer, as Linux
+// charges both to sk_rmem_alloc. Queued errors leave room for fewer datagrams
+// than an empty error queue.
+TEST(UdpErrorQueueTest, QueuedErrorsLeaveLessRoomForDatagrams) {
+  SmallReceiveBufferPair empty =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(SendDatagrams(empty, 100, 10));
+  const int fit_beside_no_errors =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadDatagrams(empty.sock.get()));
+
+  SmallReceiveBufferPair full =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(full, 1000));
+  ASSERT_NO_ERRNO(SendDatagrams(full, 100, 10));
+  EXPECT_THAT(ReadDatagrams(full.sock.get()),
+              IsPosixErrorOkAndHolds(::testing::Lt(fit_beside_no_errors)));
+}
+
+// Returns an AF_INET UDP socket with a 4096-byte SO_RCVBUF and IP_RECVERR set,
+// connected to a loopback port that no socket is bound to, so that each
+// datagram it sends draws an ICMP port unreachable error.
+PosixErrorOr<FileDescriptor> NewSmallReceiveBufferSocketToUnboundPort() {
+  FileDescriptor sock;
+  ASSIGN_OR_RETURN_ERRNO(sock, Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  FileDescriptor unbound;
+  ASSIGN_OR_RETURN_ERRNO(unbound, Socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      bind(unbound.get(), AsSockAddr(&addr), sizeof(addr)));
+  socklen_t len = sizeof(addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(unbound.get(), AsSockAddr(&addr), &len));
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      connect(sock.get(), AsSockAddr(&addr), sizeof(addr)));
+  struct sockaddr_in sock_addr = {};
+  socklen_t sock_addr_len = sizeof(sock_addr);
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      getsockname(sock.get(), AsSockAddr(&sock_addr), &sock_addr_len));
+  if (sock_addr.sin_port == addr.sin_port) {
+    return PosixError(EINVAL, "sender and destination ports match");
+  }
+  unbound.reset();
+  int rcvbuf = 4096;
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      setsockopt(sock.get(), SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf)));
+  RETURN_IF_ERRNO(SetRecvErr(sock.get(), AF_INET));
+  return sock;
+}
+
+// Sends count datagrams of len bytes on fd, which is connected to an unbound
+// port, and waits after each until its ICMP error sets SO_ERROR, which reading
+// SO_ERROR clears. Returns ETIMEDOUT when an error takes over 10 seconds.
+PosixError SendDrawingIcmpErrors(int fd, int count, size_t len) {
+  std::vector<char> data(len);
+  for (int i = 0; i < count; i++) {
+    RETURN_ERROR_IF_SYSCALL_FAIL(send(fd, data.data(), data.size(), 0));
+    const absl::Time deadline = absl::Now() + absl::Seconds(10);
+    for (;;) {
+      int err = 0;
+      socklen_t optlen = sizeof(err);
+      RETURN_ERROR_IF_SYSCALL_FAIL(
+          getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &optlen));
+      if (err == ECONNREFUSED) {
+        break;
+      }
+      if (err != 0) {
+        return PosixError(err, "SO_ERROR");
+      }
+      if (absl::Now() > deadline) {
+        return PosixError(ETIMEDOUT, "no ICMP error");
+      }
+      absl::SleepFor(absl::Milliseconds(1));
+    }
+  }
+  return NoError();
+}
+
+// An ICMP error charges the receive buffer for the datagram it quotes, as
+// Linux charges the truesize of the ICMP packet, so fewer errors that quote
+// large datagrams fit than local errors, which quote nothing.
+TEST(UdpErrorQueueTest, QuotedDatagramsLeaveRoomForFewerErrors) {
+  SmallReceiveBufferPair local =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(local, 1000));
+  const int local_errors =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(local.sock.get()));
+
+  const FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferSocketToUnboundPort());
+  // Each error quotes as much of its 1000-byte datagram as fits in a 576-byte
+  // ICMP packet. Twice as many errors are drawn as local errors fit.
+  ASSERT_NO_ERRNO(SendDrawingIcmpErrors(sock.get(), 2 * local_errors, 1000));
+  const int icmp_errors = ASSERT_NO_ERRNO_AND_VALUE(ReadErrors(sock.get()));
+  EXPECT_GT(icmp_errors, 0);
+  EXPECT_LT(icmp_errors, local_errors);
+}
+
+// poll reports POLLERR while the error queue holds an error, as
+// datagram_poll() does.
+TEST(UdpErrorQueueTest, QueuedErrorRaisesPollErr) {
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  struct Case {
+    const char* name;
+    int queue_writes;
+    bool read_errors;
+    bool want_pollerr;
+  };
+  const Case cases[] = {
+      {"empty queue", 0, false, false},
+      {"queued error", 1, false, true},
+      {"error read", 0, true, false},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, c.queue_writes));
+    if (c.read_errors) {
+      ASSERT_THAT(ReadErrors(p.sock.get()), IsPosixErrorOkAndHolds(1));
+    }
+    struct pollfd pfd = {.fd = p.sock.get(), .events = POLLIN | POLLOUT};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+    EXPECT_EQ((pfd.revents & POLLERR) != 0, c.want_pollerr)
+        << "revents " << pfd.revents;
+  }
+}
+
+// Turning IPV6_RECVERR off empties the error queue and frees the receive
+// buffer that its errors held, as Linux purges sk_error_queue then. poll stops
+// reporting POLLERR, and datagrams have the whole receive buffer again.
+TEST(UdpErrorQueueTest, RecvErrOffFreesTheReceiveBuffer) {
+  SmallReceiveBufferPair empty =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(SendDatagrams(empty, 100, 10));
+  const int fit_beside_no_errors =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadDatagrams(empty.sock.get()));
+
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, 1000));
+  int zero = 0;
+  ASSERT_THAT(
+      setsockopt(p.sock.get(), SOL_IPV6, IPV6_RECVERR, &zero, sizeof(zero)),
+      SyscallSucceeds());
+  struct pollfd pfd = {.fd = p.sock.get(), .events = POLLIN | POLLOUT};
+  ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(pfd.revents & POLLERR, 0) << "revents " << pfd.revents;
+  ASSERT_NO_ERRNO(SendDatagrams(p, 100, 10));
+  EXPECT_THAT(ReadDatagrams(p.sock.get()),
+              IsPosixErrorOkAndHolds(fit_beside_no_errors));
+}
+
+// An edge-triggered epoll reports EPOLLERR again when another error is queued
+// behind an unread error, and when a read leaves another error queued. Each
+// wait consumes the preceding notification, so each expected event needs a new
+// edge.
+TEST(UdpErrorQueueTest, ErrorQueueChangesRaiseEdgeTriggeredEpollErr) {
+  // hostinet passes the host socket's events to epoll asynchronously, so an
+  // edge-triggered epoll can report an event in a later wait than Linux does.
+  SKIP_IF(IsRunningWithHostinet());
+  // Restore marks every epoll interest ready, so an edge-triggered epoll
+  // reports a queued error again after a save.
+  const DisableSave ds;
+  SmallReceiveBufferPair p =
+      ASSERT_NO_ERRNO_AND_VALUE(NewSmallReceiveBufferPair());
+  const int epfd = epoll_create1(EPOLL_CLOEXEC);
+  ASSERT_THAT(epfd, SyscallSucceeds());
+  const FileDescriptor epoll_fd(epfd);
+  struct epoll_event event = {.events = EPOLLIN | EPOLLET};
+  ASSERT_THAT(epoll_ctl(epoll_fd.get(), EPOLL_CTL_ADD, p.sock.get(), &event),
+              SyscallSucceeds());
+
+  struct Step {
+    const char* name;
+    int queue_writes;
+    int read_errors;
+    bool want_epollerr;
+  };
+  const Step steps[] = {
+      {"first error queued", 1, 0, true},
+      {"second error queued while the first remains", 1, 0, true},
+      {"no event since the last wait", 0, 0, false},
+      {"one of two errors read", 0, 1, true},
+      {"no event since the read", 0, 0, false},
+      {"last error read", 0, 1, false},
+  };
+  for (const Step& s : steps) {
+    SCOPED_TRACE(s.name);
+    ASSERT_NO_ERRNO(QueueOversizedWriteErrors(p, s.queue_writes));
+    for (int i = 0; i < s.read_errors; i++) {
+      ASSERT_NO_ERRNO(DequeueError(p.sock.get()));
+    }
+    struct epoll_event got = {};
+    const int n = RetryEINTR(epoll_wait)(epoll_fd.get(), &got, 1, 0);
+    ASSERT_THAT(n, SyscallSucceeds());
+    EXPECT_EQ(n == 1 && (got.events & EPOLLERR) != 0, s.want_epollerr)
+        << n << " events " << got.events;
+  }
+}
+#endif  // __linux__
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, UdpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));

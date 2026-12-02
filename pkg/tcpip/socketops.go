@@ -70,6 +70,10 @@ type SocketOptionsHandler interface {
 	// GetAcceptConn returns true if the socket is a TCP socket and is in
 	// listening state.
 	GetAcceptConn() bool
+
+	// ReceiveBufferUsed returns what the received data that the endpoint
+	// holds charges to the receive buffer, which queued errors share.
+	ReceiveBufferUsed() int64
 }
 
 // DefaultSocketOptionsHandler is an embeddable type that implements no-op
@@ -125,6 +129,12 @@ func (*DefaultSocketOptionsHandler) OnSetReceiveBufferSize(v, oldSz int64) (newS
 // GetAcceptConn implements SocketOptionsHandler.GetAcceptConn.
 func (*DefaultSocketOptionsHandler) GetAcceptConn() bool {
 	return false
+}
+
+// ReceiveBufferUsed implements SocketOptionsHandler.ReceiveBufferUsed. It
+// returns 0, so that queued errors have the receive buffer to themselves.
+func (*DefaultSocketOptionsHandler) ReceiveBufferUsed() int64 {
+	return 0
 }
 
 // StackHandler holds methods to access the stack options. These must be
@@ -244,6 +254,17 @@ type SocketOptions struct {
 	//
 	// +checklocks:errQueueMu
 	errQueue sockErrorList
+
+	// errQueueSize is the sum of sockErrorSize over the errors in errQueue.
+	// It changes only with errQueueMu held, and the receive path reads it
+	// without the lock.
+	errQueueSize atomicbitops.Int64
+
+	// errQueueClosed is true once CloseErrQueue has run. QueueErr then
+	// releases each error instead of queueing it.
+	//
+	// +checklocks:errQueueMu
+	errQueueClosed bool
 
 	// bindToDevice determines the device to which the socket is bound.
 	//
@@ -683,13 +704,66 @@ type SockError struct {
 	NetProto NetworkProtocolNumber
 }
 
-// pruneErrQueue resets the queue.
+// sockErrorOverhead is what each queued error charges to the receive buffer
+// besides its payload. It is the truesize of the socket buffer that holds a
+// local error in Linux 6.6, 6.8 and 7.0 on x86-64. Linux 6.1 charges 768 bytes
+// and 6.12 charges 896. An ICMP error charges its quoted payload on top, where
+// Linux charges the truesize of the received ICMP packet, which depends on the
+// device and rounds up in steps. A small quote can therefore cost more here
+// than over Linux loopback.
+const sockErrorOverhead = 960
+
+// sockErrorSize returns what err charges to the receive buffer while it is
+// queued.
+func sockErrorSize(err *SockError) int64 {
+	return sockErrorOverhead + int64(err.Payload.Size())
+}
+
+// releaseSockError releases the payload that err holds.
+func releaseSockError(err *SockError) {
+	if err.Payload != nil {
+		err.Payload.Release()
+	}
+}
+
+// pruneErrQueue removes every error from the queue and releases their
+// payloads.
 //
 // +checklocksexclude:so.errQueueMu
 func (so *SocketOptions) pruneErrQueue() {
 	so.errQueueMu.Lock()
-	so.errQueue.Reset()
-	so.errQueueMu.Unlock()
+	defer so.errQueueMu.Unlock()
+	so.pruneErrQueueLocked()
+}
+
+// pruneErrQueueLocked removes every error from the queue and releases their
+// payloads.
+//
+// +checklocks:so.errQueueMu
+func (so *SocketOptions) pruneErrQueueLocked() {
+	for err := so.errQueue.Front(); err != nil; err = so.errQueue.Front() {
+		so.errQueue.Remove(err)
+		releaseSockError(err)
+	}
+	so.errQueueSize.Store(0)
+}
+
+// ErrQueueSize returns the bytes that queued errors charge to the receive
+// buffer.
+func (so *SocketOptions) ErrQueueSize() int64 {
+	return so.errQueueSize.Load()
+}
+
+// CloseErrQueue releases every queued error and makes QueueErr release
+// errors instead of queueing them. Endpoints call it when they close, as
+// nothing can read the queue after that.
+//
+// +checklocksexclude:so.errQueueMu
+func (so *SocketOptions) CloseErrQueue() {
+	so.errQueueMu.Lock()
+	defer so.errQueueMu.Unlock()
+	so.pruneErrQueueLocked()
+	so.errQueueClosed = true
 }
 
 // DequeueErr dequeues a socket extended error from the error queue and returns
@@ -703,6 +777,7 @@ func (so *SocketOptions) DequeueErr() *SockError {
 	err := so.errQueue.Front()
 	if err != nil {
 		so.errQueue.Remove(err)
+		so.errQueueSize.Add(-sockErrorSize(err))
 	}
 	return err
 }
@@ -717,22 +792,39 @@ func (so *SocketOptions) PeekErr() *SockError {
 	return so.errQueue.Front()
 }
 
-// QueueErr inserts the error at the back of the error queue.
+// QueueErr inserts the error at the back of the error queue, takes ownership
+// of its payload and returns true. It releases the error and returns false
+// after CloseErrQueue, or when the error, the queued errors and the received
+// data together would reach the receive buffer size, as Linux's
+// sock_queue_err_skb() drops it.
 //
 // Preconditions: so.GetIPv4RecvError() or so.GetIPv6RecvError() is true.
 //
 // +checklocksexclude:so.errQueueMu
-func (so *SocketOptions) QueueErr(err *SockError) {
+func (so *SocketOptions) QueueErr(err *SockError) bool {
 	so.errQueueMu.Lock()
 	defer so.errQueueMu.Unlock()
+	if so.errQueueClosed {
+		releaseSockError(err)
+		return false
+	}
+	size := sockErrorSize(err)
+	used := so.errQueueSize.Load() + so.handler.ReceiveBufferUsed()
+	if used+size >= so.GetReceiveBufferSize() {
+		releaseSockError(err)
+		return false
+	}
+	so.errQueueSize.Add(size)
 	so.errQueue.PushBack(err)
+	return true
 }
 
-// QueueLocalErr queues a local error onto the local queue.
+// QueueLocalErr queues a local error onto the local queue and reports whether
+// QueueErr queued it.
 //
 // +checklocksexclude:so.errQueueMu
-func (so *SocketOptions) QueueLocalErr(err Error, net NetworkProtocolNumber, info uint32, dst FullAddress, payload *buffer.View) {
-	so.QueueErr(&SockError{
+func (so *SocketOptions) QueueLocalErr(err Error, net NetworkProtocolNumber, info uint32, dst FullAddress, payload *buffer.View) bool {
+	return so.QueueErr(&SockError{
 		Err:      err,
 		Cause:    &LocalSockError{info: info},
 		Payload:  payload,
