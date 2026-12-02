@@ -12,13 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <errno.h>
+#include <setjmp.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/ucontext.h>
 
 #include <cstdint>
+#include <utility>
 
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/file_descriptor.h"
 #include "test/util/logging.h"
+#include "test/util/memory_util.h"
 #include "test/util/platform_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/signal_util.h"
@@ -355,6 +363,131 @@ TEST(ExceptionTest, AlignmentCheck) {
         }
       },
       ::testing::KilledBySignal(SIGBUS), "");
+}
+
+// x86 trap numbers and page fault error code bits. See Linux's
+// arch/x86/include/asm/trapnr.h and arch/x86/include/asm/trap_pf.h.
+constexpr greg_t kTrapGeneralProtection = 13;
+constexpr greg_t kTrapPageFault = 14;
+constexpr greg_t kPageFaultProtection = 1 << 0;
+constexpr greg_t kPageFaultWrite = 1 << 1;
+constexpr greg_t kPageFaultUser = 1 << 2;
+constexpr greg_t kPageFaultInstructionFetch = 1 << 4;
+
+// kKernelAddress is a canonical address in the kernel half of the address
+// space.
+char* const kKernelAddress = reinterpret_cast<char*>(0xffff800000000000);
+
+sigjmp_buf fault_jmp;
+volatile greg_t fault_trapno;
+volatile greg_t fault_err;
+
+void RecordFault(int, siginfo_t*, void* ucontext) {
+  const ucontext_t* uc = static_cast<const ucontext_t*>(ucontext);
+  fault_trapno = uc->uc_mcontext.gregs[REG_TRAPNO];
+  fault_err = uc->uc_mcontext.gregs[REG_ERR];
+  siglongjmp(fault_jmp, 1);
+}
+
+// Calls fn(arg), which must raise signo, and returns the trap number and the
+// error code in the signal frame of the signo handler.
+//
+// The ptrace platform cannot get the host's fault error code, and does not
+// tell page faults from general protection faults, so callers skip on it.
+PosixErrorOr<std::pair<greg_t, greg_t>> FaultTrapnoAndErr(void (*fn)(char*),
+                                                          char* arg,
+                                                          int signo) {
+  struct sigaction sa = {};
+  sa.sa_sigaction = RecordFault;
+  sa.sa_flags = SA_SIGINFO;
+  ASSIGN_OR_RETURN_ERRNO(auto cleanup, ScopedSigaction(signo, sa));
+  if (sigsetjmp(fault_jmp, 1) == 0) {
+    fn(arg);
+    return PosixError(EINVAL, "no fault signal");
+  }
+  return std::make_pair(fault_trapno, fault_err);
+}
+
+void ReadByte(char* p) { (void)*reinterpret_cast<volatile char*>(p); }
+
+void WriteByte(char* p) { *reinterpret_cast<volatile char*>(p) = 1; }
+
+void CallAddress(char* p) { reinterpret_cast<void (*)()>(p)(); }
+
+void HaltIgnoringArg(char*) { Halt(); }
+
+// Int0x29IgnoringArg executes int $0x29, which Windows uses for __fastfail.
+void Int0x29IgnoringArg(char*) { asm volatile("int $0x29"); }
+
+// Int0x2cIgnoringArg executes int $0x2c, which Windows uses for assertions.
+void Int0x2cIgnoringArg(char*) { asm volatile("int $0x2c"); }
+
+TEST(ExceptionTest, PageFaultTrapnoAndErr) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+  Mapping none =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  // A read of a shared memfd mapping past the end of the file raises SIGBUS
+  // from a page fault.
+  int const memfd = memfd_create("trapno", 0);
+  ASSERT_THAT(memfd, SyscallSucceeds());
+  FileDescriptor fd(memfd);
+  Mapping past_eof = ASSERT_NO_ERRNO_AND_VALUE(
+      Mmap(nullptr, kPageSize, PROT_READ, MAP_SHARED, fd.get(), 0));
+
+  struct Case {
+    const char* name;
+    void (*fn)(char*);
+    char* addr;
+    int signo;
+    greg_t want_err;
+  };
+  const Case cases[] = {
+      {"read", ReadByte, static_cast<char*>(none.ptr()), SIGSEGV,
+       kPageFaultUser},
+      {"write", WriteByte, static_cast<char*>(none.ptr()), SIGSEGV,
+       kPageFaultUser | kPageFaultWrite},
+      {"instruction fetch", CallAddress, static_cast<char*>(none.ptr()),
+       SIGSEGV, kPageFaultUser | kPageFaultInstructionFetch},
+      {"kernel address read", ReadByte, kKernelAddress, SIGSEGV,
+       kPageFaultUser | kPageFaultProtection},
+      {"kernel address write", WriteByte, kKernelAddress, SIGSEGV,
+       kPageFaultUser | kPageFaultWrite | kPageFaultProtection},
+      {"read past end of shared file", ReadByte,
+       static_cast<char*>(past_eof.ptr()), SIGBUS, kPageFaultUser},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_EQ(
+        ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(c.fn, c.addr, c.signo)),
+        std::make_pair(kTrapPageFault, c.want_err));
+  }
+}
+
+TEST(ExceptionTest, GeneralProtectionFaultTrapnoAndErr) {
+  SKIP_IF(GvisorPlatform() == Platform::kPtrace);
+
+  struct Case {
+    const char* name;
+    void (*fn)(char*);
+    greg_t want_err;
+  };
+  // An int instruction through a gate that user mode may not use has error
+  // code (vector << 3) | 2, which marks the vector as an IDT entry. Error code
+  // 0 is also accepted, since Linux kernels with FRED from 6.9 report 0 for it
+  // from fred_intx(), and the KVM platform does not report error codes.
+  const Case cases[] = {
+      {"hlt", HaltIgnoringArg, 0},
+      {"int $0x29", Int0x29IgnoringArg, (0x29 << 3) | 2},
+      {"int $0x2c", Int0x2cIgnoringArg, (0x2c << 3) | 2},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    EXPECT_THAT(
+        ASSERT_NO_ERRNO_AND_VALUE(FaultTrapnoAndErr(c.fn, nullptr, SIGSEGV)),
+        ::testing::AnyOf(
+            ::testing::Eq(std::make_pair(kTrapGeneralProtection, c.want_err)),
+            ::testing::Eq(std::make_pair(kTrapGeneralProtection, greg_t{0}))));
+  }
 }
 
 TEST(ExceptionTest, Int3Normal) {

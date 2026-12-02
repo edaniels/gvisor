@@ -979,7 +979,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 
 	at = hostarch.NoAccess
 	if c.signalInfo.Signo == int32(linux.SIGSEGV) {
-		at = sigErrorToAccessType(ctx.shared.SigError)
+		at = faultAccessType(ctx.shared)
 	}
 	return false, false, at, nil
 }

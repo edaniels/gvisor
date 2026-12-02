@@ -174,6 +174,8 @@ func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *ar
 	}
 }
 
-func sigErrorToAccessType(sigError uint64) hostarch.AccessType {
-	return hostarch.ESRAccessType(sigError)
+// faultAccessType returns the access type of the fault that raised the
+// context's SIGSEGV.
+func faultAccessType(ctx *sysmsg.ThreadContext) hostarch.AccessType {
+	return hostarch.ESRAccessType(ctx.SigError)
 }

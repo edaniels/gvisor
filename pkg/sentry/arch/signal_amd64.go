@@ -32,6 +32,46 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
+// SetPlatformTrap sets the trap number and error code of the last exception
+// that the platform observed in the application. RecordTrap copies them to the
+// frame of the SIGSEGV that the exception raises.
+func (c *Context64) SetPlatformTrap(trapno, err uint64) {
+	c.platformTrapno, c.platformTrapErr = trapno, err
+}
+
+// RecordPageFault records a page fault at addr for the frame of the SIGSEGV
+// or SIGBUS that it raises. The error code has the user, write and
+// instruction fetch bits, and the protection bit if addr is a kernel address,
+// as in Linux. Linux also sets the protection bit if the page table entry was
+// present. That depends on the state of the host page tables, so it is left
+// clear for user addresses.
+func (c *Context64) RecordPageFault(at hostarch.AccessType, addr hostarch.Addr) {
+	err := uint64(linux.X86_PF_USER)
+	if at.Write {
+		err |= linux.X86_PF_WRITE
+	}
+	if at.Execute {
+		err |= linux.X86_PF_INSTR
+	}
+	if uint64(addr) >= uint64(linux.TaskSize) {
+		err |= linux.X86_PF_PROT
+	}
+	c.faultTrapno, c.faultErr = linux.X86_TRAP_PF, err
+}
+
+// RecordTrap records the exception that raised a SIGSEGV other than by a page
+// fault, such as a privileged instruction or an int instruction through a gate
+// that user mode may not use, for the frame of that SIGSEGV. It records the
+// trap number and error code that the platform reported, or a general
+// protection fault with error code 0 if the platform reported none.
+func (c *Context64) RecordTrap() {
+	if c.platformTrapno == 0 {
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_GP, 0
+		return
+	}
+	c.faultTrapno, c.faultErr = c.platformTrapno, c.platformTrapErr
+}
+
 // SignalContext64 is equivalent to struct sigcontext, the type passed as the
 // second argument to signal handlers set by signal(2).
 //
@@ -143,12 +183,12 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
+	// A SIGSEGV or SIGBUS reports the trap number and error code of the last
+	// fault that raised one, as in Linux, and CR2 is the faulting address.
 	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
 		uc.MContext.Cr2 = info.Addr()
+		uc.MContext.Trapno = c.faultTrapno
+		uc.MContext.Err = c.faultErr
 	}
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when
