@@ -676,6 +676,12 @@ type Task struct {
 	// futexWaiter is exclusive to the task goroutine.
 	futexWaiter *futex.Waiter `state:"nosave"`
 
+	// futexWaitv is the storage that futex_waitv(2) reuses across calls,
+	// sized for the widest call the task has made.
+	//
+	// futexWaitv is exclusive to the task goroutine.
+	futexWaitv FutexWaitvBuffers `state:"nosave"`
+
 	// robustList is a pointer to the head of the tasks's robust futex
 	// list.
 	robustList hostarch.Addr
@@ -802,6 +808,37 @@ func (t *Task) CopyScratchBuffer(size int) []byte {
 // FutexWaiter returns the Task's futex.Waiter.
 func (t *Task) FutexWaiter() *futex.Waiter {
 	return t.futexWaiter
+}
+
+// FutexWaitvBuffers is the storage for one futex_waitv(2) call, with one
+// entry per futex in each slice.
+type FutexWaitvBuffers struct {
+	// Waitv holds the struct futex_waitv array copied in from the caller.
+	Waitv []linux.FutexWaitv
+
+	// Futexes holds the futexes parsed from Waitv.
+	Futexes []futex.WaitvFutex
+
+	// Waiters holds futex.Waiters that share one channel.
+	Waiters []*futex.Waiter
+}
+
+// FutexWaitvBuffers returns the Task's futex_waitv(2) storage for n futexes,
+// replacing it with storage for n futexes if the Task holds less. The caller
+// must be running on the task goroutine.
+func (t *Task) FutexWaitvBuffers(n int) FutexWaitvBuffers {
+	if len(t.futexWaitv.Waiters) < n {
+		t.futexWaitv = FutexWaitvBuffers{
+			Waitv:   make([]linux.FutexWaitv, n),
+			Futexes: make([]futex.WaitvFutex, n),
+			Waiters: futex.NewWaiters(n),
+		}
+	}
+	return FutexWaitvBuffers{
+		Waitv:   t.futexWaitv.Waitv[:n],
+		Futexes: t.futexWaitv.Futexes[:n],
+		Waiters: t.futexWaitv.Waiters[:n],
+	}
 }
 
 // Kernel returns the Kernel containing t.

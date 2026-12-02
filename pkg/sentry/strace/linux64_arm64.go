@@ -320,6 +320,7 @@ var linuxARM64 = SyscallMap{
 	444: makeSyscallInfo("landlock_create_ruleset", Hex, Hex, Hex),
 	445: makeSyscallInfo("landlock_add_rule", FD, Hex, Hex, Hex),
 	446: makeSyscallInfo("landlock_restrict_self", FD, Hex),
+	449: makeSyscallInfo("futex_waitv", Hex, Hex, Hex, Timespec, Hex),
 }
 
 func init() {
