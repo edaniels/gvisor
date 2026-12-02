@@ -106,6 +106,49 @@ func (c *rootClient) channelVASpaceLocked(parent, ctxShare, vaSpace nvgpu.Handle
 	return vaSpace
 }
 
+// kernelMappedTarget is the memory that RM writes through a kernel mapping at
+// a GPU address, as nvproxy finds it.
+type kernelMappedTarget struct {
+	// kernelMapped is true if a kernel mapping covers the address.
+	kernelMapped bool
+	// readOnly is true if that kernel mapping is read-only.
+	readOnly bool
+	// mf is the file that holds the application's writable CPU mapping of
+	// the memory at the address, or nil if no writable CPU mapping covers
+	// it. A read-only CPU mapping does not count, since nvproxy writes what
+	// RM writes through its kernel mapping through the CPU mapping instead.
+	mf *frontendFDMemmapFile
+	// off is the offset of the address in mf's mapping.
+	off uint64
+}
+
+// kernelMappedLocked returns the memory that device maps at GPU addresses
+// [gpuVA, gpuVA+size) with a kernel mapping in a virtual memory object of VA
+// space vaSpace. RM looks the GPU address up the same way, in
+// src/nvidia/src/kernel/rmapi/mapping_list.c:CliGetDmaMappingInfo() with
+// virtmemMatchesVASpace().
+//
+// c.objsMu must be locked.
+func (c *rootClient) kernelMappedLocked(device, vaSpace nvgpu.Handle, gpuVA, size uint64) kernelMappedTarget {
+	for i := len(c.kernelDMAMappings) - 1; i >= 0; i-- {
+		m := &c.kernelDMAMappings[i]
+		if m.device != device || m.virtObj.vaSpace != vaSpace || !rangeContains(m.gpuVA, m.length, gpuVA, size) || !c.kernelDMAMappingValidLocked(m) {
+			continue
+		}
+		t := kernelMappedTarget{kernelMapped: true, readOnly: m.readOnly}
+		memOff := m.offset + (gpuVA - m.gpuVA)
+		for j := len(c.cpuMappings) - 1; j >= 0; j-- {
+			cm := &c.cpuMappings[j]
+			if cm.memObj == m.memObj && cm.writable && rangeContains(cm.offset, cm.length, memOff, size) && c.cpuMappingValidLocked(cm) {
+				t.mf, t.off = cm.mf, memOff-cm.offset
+				break
+			}
+		}
+		return t
+	}
+	return kernelMappedTarget{}
+}
+
 // kernelDMAMappingValidLocked returns true if the virtual memory, memory and
 // context objects of m are still the ones it was recorded with, so that RM
 // still holds the mapping unless NV_ESC_RM_UNMAP_MEMORY_DMA dropped it. RM

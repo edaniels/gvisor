@@ -1111,3 +1111,175 @@ func TestObjectsRecordVASpace(t *testing.T) {
 		})
 	}
 }
+
+// lookupTestClient returns a client with mapping records for
+// kernelMappedLocked, and the files that hold its CPU mappings by name.
+//
+// With ps the page size:
+//
+//   - Virtual memory 20 of device 1 in the default VA space maps memory 21
+//     from offset ps for 2*ps bytes at GPU address 0x100000, memory 28 for ps
+//     bytes at 0x400000, and memory 29 read-only for ps bytes at 0x600000.
+//     The application maps memory 21 offsets ps to 2*ps through "cpu1" and
+//     2*ps to 3*ps through "cpu2", does not map memory 28, and maps memory 29
+//     through "ro".
+//   - Virtual memory 20 also maps memory 30 for ps bytes at 0x700000, which
+//     the application maps read-only through "cpuro" only, and memory 31 for
+//     ps bytes at 0x800000, which it maps through "rw31" and later read-only
+//     through "ro31".
+//   - Virtual memory 20 also maps memory 32 for ps bytes at 0x900000, which
+//     the application maps through "rdwr32", a file open for reading and
+//     writing, and later through "rdonly32", a file open for reading only.
+//   - Virtual memory 22 of device 1 in VA space 40 maps memory 23 for ps
+//     bytes at 0x100000, which the application maps through "cpu40".
+//   - Virtual memory 24 of subdevice 2 maps memory 25 for 2*ps bytes at
+//     0x300000, and the application maps memory 25 offsets ps+0x100 to
+//     ps+0x900 through "sub".
+//   - Context DMA 26 of device 1 maps memory 27 at 0x500000, which the
+//     application maps through "dma".
+func lookupTestClient(t *testing.T) (*nvproxy, *rootClient, map[string]*frontendFDMemmapFile) {
+	nvp, client := mappingTestClient(t)
+	ctx := context.Background()
+	h := func(v uint32) nvgpu.Handle { return nvgpu.Handle{Val: v} }
+	ps := uint64(hostarch.PageSize)
+	for _, vaSpace := range []uint32{40, 41} {
+		nvp.objAdd(ctx, client, h(vaSpace), nvgpu.FERMI_VASPACE_A, &miscObject{}, h(1))
+	}
+	nvp.objAdd(ctx, client, h(20), nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{}, h(1))
+	nvp.objAdd(ctx, client, h(22), nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{object: object{vaSpace: h(40)}}, h(1), h(40))
+	nvp.objAdd(ctx, client, h(24), nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{}, h(2))
+	nvp.objAdd(ctx, client, h(26), nvgpu.NV01_CONTEXT_DMA, &miscObject{}, h(1))
+	for _, mem := range []uint32{21, 23, 25, 27, 28, 29, 30, 31, 32} {
+		nvp.objAdd(ctx, client, h(mem), nvgpu.NV01_MEMORY_SYSTEM, &miscObject{}, h(1))
+	}
+	for _, m := range []struct {
+		virt, mem             uint32
+		offset, length, gpuVA uint64
+		flags                 uint32
+	}{
+		{20, 21, ps, 2 * ps, 0x100000, 0},
+		{20, 28, 0, ps, 0x400000, 0},
+		{20, 29, 0, ps, 0x600000, nvgpu.NVOS46_FLAGS_ACCESS_READ_ONLY},
+		{20, 30, 0, ps, 0x700000, 0},
+		{20, 31, 0, ps, 0x800000, 0},
+		{20, 32, 0, ps, 0x900000, 0},
+		{22, 23, 0, ps, 0x100000, 0},
+		{24, 25, 0, 2 * ps, 0x300000, 0},
+		{26, 27, 0, ps, 0x500000, 0},
+	} {
+		client.recordKernelDMAMappingLocked(h(1), h(m.virt), h(m.mem), m.offset, m.length, m.gpuVA, nvgpu.NVOS46_FLAGS_KERNEL_MAPPING_ENABLE|m.flags)
+	}
+	mfs := make(map[string]*frontendFDMemmapFile)
+	for _, m := range []struct {
+		name           string
+		mem            uint32
+		offset, length uint64
+		linearAddress  nvgpu.P64
+		writable       bool
+	}{
+		{"cpu1", 21, ps, ps, 0x10000, true},
+		{"cpu2", 21, 2 * ps, ps, 0x20000, true},
+		{"cpu40", 23, 0, ps, 0x30000, true},
+		{"sub", 25, ps + 0x100, 0x800, 0x40000, true},
+		{"dma", 27, 0, ps, 0x50000, true},
+		{"ro", 29, 0, ps, 0x60000, true},
+		{"cpuro", 30, 0, ps, 0x70000, false},
+		{"rw31", 31, 0, ps, 0x80000, true},
+		{"ro31", 31, 0, ps, 0x90000, false},
+	} {
+		mfs[m.name] = &frontendFDMemmapFile{}
+		client.recordCPUMappingLocked(mfs[m.name], h(1), h(m.mem), m.offset, m.length, m.linearAddress, m.writable)
+	}
+	for _, m := range []struct {
+		name          string
+		openFlags     uint32
+		linearAddress nvgpu.P64
+	}{
+		{"rdwr32", linux.O_RDWR, 0xb0000},
+		{"rdonly32", linux.O_RDONLY, 0xc0000},
+	} {
+		fd := testMapFile(t, nvp, m.openFlags)
+		mfs[m.name] = &fd.memmapFile
+		client.recordCPUMappingLocked(mfs[m.name], h(1), h(32), 0, ps, m.linearAddress, mapFileWritable(fd))
+	}
+	return nvp, client, mfs
+}
+
+// kernelMappedLocked finds the application's CPU mapping of the memory that a
+// device maps at a GPU address in a VA space with a kernel mapping, as RM
+// finds its kernel mapping.
+func TestKernelMappedTarget(t *testing.T) {
+	_, client, mfs := lookupTestClient(t)
+	ps := uint64(hostarch.PageSize)
+	for _, tc := range []struct {
+		name             string
+		device           uint32
+		vaSpace          uint32
+		gpuVA            uint64
+		wantMF           string
+		wantOff          uint64
+		wantKernelMapped bool
+		wantReadOnly     bool
+	}{
+		{"in first CPU mapping", 1, 0, 0x100010, "cpu1", 0x10, true, false},
+		{"in second CPU mapping", 1, 0, 0x100000 + 2*ps - 0x10, "cpu2", ps - 0x10, true, false},
+		{"below kernel mapping", 1, 0, 0xffff0, "", 0, false, false},
+		{"across kernel mapping end", 1, 0, 0x100000 + 2*ps - 8, "", 0, false, false},
+		{"past kernel mapping", 1, 0, 0x100000 + 2*ps, "", 0, false, false},
+		{"on other device", 5, 0, 0x100010, "", 0, false, false},
+		{"in other VA space", 1, 40, 0x100000, "cpu40", 0, true, false},
+		{"in VA space with no mapping", 1, 41, 0x100000, "", 0, false, false},
+		{"through virtual memory of subdevice", 1, 0, 0x300000 + ps + 0x100, "sub", 0x100, true, false},
+		{"in the tail of an unaligned CPU mapping", 1, 0, 0x300000 + ps + 0x880, "sub", 0x880, true, false},
+		{"through context DMA", 1, 0, 0x500000, "", 0, false, false},
+		{"kernel mapped without CPU mapping", 1, 0, 0x400000, "", 0, true, false},
+		{"read-only kernel mapping", 1, 0, 0x600000, "ro", 0, true, true},
+		{"read-only CPU mapping only", 1, 0, 0x700000, "", 0, true, false},
+		{"writable CPU mapping before a read-only one", 1, 0, 0x800000, "rw31", 0, true, false},
+		{"O_RDWR file's CPU mapping before a newer O_RDONLY file's", 1, 0, 0x900000, "rdwr32", 0, true, false},
+	} {
+		got := client.kernelMappedLocked(nvgpu.Handle{Val: tc.device}, nvgpu.Handle{Val: tc.vaSpace}, tc.gpuVA, 16)
+		want := kernelMappedTarget{kernelMapped: tc.wantKernelMapped, readOnly: tc.wantReadOnly, mf: mfs[tc.wantMF], off: tc.wantOff}
+		if got != want {
+			t.Errorf("%s: got %+v, want %+v (%q)", tc.name, got, want, tc.wantMF)
+		}
+	}
+}
+
+// kernelMappedLocked finds no CPU mapping once the kernel mapping, its
+// objects or the CPU mapping are gone.
+func TestKernelMappedTargetGone(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		teardown         func(*nvproxy, *rootClient, map[string]*frontendFDMemmapFile)
+		wantKernelMapped bool
+	}{
+		{"after DMA unmap", func(_ *nvproxy, c *rootClient, _ map[string]*frontendFDMemmapFile) {
+			c.forgetKernelDMAMappingAtLocked(nvgpu.Handle{Val: 20}, nvgpu.Handle{Val: 1}, 0x100000)
+		}, false},
+		{"after memory free", func(nvp *nvproxy, c *rootClient, _ map[string]*frontendFDMemmapFile) {
+			nvp.objFree(context.Background(), c, nvgpu.Handle{Val: 21})
+		}, false},
+		{"after virtual memory free", func(nvp *nvproxy, c *rootClient, _ map[string]*frontendFDMemmapFile) {
+			nvp.objFree(context.Background(), c, nvgpu.Handle{Val: 20})
+		}, false},
+		{"after CPU mapping file closes", func(_ *nvproxy, _ *rootClient, mfs map[string]*frontendFDMemmapFile) {
+			mfs["cpu1"].closed = true
+		}, true},
+		{"after CPU unmap", func(_ *nvproxy, c *rootClient, _ map[string]*frontendFDMemmapFile) {
+			c.forgetCPUMappingLocked(nvgpu.Handle{Val: 21}, 0x10000)
+		}, true},
+		{"after CPU unmap at an updated address", func(_ *nvproxy, c *rootClient, _ map[string]*frontendFDMemmapFile) {
+			c.updateCPUMappingLocked(nvgpu.Handle{Val: 21}, 0x10000, 0xa0000)
+			c.forgetCPUMappingLocked(nvgpu.Handle{Val: 21}, 0xa0000)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nvp, client, mfs := lookupTestClient(t)
+			tc.teardown(nvp, client, mfs)
+			if got := client.kernelMappedLocked(nvgpu.Handle{Val: 1}, nvgpu.Handle{}, 0x100010, 16); got.mf != nil || got.kernelMapped != tc.wantKernelMapped {
+				t.Errorf("got %+v, want no file, kernel mapped %v", got, tc.wantKernelMapped)
+			}
+		})
+	}
+}

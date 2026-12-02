@@ -83,8 +83,8 @@ func (mf *frontendFDMemmapFile) SetFD(fd int) {
 // Close implements io.Closer.Close for mf.MmapFileRefs.Closer.
 func (mf *frontendFDMemmapFile) Close() error {
 	var munmapErr, closeErr error
-	// mmapMu excludes rootClient.cpuMappingValidLocked, which checks closed
-	// for clients that hold no reference on mf.
+	// mmapMu excludes rootClient.cpuMappingValidLocked and storeUint32s,
+	// which check closed for clients and timers that hold no reference on mf.
 	mf.mmapMu.Lock()
 	mf.closed = true
 	if mf.mmapInternal != 0 {
