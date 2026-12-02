@@ -702,6 +702,9 @@ type NVOS33_PARAMETERS struct {
 
 // Bitfields in NVOS33_PARAMETERS.Flags:
 const (
+	NVOS33_FLAGS_ACCESS_MASK      = 0x3
+	NVOS33_FLAGS_ACCESS_READ_ONLY = 0x1
+
 	NVOS33_FLAGS_CACHING_TYPE_SHIFT         = 23
 	NVOS33_FLAGS_CACHING_TYPE_MASK          = 0x7
 	NVOS33_FLAGS_CACHING_TYPE_CACHED        = 0
@@ -855,6 +858,17 @@ func (n *NVOS46_PARAMETERS_V580) GetStatus() uint32 {
 func (n *NVOS46_PARAMETERS_V580) SetStatus(status uint32) {
 	n.Status = status
 }
+
+// Bitfields in NVOS46_PARAMETERS.Flags.
+const (
+	NVOS46_FLAGS_ACCESS_MASK       = 0x3
+	NVOS46_FLAGS_ACCESS_READ_ONLY  = 0x1
+	NVOS46_FLAGS_ACCESS_WRITE_ONLY = 0x2
+
+	// NVOS46_FLAGS_KERNEL_MAPPING_ENABLE asks RM for a kernel mapping of the
+	// memory as well, which RM writes some notifiers and semaphores through.
+	NVOS46_FLAGS_KERNEL_MAPPING_ENABLE = 1 << 5
+)
 
 // NVOS47_PARAMETERS is the parameter type for NV_ESC_RM_UNMAP_MEMORY_DMA.
 //

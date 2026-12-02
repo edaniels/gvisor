@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -658,6 +659,29 @@ func rmAllocMemorySystem(fi *frontendIoctlState, ioctlParams *nvgpu.IoctlNVOS02P
 		return 0, linuxerr.EINVAL
 	}
 
+	n, status, err := allocMemorySystem(fi.ctx, fi.fd.dev.nvp, mapFile, ioctlParams, func() (uintptr, error) {
+		return frontendIoctlInvoke(fi, ioctlParams)
+	})
+	if status != nvgpu.NV_OK {
+		return 0, frontendFailWithStatus(fi, ioctlParams, status)
+	}
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// allocMemorySystem makes the NV_ESC_RM_ALLOC_MEMORY of NV01_MEMORY_SYSTEM of
+// ioctlParams through mapFile with invoke, which invokes RM with
+// ioctlParams.FD set to mapFile's host file, and returns invoke's results and
+// NV_OK. With display, it records the CPU mapping that mapFile holds of memory
+// that RM maps at once. Without invoking RM, it returns NV_ERR_INVALID_CLIENT
+// for a client that nvproxy does not know, and EINVAL if the allocation would
+// give mapFile a second mmap context.
+func allocMemorySystem(ctx context.Context, nvp *nvproxy, mapFile *frontendFD, ioctlParams *nvgpu.IoctlNVOS02ParametersWithFD, invoke func() (uintptr, error)) (uintptr, uint32, error) {
 	// "If the system memory is going to be mapped immediately, create the mmap
 	// context for it now."
 	createMmapCtx :=
@@ -666,39 +690,52 @@ func rmAllocMemorySystem(fi *frontendIoctlState, ioctlParams *nvgpu.IoctlNVOS02P
 			// !FLD_TEST_DRF(OS02, _FLAGS, _MAPPING, _NO_MAP, flags))
 			((ioctlParams.Params.Flags>>nvgpu.NVOS02_FLAGS_MAPPING_SHIFT)&nvgpu.NVOS02_FLAGS_MAPPING_MASK) != nvgpu.NVOS02_FLAGS_MAPPING_NO_MAP
 
+	// objsMu is taken before mmapMu, the order in which
+	// rootClient.recordCPUMappingLocked takes them.
+	client, unlock := nvp.getClientWithLock(ctx, ioctlParams.Params.HRoot)
+	if client == nil {
+		return 0, nvgpu.NV_ERR_INVALID_CLIENT, nil
+	}
+	defer unlock()
 	if createMmapCtx {
 		mapFile.memmapFile.mmapMu.Lock()
-		defer mapFile.memmapFile.mmapMu.Unlock()
 		if mapFile.memmapFile.mmapLength != 0 {
-			fi.ctx.Warningf("nvproxy: attempted to reuse FD %d for NV_ESC_RM_MAP_MEMORY", ioctlParams.FD)
-			return 0, linuxerr.EINVAL
+			mapFile.memmapFile.mmapMu.Unlock()
+			ctx.Warningf("nvproxy: attempted to reuse FD %d for NV_ESC_RM_MAP_MEMORY", ioctlParams.FD)
+			return 0, nvgpu.NV_OK, linuxerr.EINVAL
 		}
 	}
 
 	origFD := ioctlParams.FD
 	ioctlParams.FD = mapFile.hostFD
-	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.Params.HRoot)
-	if client == nil {
-		ioctlParams.FD = origFD
-		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
-	}
-	n, err := frontendIoctlInvoke(fi, ioctlParams)
-	if err == nil && ioctlParams.Params.Status == nvgpu.NV_OK {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.Params.HObjectNew, ioctlParams.Params.HClass, &miscObject{}, ioctlParams.Params.HObjectParent)
+	defer func() { ioctlParams.FD = origFD }()
+	n, err := invoke()
+	allocated := err == nil && ioctlParams.Params.Status == nvgpu.NV_OK
+	if allocated {
+		nvp.objAdd(ctx, client, ioctlParams.Params.HObjectNew, ioctlParams.Params.HClass, &miscObject{}, ioctlParams.Params.HObjectParent)
 		if createMmapCtx {
 			mapFile.memmapFile.mmapLength = ioctlParams.Params.Limit + 1
-			mapFile.memmapFile.memType = getMemoryType(fi.ctx, mapFile.dev, nvgpu.NVOS33_FLAGS_CACHING_TYPE_DEFAULT)
+			mapFile.memmapFile.memType = getMemoryType(ctx, mapFile.dev, nvgpu.NVOS33_FLAGS_CACHING_TYPE_DEFAULT)
 		}
 	}
-	unlock()
-	ioctlParams.FD = origFD
-	if err != nil {
-		return n, err
+	// The caller's copy out may fault on a mapping of mapFile, whose
+	// MapInternal takes mmapMu.
+	if createMmapCtx {
+		mapFile.memmapFile.mmapMu.Unlock()
+		// With display, record the mapping that mapFile now holds, as
+		// rmMapMemory records one that NV_ESC_RM_MAP_MEMORY makes. Recording
+		// it may take mmapMu.
+		// RM leaves PMemory zero if it made no mapping, as for
+		// NVOS02_FLAGS_MAPPING_NEVER_MAP. RM maps the memory with
+		// NV04_MAP_MEMORY_FLAGS_NONE and fails the allocation if that
+		// mapping fails, in
+		// src/nvidia/interface/deprecated/rmapi_deprecated_allocmemory.c:_rmAllocMemorySystem(),
+		// so the mapping is writable if mapFileWritable allows it.
+		if allocated && ioctlParams.Params.PMemory != 0 && nvp.capsEnabled&nvconf.CapDisplay != 0 {
+			client.recordCPUMappingLocked(&mapFile.memmapFile, ioctlParams.Params.HObjectParent, ioctlParams.Params.HObjectNew, 0, ioctlParams.Params.Limit+1, ioctlParams.Params.PMemory, mapFileWritable(mapFile))
+		}
 	}
-	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
-		return n, err
-	}
-	return n, nil
+	return n, nvgpu.NV_OK, err
 }
 
 func rmAllocMemorySimple(fi *frontendIoctlState, ioctlParams *nvgpu.IoctlNVOS02ParametersWithFD) (uintptr, error) {
@@ -1616,19 +1653,54 @@ func rmAllocEventOSEvent(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAM
 }
 
 func rmAllocMemoryVirtual(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS) {
-		// See
-		// src/nvidia/src/kernel/mem_mgr/virt_mem_range.c:vmrangeConstruct_IMPL()
-		// => refAddDependant().
-		hvaSpace := allocParams.HVASpace
-		if allocParams.HVASpace.Val == nvgpu.NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE {
-			// hvaSpace is not added as a dependency when it is
-			// NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE or NV01_NULL_OBJECT. Set it
-			// to NV01_NULL_OBJECT, which is ignored in nvp.objAdd().
-			hvaSpace.Val = nvgpu.NV01_NULL_OBJECT
-		}
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, hvaSpace)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addMemoryVirtualLocked)
+}
+
+// addMemoryVirtualLocked records a NV01_MEMORY_VIRTUAL that RM allocated, with
+// the VA space that it keeps and depends on.
+func addMemoryVirtualLocked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_MEMORY_VIRTUAL_ALLOCATION_PARAMS) {
+	// See
+	// src/nvidia/src/kernel/mem_mgr/virt_mem_range.c:vmrangeConstruct_IMPL()
+	// => refAddDependant().
+	hvaSpace := allocParams.HVASpace
+	if allocParams.HVASpace.Val == nvgpu.NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE {
+		// hvaSpace is not added as a dependency when it is
+		// NV_MEMORY_VIRTUAL_SYSMEM_DYNAMIC_HVASPACE or NV01_NULL_OBJECT. Set it
+		// to NV01_NULL_OBJECT, which is ignored in nvp.objAdd().
+		hvaSpace.Val = nvgpu.NV01_NULL_OBJECT
+	}
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, hvaSpace)
+}
+
+// rmAllocMemoryVirtualNV50 handles NV_ESC_RM_ALLOC of NV50_MEMORY_VIRTUAL.
+func rmAllocMemoryVirtualNV50(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addMemoryVirtualNV50Locked)
+}
+
+// addMemoryVirtualNV50Locked records a NV50_MEMORY_VIRTUAL that RM allocated,
+// with the VA space that
+// src/nvidia/src/kernel/mem_mgr/virtual_mem.c:virtmemConstruct_IMPL() keeps
+// and makes a dependency with refAddDependant().
+func addMemoryVirtualNV50Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_MEMORY_ALLOCATION_PARAMS) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
+}
+
+// rmAllocMemoryVirtualNV50V545 is the same as rmAllocMemoryVirtualNV50, but
+// for 545.23.06.
+func rmAllocMemoryVirtualNV50V545(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addMemoryVirtualNV50V545Locked)
+}
+
+// addMemoryVirtualNV50V545Locked is the same as addMemoryVirtualNV50Locked,
+// but for 545.23.06.
+func addMemoryVirtualNV50V545Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_MEMORY_ALLOCATION_PARAMS_V545) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
 }
 
 func rmAllocSMDebuggerSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
@@ -1652,85 +1724,131 @@ func rmAllocContextDMA(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMET
 }
 
 func rmAllocChannelGroup(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS) {
-		// See
-		// src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c:kchangrpapiConstruct_IMPL()
-		// => refAddDependant().
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace)
-		// Note: When the channel group's engine type is GR, which is always
-		// true unless MIG is enabled, kchangrpapiConstruct_IMPL() constructs a
-		// KERNEL_GRAPHICS_CONTEXT whose lifetime is the same as the channel
-		// group's (the graphics context is freed when the channel group is).
-		// Channels, context shares, and graphics objects depend on this
-		// graphics context rather than the channel group. Consequently, if MIG
-		// is enabled, these might not depend on the channel group at all.
-		// Since nvproxy currently does not support MIG, we represent these
-		// dependencies as unconditionally on the channel group instead.
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addChannelGroupLocked)
+}
+
+// addChannelGroupLocked records a channel group that RM allocated, with the VA
+// space that it keeps and depends on.
+func addChannelGroupLocked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS) {
+	// See
+	// src/nvidia/src/kernel/gpu/fifo/kernel_channel_group_api.c:kchangrpapiConstruct_IMPL()
+	// => refAddDependant().
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
+	// Note: When the channel group's engine type is GR, which is always
+	// true unless MIG is enabled, kchangrpapiConstruct_IMPL() constructs a
+	// KERNEL_GRAPHICS_CONTEXT whose lifetime is the same as the channel
+	// group's (the graphics context is freed when the channel group is).
+	// Channels, context shares, and graphics objects depend on this
+	// graphics context rather than the channel group. Consequently, if MIG
+	// is enabled, these might not depend on the channel group at all.
+	// Since nvproxy currently does not support MIG, we represent these
+	// dependencies as unconditionally on the channel group instead.
 }
 
 // rmAllocChannelGroupV615 is the same as rmAllocChannelGroup, but for
 // 615.71.09.
 func rmAllocChannelGroupV615(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V615) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addChannelGroupV615Locked)
+}
+
+// addChannelGroupV615Locked is the same as addChannelGroupLocked, but for
+// 615.71.09.
+func addChannelGroupV615Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V615) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
 }
 
 // rmAllocChannelGroupV620 is the same as rmAllocChannelGroup, but for
 // 620.70.06.
 func rmAllocChannelGroupV620(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V620) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addChannelGroupV620Locked)
+}
+
+// addChannelGroupV620Locked is the same as addChannelGroupLocked, but for
+// 620.70.06.
+func addChannelGroupV620Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS_V620) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
 }
 
 func rmAllocChannel(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_ALLOC_PARAMS) {
-		// See
-		// src/nvidia/src/kernel/gpu/fifo/kernel_channel.c:kchannelConstruct_IMPL()
-		// => refAddDependant(). The channel's parent may be a device or
-		// channel group; if it is a channel group then the channel depends on
-		// it via the parent relationship, and if it is not a channel group
-		// then kchannelConstruct_IMPL() constructs one internally and frees it
-		// when the channel is destroyed, so either way no separate dependency
-		// is required.
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace, allocParams.HContextShare)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addChannelLocked)
+}
+
+// addChannelLocked records a channel that RM allocated, with the VA space that
+// it keeps, as channelVASpaceLocked picks it.
+func addChannelLocked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_ALLOC_PARAMS) {
+	// See
+	// src/nvidia/src/kernel/gpu/fifo/kernel_channel.c:kchannelConstruct_IMPL()
+	// => refAddDependant(). The channel's parent may be a device or
+	// channel group; if it is a channel group then the channel depends on
+	// it via the parent relationship, and if it is not a channel group
+	// then kchannelConstruct_IMPL() constructs one internally and frees it
+	// when the channel is destroyed, so either way no separate dependency
+	// is required.
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = client.channelVASpaceLocked(ioctlParams.HObjectParent, allocParams.HContextShare, allocParams.HVASpace)
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace, allocParams.HContextShare)
 }
 
 // rmAllocChannelV570 is the same as rmAllocChannel, but for 570.86.15.
 func rmAllocChannelV570(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_ALLOC_PARAMS_V570) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace, allocParams.HContextShare)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addChannelV570Locked)
+}
+
+// addChannelV570Locked is the same as addChannelLocked, but for 570.86.15.
+func addChannelV570Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_ALLOC_PARAMS_V570) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = client.channelVASpaceLocked(ioctlParams.HObjectParent, allocParams.HContextShare, allocParams.HVASpace)
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace, allocParams.HContextShare)
 }
 
 // rmAllocChannelV610 is the same as rmAllocChannel, but for 610.43.02.
 func rmAllocChannelV610(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_ALLOC_PARAMS_V610) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace, allocParams.HContextShare)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addChannelV610Locked)
+}
+
+// addChannelV610Locked is the same as addChannelLocked, but for 610.43.02.
+func addChannelV610Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CHANNEL_ALLOC_PARAMS_V610) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = client.channelVASpaceLocked(ioctlParams.HObjectParent, allocParams.HContextShare, allocParams.HVASpace)
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace, allocParams.HContextShare)
 }
 
 func rmAllocContextShare(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CTXSHARE_ALLOCATION_PARAMETERS) {
-		// See
-		// src/nvidia/src/kernel/gpu/fifo/kernel_ctxshare.c:kctxshareapiConstruct_IMPL()
-		// => refAddDependant(). The context share's parent is the channel
-		// group, so (given that we are representing graphics context
-		// dependencies as channel group dependencies) no separate dependency
-		// is required.
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addContextShareLocked)
+}
+
+// addContextShareLocked records a context share that RM allocated, with the VA
+// space that it keeps and depends on.
+func addContextShareLocked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CTXSHARE_ALLOCATION_PARAMETERS) {
+	// See
+	// src/nvidia/src/kernel/gpu/fifo/kernel_ctxshare.c:kctxshareapiConstruct_IMPL()
+	// => refAddDependant(). The context share's parent is the channel
+	// group, so (given that we are representing graphics context
+	// dependencies as channel group dependencies) no separate dependency
+	// is required.
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
 }
 
 // rmAllocContextShareV620 is the same as rmAllocContextShare, but for
 // 620.70.06.
 func rmAllocContextShareV620(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
-	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CTXSHARE_ALLOCATION_PARAMETERS_V620) {
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectParent, allocParams.HVASpace)
-	})
+	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, addContextShareV620Locked)
+}
+
+// addContextShareV620Locked is the same as addContextShareLocked, but for
+// 620.70.06.
+func addContextShareV620Locked(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.NV_CTXSHARE_ALLOCATION_PARAMETERS_V620) {
+	obj := newRmAllocObject(fi.fd, ioctlParams, rightsRequested, allocParams)
+	obj.vaSpace = allocParams.HVASpace
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, obj, ioctlParams.HObjectParent, allocParams.HVASpace)
 }
 
 func rmAllocIMEXSession(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
@@ -1952,6 +2070,142 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 		return 0, linuxerr.EINVAL
 	}
 
+	n, err := mapMemoryAndRecord(fi.ctx, fi.fd.dev.nvp, mapFile, &ioctlParams, func() (uintptr, error) {
+		return rmMapMemoryInvoke(fi, mapFile, &ioctlParams)
+	})
+	if err != nil {
+		return n, err
+	}
+
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+
+	return n, nil
+}
+
+// mapMemoryAndRecord makes the NV_ESC_RM_MAP_MEMORY of ioctlParams through
+// mapFile with invoke, which invokes RM, and returns invoke's results. With
+// display, it records the mapping, through which nvproxy makes writes that RM
+// makes through its kernel mapping of the memory. The client's objsMu is held
+// across the ioctl, so the memory cannot be freed and its handle reused
+// before the record.
+func mapMemoryAndRecord(ctx context.Context, nvp *nvproxy, mapFile *frontendFD, ioctlParams *nvgpu.IoctlNVOS33ParametersWithFD, invoke func() (uintptr, error)) (uintptr, error) {
+	var client *rootClient
+	unlock := func() {}
+	if nvp.capsEnabled&nvconf.CapDisplay != 0 {
+		if c, u := nvp.getClientWithLock(ctx, ioctlParams.Params.HClient); c != nil {
+			client, unlock = c, u
+		}
+	}
+	defer unlock()
+	n, err := invoke()
+	if err == nil && client != nil && ioctlParams.Params.Status == nvgpu.NV_OK {
+		writable := ioctlParams.Params.Flags&nvgpu.NVOS33_FLAGS_ACCESS_MASK != nvgpu.NVOS33_FLAGS_ACCESS_READ_ONLY && mapFileWritable(mapFile)
+		client.recordCPUMappingLocked(&mapFile.memmapFile, ioctlParams.Params.HDevice, ioctlParams.Params.HMemory, ioctlParams.Params.Offset, ioctlParams.Params.Length, ioctlParams.Params.PLinearAddress, writable)
+	}
+	return n, err
+}
+
+// rmUnmapMemory implements NV_ESC_RM_UNMAP_MEMORY.
+func rmUnmapMemory(fi *frontendIoctlState) (uintptr, error) {
+	var ioctlParams nvgpu.NVOS34_PARAMETERS
+	if int(fi.ioctlParamsSize) != ioctlParams.SizeBytes() {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	n, err := unmapMemoryAndForget(fi.ctx, fi.fd.dev.nvp, &ioctlParams, func() (uintptr, error) {
+		return frontendIoctlInvoke(fi, &ioctlParams)
+	})
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// unmapMemoryAndForget makes the NV_ESC_RM_UNMAP_MEMORY of ioctlParams with
+// invoke, which invokes RM, and returns invoke's results. With display, it
+// forgets the CPU mapping that rmMapMemory or rmAllocMemorySystem recorded at
+// the address that RM unmaps. The client's objsMu is held across the ioctl, so
+// the records match RM's order of maps and unmaps.
+func unmapMemoryAndForget(ctx context.Context, nvp *nvproxy, ioctlParams *nvgpu.NVOS34_PARAMETERS, invoke func() (uintptr, error)) (uintptr, error) {
+	var client *rootClient
+	unlock := func() {}
+	if nvp.capsEnabled&nvconf.CapDisplay != 0 {
+		if c, u := nvp.getClientWithLock(ctx, ioctlParams.HClient); c != nil {
+			client, unlock = c, u
+		}
+	}
+	defer unlock()
+	n, err := invoke()
+	if err == nil && client != nil && ioctlParams.Status == nvgpu.NV_OK {
+		client.forgetCPUMappingLocked(ioctlParams.HMemory, ioctlParams.PLinearAddress)
+	}
+	return n, err
+}
+
+// rmUpdateDeviceMappingInfo implements NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO.
+func rmUpdateDeviceMappingInfo(fi *frontendIoctlState) (uintptr, error) {
+	var ioctlParams nvgpu.NVOS56_PARAMETERS
+	if int(fi.ioctlParamsSize) != ioctlParams.SizeBytes() {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	n, err := updateDeviceMappingInfoAndRecord(fi.ctx, fi.fd.dev.nvp, &ioctlParams, func() (uintptr, error) {
+		return frontendIoctlInvoke(fi, &ioctlParams)
+	})
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// updateDeviceMappingInfoAndRecord makes the
+// NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO of ioctlParams with invoke, which
+// invokes RM, and returns invoke's results. With display, it carries the
+// address that RM names the updated CPU mapping by into the record that
+// rmMapMemory or rmAllocMemorySystem made of it. The client's objsMu is held
+// across the ioctl, so the records match RM's order of maps, updates and
+// unmaps.
+func updateDeviceMappingInfoAndRecord(ctx context.Context, nvp *nvproxy, ioctlParams *nvgpu.NVOS56_PARAMETERS, invoke func() (uintptr, error)) (uintptr, error) {
+	var client *rootClient
+	unlock := func() {}
+	if nvp.capsEnabled&nvconf.CapDisplay != 0 {
+		if c, u := nvp.getClientWithLock(ctx, ioctlParams.HClient); c != nil {
+			client, unlock = c, u
+		}
+	}
+	defer unlock()
+	n, err := invoke()
+	if err == nil && client != nil && ioctlParams.Status == nvgpu.NV_OK {
+		client.updateCPUMappingLocked(ioctlParams.HMemory, ioctlParams.POldCPUAddress, ioctlParams.PNewCPUAddress)
+	}
+	return n, err
+}
+
+// mapFileWritable returns true if mapFile is open for reading and writing,
+// which a shared writable mmap of its host file needs. RM gives a file of any
+// open mode an mmap context, in
+// src/nvidia/arch/nvalloc/unix/src/escape.c:RmIoctl(), so a CPU mapping
+// through a file without both is not writable whatever its access flags say.
+func mapFileWritable(mapFile *frontendFD) bool {
+	return mapFile.vfsfd.IsReadable() && mapFile.vfsfd.IsWritable()
+}
+
+// rmMapMemoryInvoke invokes NV_ESC_RM_MAP_MEMORY for mapFile, the file that
+// the application maps the memory through, and records the mapping's length
+// and memory type in it.
+func rmMapMemoryInvoke(fi *frontendIoctlState, mapFile *frontendFD, ioctlParams *nvgpu.IoctlNVOS33ParametersWithFD) (uintptr, error) {
 	mapFile.memmapFile.mmapMu.Lock()
 	defer mapFile.memmapFile.mmapMu.Unlock()
 	if mapFile.memmapFile.mmapLength != 0 {
@@ -1961,7 +2215,8 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 
 	origFD := ioctlParams.FD
 	ioctlParams.FD = mapFile.hostFD
-	n, err := frontendIoctlInvoke(fi, &ioctlParams)
+	n, err := frontendIoctlInvoke(fi, ioctlParams)
+	ioctlParams.FD = origFD
 	if err != nil {
 		return n, err
 	}
@@ -1977,13 +2232,137 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 		// caching type from the updated ioctl params.
 		mapFile.memmapFile.memType = getMemoryType(fi.ctx, mapFile.dev, (ioctlParams.Params.Flags>>nvgpu.NVOS33_FLAGS_CACHING_TYPE_SHIFT)&nvgpu.NVOS33_FLAGS_CACHING_TYPE_MASK)
 	}
+	return n, nil
+}
 
-	ioctlParams.FD = origFD
+// dmaMappingArgs are the fields of NV_ESC_RM_MAP_MEMORY_DMA and
+// NV_ESC_RM_UNMAP_MEMORY_DMA parameters that nvproxy records, in every
+// driver's layout. size is the size of the GPU addresses that an unmap
+// unmaps, or 0 to unmap the one mapping at dmaOffset, and is 0 in drivers
+// whose unmap has no size.
+type dmaMappingArgs struct {
+	client    nvgpu.Handle
+	device    nvgpu.Handle
+	dma       nvgpu.Handle
+	memory    nvgpu.Handle
+	offset    uint64
+	length    uint64
+	flags     uint32
+	dmaOffset uint64
+	size      uint64
+}
+
+func nvos46Args(p *nvgpu.NVOS46_PARAMETERS) dmaMappingArgs {
+	return dmaMappingArgs{client: p.Client, device: p.Device, dma: p.Dma, memory: p.Memory, offset: p.Offset, length: p.Length, flags: p.Flags, dmaOffset: p.DmaOffset}
+}
+
+func nvos46ArgsV580(p *nvgpu.NVOS46_PARAMETERS_V580) dmaMappingArgs {
+	return dmaMappingArgs{client: p.Client, device: p.Device, dma: p.Dma, memory: p.Memory, offset: p.Offset, length: p.Length, flags: p.Flags, dmaOffset: p.DmaOffset}
+}
+
+func nvos47Args(p *nvgpu.NVOS47_PARAMETERS) dmaMappingArgs {
+	return dmaMappingArgs{client: p.Client, device: p.Device, dma: p.Dma, memory: p.Memory, flags: p.Flags, dmaOffset: p.DmaOffset}
+}
+
+func nvos47ArgsV550(p *nvgpu.NVOS47_PARAMETERS_V550) dmaMappingArgs {
+	return dmaMappingArgs{client: p.Client, device: p.Device, dma: p.Dma, memory: p.Memory, flags: p.Flags, dmaOffset: p.DmaOffset, size: p.Size}
+}
+
+// rmMapMemoryDMA implements NV_ESC_RM_MAP_MEMORY_DMA.
+func rmMapMemoryDMA[Params any, PtrParams hasStatusPtr[Params]](args func(PtrParams) dmaMappingArgs) func(fi *frontendIoctlState) (uintptr, error) {
+	return func(fi *frontendIoctlState) (uintptr, error) {
+		return rmDMAMappingIoctl(fi, args, mapMemoryDMAAndRecord)
+	}
+}
+
+// rmUnmapMemoryDMA implements NV_ESC_RM_UNMAP_MEMORY_DMA.
+func rmUnmapMemoryDMA[Params any, PtrParams hasStatusPtr[Params]](args func(PtrParams) dmaMappingArgs) func(fi *frontendIoctlState) (uintptr, error) {
+	return func(fi *frontendIoctlState) (uintptr, error) {
+		return rmDMAMappingIoctl(fi, args, unmapMemoryDMAAndForget)
+	}
+}
+
+// dmaMappingInvoke invokes RM with the parameters of a NV_ESC_RM_MAP_MEMORY_DMA
+// or NV_ESC_RM_UNMAP_MEMORY_DMA. It returns the ioctl's results, and the
+// fields of the parameters and the status that RM returned.
+type dmaMappingInvoke func() (uintptr, dmaMappingArgs, uint32, error)
+
+// rmDMAMappingIoctl copies in the parameters of a NV_ESC_RM_MAP_MEMORY_DMA or
+// NV_ESC_RM_UNMAP_MEMORY_DMA, makes the ioctl with makeIoctl, and copies the
+// parameters out.
+func rmDMAMappingIoctl[Params any, PtrParams hasStatusPtr[Params]](fi *frontendIoctlState, args func(PtrParams) dmaMappingArgs, makeIoctl func(context.Context, *nvproxy, dmaMappingArgs, dmaMappingInvoke) (uintptr, error)) (uintptr, error) {
+	var ioctlParamsValue Params
+	ioctlParams := PtrParams(&ioctlParamsValue)
+	if int(fi.ioctlParamsSize) != ioctlParams.SizeBytes() {
+		return 0, linuxerr.EINVAL
+	}
+	if _, err := ioctlParams.CopyIn(fi.t, fi.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	n, err := makeIoctl(fi.ctx, fi.fd.dev.nvp, args(ioctlParams), func() (uintptr, dmaMappingArgs, uint32, error) {
+		n, err := frontendIoctlInvoke(fi, ioctlParams)
+		return n, args(ioctlParams), ioctlParams.GetStatus(), err
+	})
+	if err != nil {
+		return n, err
+	}
 	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
 		return n, err
 	}
-
 	return n, nil
+}
+
+// mapMemoryDMAAndRecord makes the NV_ESC_RM_MAP_MEMORY_DMA whose parameters
+// have fields a with invoke, and returns the ioctl's results. With display, it
+// records a mapping with NVOS46_FLAGS_KERNEL_MAPPING_ENABLE that RM makes,
+// since RM writes some notifiers and semaphores through it. The client's
+// objsMu is held across the ioctl, so the records match RM's order of maps
+// and unmaps.
+func mapMemoryDMAAndRecord(ctx context.Context, nvp *nvproxy, a dmaMappingArgs, invoke dmaMappingInvoke) (uintptr, error) {
+	var client *rootClient
+	unlock := func() {}
+	if nvp.capsEnabled&nvconf.CapDisplay != 0 && a.flags&nvgpu.NVOS46_FLAGS_KERNEL_MAPPING_ENABLE != 0 {
+		if c, u := nvp.getClientWithLock(ctx, a.client); c != nil {
+			client, unlock = c, u
+		}
+	}
+	defer unlock()
+	n, out, status, err := invoke()
+	if err == nil && client != nil && status == nvgpu.NV_OK {
+		client.recordKernelDMAMappingLocked(out.device, out.dma, out.memory, out.offset, out.length, out.dmaOffset, out.flags)
+	}
+	return n, err
+}
+
+// unmapMemoryDMAAndForget makes the NV_ESC_RM_UNMAP_MEMORY_DMA whose
+// parameters have fields a with invoke, and returns the ioctl's results. With
+// display, it forgets the records of mappings that RM unmaps. It keeps every
+// record when the ioctl or RM's client validation rejects the unmap before
+// mapping lookup. After any other failed sized unmap, it forgets the fully
+// covered mappings that RM could have removed and keeps partially covered
+// kernel mappings, which RM refuses to split. The client's objsMu is held
+// across the ioctl, so the records match RM's order of maps and unmaps.
+func unmapMemoryDMAAndForget(ctx context.Context, nvp *nvproxy, a dmaMappingArgs, invoke dmaMappingInvoke) (uintptr, error) {
+	var client *rootClient
+	unlock := func() {}
+	if nvp.capsEnabled&nvconf.CapDisplay != 0 {
+		if c, u := nvp.getClientWithLock(ctx, a.client); c != nil {
+			client, unlock = c, u
+		}
+	}
+	defer unlock()
+	n, _, status, err := invoke()
+	if client == nil || err != nil || status == nvgpu.NV_ERR_INVALID_CLIENT {
+		return n, err
+	}
+	if a.size == 0 {
+		client.forgetKernelDMAMappingAtLocked(a.dma, a.device, a.dmaOffset)
+	} else if status == nvgpu.NV_OK {
+		client.forgetKernelDMAMappingsInRangeLocked(a.dma, a.device, a.dmaOffset, a.size)
+	} else {
+		client.forgetKernelDMAMappingsFullyCoveredLocked(a.dma, a.device, a.dmaOffset, a.size)
+	}
+	return n, err
 }
 
 func rmAllocFailWithStatus(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool, status uint32) error {
