@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <sys/ptrace.h>
+#include <sys/ucontext.h>
 #include <sys/user.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,17 +44,61 @@ namespace {
 constexpr uint64_t kNonCanonicalRip = 0xCCCC000000000000;
 constexpr uint64_t kNonCanonicalRsp = 0xFE00000000000000;
 
+#if defined(__x86_64__)
+struct SigbusMetadata {
+  greg_t trapno;
+  greg_t err;
+};
+
+int sigbus_metadata_write_fd = -1;
+constexpr size_t kSigbusStackSize = 64 * 1024;
+char sigbus_stack[kSigbusStackSize];
+
+void RecordSigbusMetadata(int, siginfo_t*, void* ucontext) {
+  const ucontext_t* uc = static_cast<const ucontext_t*>(ucontext);
+  const SigbusMetadata metadata = {
+      .trapno = uc->uc_mcontext.gregs[REG_TRAPNO],
+      .err = uc->uc_mcontext.gregs[REG_ERR],
+  };
+  write(sigbus_metadata_write_fd, &metadata, sizeof(metadata));
+
+  struct sigaction sa = {};
+  sa.sa_handler = SIG_DFL;
+  sigaction(SIGBUS, &sa, nullptr);
+  raise(SIGBUS);
+  _exit(1);
+}
+#endif
+
 class SysretTest : public ::testing::Test {
  protected:
   struct user_regs_struct regs_;
   struct iovec iov;
   pid_t child_;
+  int sigbus_metadata_read_fd_ = -1;
 
   void SetUp() override {
+#if defined(__x86_64__)
+    int metadata_pipe[2];
+    ASSERT_THAT(pipe(metadata_pipe), SyscallSucceeds());
+    sigbus_metadata_read_fd_ = metadata_pipe[0];
+    sigbus_metadata_write_fd = metadata_pipe[1];
+#endif
     pid_t pid = fork();
 
     // Child.
     if (pid == 0) {
+#if defined(__x86_64__)
+      TEST_PCHECK(close(sigbus_metadata_read_fd_) == 0);
+      stack_t stack = {};
+      stack.ss_sp = sigbus_stack;
+      stack.ss_size = sizeof(sigbus_stack);
+      TEST_PCHECK(sigaltstack(&stack, nullptr) == 0);
+      struct sigaction sa = {};
+      sa.sa_sigaction = RecordSigbusMetadata;
+      sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+      TEST_PCHECK(sigaction(SIGBUS, &sa, nullptr) == 0);
+#endif
       TEST_PCHECK(ptrace(PTRACE_TRACEME, 0, 0, 0) == 0);
       MaybeSave();
       TEST_PCHECK(raise(SIGSTOP) == 0);
@@ -62,6 +107,9 @@ class SysretTest : public ::testing::Test {
     }
 
     // Parent.
+#if defined(__x86_64__)
+    ASSERT_THAT(close(sigbus_metadata_write_fd), SyscallSucceeds());
+#endif
     int status;
     memset(&iov, 0, sizeof(iov));
     ASSERT_THAT(pid, SyscallSucceeds());  // Might still be < 0.
@@ -74,6 +122,12 @@ class SysretTest : public ::testing::Test {
                 SyscallSucceeds());
 
     child_ = pid;
+  }
+
+  void TearDown() override {
+    if (sigbus_metadata_read_fd_ >= 0) {
+      close(sigbus_metadata_read_fd_);
+    }
   }
 
   void Detach() {
@@ -139,8 +193,17 @@ TEST_F(SysretTest, BadRsp) {
   Detach();
   int status = Wait();
 #if defined(__x86_64__)
-  EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS)
+  ASSERT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGBUS)
       << "status = " << status;
+  SigbusMetadata metadata = {};
+  ASSERT_THAT(read(sigbus_metadata_read_fd_, &metadata, sizeof(metadata)),
+              SyscallSucceedsWithValue(sizeof(metadata)));
+  greg_t want_trapno = 12;  // #SS.
+  if (GvisorPlatform() == Platform::kPtrace) {
+    want_trapno = 17;  // #AC is the ptrace fallback without trap metadata.
+  }
+  EXPECT_EQ(metadata.trapno, want_trapno);
+  EXPECT_EQ(metadata.err, 0);
 #elif defined(__aarch64__) || defined(__riscv)
   EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV)
       << "status = " << status;

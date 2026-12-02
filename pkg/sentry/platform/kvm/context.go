@@ -95,6 +95,7 @@ restart:
 	// TLB flush.
 	regs := &ac.StateData().Regs
 	if !checkUserRegs(regs, &c.info) {
+		ac.SetPlatformTrap(syntheticUserRegsTrap(regs), 0)
 		c.machine.Put(cpu)
 		c.interrupt.Disable()
 		return &c.info, hostarch.NoAccess, platform.ErrContextSignal
@@ -120,6 +121,10 @@ restart:
 
 	// Take the blue pill.
 	at, err := cpu.switchToUser(switchOpts, &c.info)
+	_, needsCPUIDEmulation := err.(tryCPUIDError)
+	if err == platform.ErrContextSignal || needsCPUIDEmulation {
+		cpu.setPlatformTrap(ac)
+	}
 
 	// Clear the address space.
 	cpu.active.set(nil)
@@ -134,7 +139,7 @@ restart:
 	// All done.
 	c.interrupt.Disable()
 
-	if _, ok := err.(tryCPUIDError); ok {
+	if needsCPUIDEmulation {
 		// Does emulation work for the CPUID?
 		//
 		// We have to put the current vCPU, because

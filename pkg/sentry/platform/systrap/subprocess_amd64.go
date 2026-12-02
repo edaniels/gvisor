@@ -204,10 +204,22 @@ func setArchSpecificRegs(msgSelf uint64, regs *arch.Registers) {
 	regs.Gs_base = msgSelf
 }
 
-func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {
+// retrieveCommonState does nothing on amd64.
+func (s *subprocess) retrieveCommonState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {}
+
+// retrieveFaultMetadata passes the trap number and error code of the exception
+// that raised the context's signal to ac.
+func (s *subprocess) retrieveFaultMetadata(ctx *sysmsg.ThreadContext, ac *arch.Context64) {
+	ac.SetPlatformTrap(ctx.SigTrapno, ctx.SigError)
 }
 
-func sigErrorToAccessType(sigError uint64) hostarch.AccessType {
+// faultAccessType returns the access type of the page fault that raised the
+// context's SIGSEGV, or NoAccess if another exception raised it.
+func faultAccessType(ctx *sysmsg.ThreadContext) hostarch.AccessType {
+	if ctx.SigTrapno != linux.X86_TRAP_PF {
+		return hostarch.NoAccess
+	}
+	sigError := ctx.SigError
 	switch {
 	case sigError&linux.X86_PF_WRITE != 0:
 		return hostarch.Write

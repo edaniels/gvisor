@@ -957,7 +957,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 
 	// Copy register state locally.
 	regs.PtraceRegs = ctx.shared.Regs
-	s.retrieveArchSpecificState(ctx.shared, ac)
+	s.retrieveCommonState(ctx.shared, ac)
 	c.needToPullFullState = true
 	// We have a signal. We verify however, that the signal was
 	// either delivered from the kernel or from this process. We
@@ -969,6 +969,7 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	}
 	if ctxState == sysmsg.ContextStateSyscall || ctxState == sysmsg.ContextStateSyscallTrap {
 		if maybePatchSignalInfo(regs, &c.signalInfo) {
+			s.retrieveFaultMetadata(ctx.shared, ac)
 			return false, false, hostarch.Execute, nil
 		}
 		updateSyscallRegs(regs, ctxState)
@@ -976,13 +977,14 @@ func (s *subprocess) switchToApp(c *platformContext, ac *arch.Context64) (isSysc
 	} else if ctxState != sysmsg.ContextStateFault {
 		return false, false, hostarch.NoAccess, corruptedSharedMemoryErr(fmt.Sprintf("unknown context state: %v", ctxState))
 	}
+	s.retrieveFaultMetadata(ctx.shared, ac)
 
 	// Only page faults carry an access type. Other SIGSEGVs, e.g. general
 	// protection faults (SI_KERNEL), have unrelated bits in SigError.
 	at = hostarch.NoAccess
 	if c.signalInfo.Signo == int32(linux.SIGSEGV) &&
 		(c.signalInfo.Code == linux.SEGV_MAPERR || c.signalInfo.Code == linux.SEGV_ACCERR) {
-		at = sigErrorToAccessType(ctx.shared.SigError)
+		at = faultAccessType(ctx.shared)
 	}
 	return false, false, at, nil
 }

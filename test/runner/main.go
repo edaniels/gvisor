@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -151,6 +152,36 @@ func addHostKernelVersionEnv(env []string) []string {
 	return env
 }
 
+// hostFREDActive returns whether Linux reports FRED as active in cpuinfo.
+func hostFREDActive(cpuinfo string) bool {
+	for _, line := range strings.Split(cpuinfo, "\n") {
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || strings.TrimSpace(name) != "flags" {
+			continue
+		}
+		for _, feature := range strings.Fields(value) {
+			if feature == "fred" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hostFREDEnvironment caches the active host FRED state for the runner lifetime.
+var hostFREDEnvironment = sync.OnceValue(func() string {
+	active := "0"
+	if cpuinfo, err := os.ReadFile("/proc/cpuinfo"); err == nil && hostFREDActive(string(cpuinfo)) {
+		active = "1"
+	}
+	return "GVISOR_HOST_FRED=" + active
+})
+
+// addHostFREDEnv adds GVISOR_HOST_FRED with the active host FRED state.
+func addHostFREDEnv(env []string) []string {
+	return append(env, hostFREDEnvironment())
+}
+
 // runTestCaseNative runs the test case directly on the host machine.
 func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *testing.T) {
 	// These tests might be running in parallel, so make sure they have a
@@ -178,6 +209,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 	}
 	env = removeShardAndXMLEnvVars(env, tc)
 	env = addHostKernelVersionEnv(env)
+	env = addHostFREDEnv(env)
 
 	if *addHostUDS {
 		socketDir, cleanup, err := uds.CreateBoundUDSTree("/tmp")
@@ -1067,6 +1099,7 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 	)
 	env := append(os.Environ(), platformVar+"="+*platform, networkVar+"="+*network, runtimeVar+"=runsc")
 	env = addHostKernelVersionEnv(env)
+	env = addHostFREDEnv(env)
 	if *platformSupport != "" {
 		env = append(env, fmt.Sprintf("%s=%s", platformSupportEnvVar, *platformSupport))
 	}

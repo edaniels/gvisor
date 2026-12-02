@@ -387,6 +387,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	// MMs to ensure that dumpability has been reset first, if needed.
 	t.creds.Store(r.newCreds)
 	t.mu.Lock()
+	r.image.Arch.InheritFaultMetadataFrom(t.Arch())
 	oldImage := t.image
 	t.image = *r.image
 	t.mu.Unlock()

@@ -168,12 +168,18 @@ func (s *subprocess) restoreArchSpecificState(ctx *sysmsg.ThreadContext, ac *arc
 func setArchSpecificRegs(msgSelf uint64, regs *arch.Registers) {
 }
 
-func (s *subprocess) retrieveArchSpecificState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {
+// retrieveCommonState preserves application TLS after every user-mode exit.
+func (s *subprocess) retrieveCommonState(ctx *sysmsg.ThreadContext, ac *arch.Context64) {
 	if !ac.SetTLS(uintptr(ctx.TLS)) {
 		panic(fmt.Sprintf("ac.SetTLS(%+v) failed", ctx.TLS))
 	}
 }
 
-func sigErrorToAccessType(sigError uint64) hostarch.AccessType {
-	return hostarch.ESRAccessType(sigError)
+// retrieveFaultMetadata does nothing on arm64.
+func (s *subprocess) retrieveFaultMetadata(ctx *sysmsg.ThreadContext, ac *arch.Context64) {}
+
+// faultAccessType returns the access type of the fault that raised the
+// context's SIGSEGV.
+func faultAccessType(ctx *sysmsg.ThreadContext) hostarch.AccessType {
+	return hostarch.ESRAccessType(ctx.SigError)
 }
