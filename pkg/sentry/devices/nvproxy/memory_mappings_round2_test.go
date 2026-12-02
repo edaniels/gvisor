@@ -42,7 +42,8 @@ func failMappingRound2CPU(t *testing.T, nvp *nvproxy, client *rootClient, mem nv
 	p.Params.HDevice = mappingRound2Handle(1)
 	p.Params.HMemory = mem
 	p.Params.Length = 0x1000
-	_, err := mapMemoryAndRecord(context.Background(), nvp, testMapFile(t, nvp, 0), &p, func() (uintptr, error) {
+	mapFile := testMapFile(t, nvp, 0)
+	_, err := mapMemoryAndRecord(context.Background(), nvp, client.controlFile, mapFile, &p, func() (uintptr, error) {
 		p.Params.Status = status
 		p.Params.PLinearAddress = addr
 		return 0, invokeErr
@@ -96,6 +97,127 @@ func TestFailedCPUMapMakesSameAddressFilesIneligible(t *testing.T) {
 			}
 			if got := mappingRound2Validities(client); !slices.Equal(got, tc.wantValid) {
 				t.Errorf("CPU mapping validity %v, want %v", got, tc.wantValid)
+			}
+		})
+	}
+}
+
+// A caller that fails strict file-client validation leaves existing mappings
+// eligible, while an authorized caller's NV_ERR_INVALID_CLIENT remains
+// ambiguous because rollback can use the same status.
+func TestFailedCPUMapPreValidationDoesNotInvalidate(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		otherFile bool
+		wantValid bool
+	}{
+		{"unauthorized control file", true, true},
+		{"authorized invalid client", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nvp, client := displayMappingTestClient(t)
+			owner := testControlFile(nvp)
+			other := testControlFile(nvp)
+			client.controlFile = owner
+			callingFile := owner
+			if tc.otherFile {
+				callingFile = other
+			}
+			recordMappingRound2CPU(client, &frontendFDMemmapFile{}, mappingRound2Handle(21), 0x7000)
+			p := nvgpu.IoctlNVOS33ParametersWithFD{}
+			p.Params.HClient = client.handle
+			p.Params.HDevice = mappingRound2Handle(1)
+			p.Params.HMemory = mappingRound2Handle(21)
+			p.Params.Length = 0x1000
+			_, err := mapMemoryAndRecord(context.Background(), nvp, callingFile, callingFile, &p, func() (uintptr, error) {
+				p.Params.Status = nvgpu.NV_ERR_INVALID_CLIENT
+				p.Params.PLinearAddress = 0x7000
+				return 0, nil
+			})
+			if err != nil {
+				t.Fatalf("map returned error %v", err)
+			}
+			if got := client.cpuMappingValidLocked(&client.cpuMappings[0]); got != tc.wantValid {
+				t.Errorf("CPU mapping valid %v, want %v", got, tc.wantValid)
+			}
+		})
+	}
+}
+
+// A failed map uses the caller identity from its invocation, not a later registration.
+func TestFailedCPUMapCallerIdentityDuringInvoke(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		initiallyAuthorized bool
+		status              uint32
+		wantValid           bool
+	}{
+		{"authorized then unauthorized", true, nvgpu.NV_ERR_NO_MEMORY, false},
+		{"unauthorized then authorized", false, nvgpu.NV_ERR_INVALID_CLIENT, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			nvp, client := displayMappingTestClient(t)
+			owner, other := testControlFile(nvp), testControlFile(nvp)
+			client.controlFile = owner
+			callingFile := testDeviceFile(nvp)
+			if tc.initiallyAuthorized {
+				registerTestFile(callingFile, owner)
+			}
+			mapFile := testMapFile(t, nvp, unix.O_RDWR)
+			recordMappingRound2CPU(client, &frontendFDMemmapFile{}, mappingRound2Handle(21), 0x7000)
+			recordMappingRound2CPU(client, &frontendFDMemmapFile{}, mappingRound2Handle(21), 0x8000)
+			p := nvgpu.IoctlNVOS33ParametersWithFD{}
+			p.Params.HClient = client.handle
+			p.Params.HDevice = mappingRound2Handle(1)
+			p.Params.HMemory = mappingRound2Handle(21)
+			p.Params.Length = 0x1000
+			invokeStarted := make(chan struct{})
+			finishInvoke := make(chan struct{})
+			mapDone := make(chan error, 1)
+			go func() {
+				_, err := mapMemoryAndRecord(context.Background(), nvp, callingFile, mapFile, &p, func() (uintptr, error) {
+					p.Params.Status = tc.status
+					p.Params.PLinearAddress = 0x7000
+					close(invokeStarted)
+					<-finishInvoke
+					return 0, nil
+				})
+				mapDone <- err
+			}()
+			select {
+			case <-invokeStarted:
+			case <-time.After(5 * time.Second):
+				t.Fatal("map invocation did not start before deadline")
+			}
+			newControl := owner
+			if tc.initiallyAuthorized {
+				newControl = other
+			}
+			registerMuFree := callingFile.registerMu.TryLock()
+			if registerMuFree {
+				callingFile.registerMu.Unlock()
+				registerTestFile(callingFile, newControl)
+			}
+			close(finishInvoke)
+			select {
+			case err := <-mapDone:
+				if err != nil {
+					t.Fatalf("map returned error %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("map invocation did not return before deadline")
+			}
+			if !registerMuFree {
+				registerTestFile(callingFile, newControl)
+			}
+			if got := mappingRound2Addresses(client); !slices.Equal(got, []nvgpu.P64{0x7000, 0x8000}) {
+				t.Fatalf("CPU mapping addresses %v, want unchanged oldest-first records", got)
+			}
+			if got := mappingRound2Validities(client); !slices.Equal(got, []bool{tc.wantValid, true}) {
+				t.Errorf("CPU mapping validity %v, want [%v true]", got, tc.wantValid)
+			}
+			if got := client.cpuMappingIndexLocked(mappingRound2Handle(21), 0x7000); got != 0 {
+				t.Errorf("oldest mapping index %d, want 0", got)
 			}
 		})
 	}

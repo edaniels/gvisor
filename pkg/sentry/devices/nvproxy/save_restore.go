@@ -183,6 +183,25 @@ func (nvp *nvproxy) beforeSave() {
 			}
 		}
 	}
+	// Timers keep running while the sandbox is paused. Waiting
+	// GF100_TIMED_SEMAPHORE_SW releases are not saved, so write them now, as a
+	// flush does, and stop their timers before memory is saved. Taking only
+	// objsMu here is free of the inversion with clientsMu above. A released
+	// client's releases are not written, as timedSemaphore.timerFired does
+	// not write them.
+	for _, client := range nvp.clients {
+		client.objsMu.Lock()
+		if client.released {
+			client.objsMu.Unlock()
+			continue
+		}
+		for _, obj := range client.resources {
+			if ts, ok := obj.impl.(*timedSemaphore); ok {
+				ts.flushForSaveLocked()
+			}
+		}
+		client.objsMu.Unlock()
+	}
 }
 
 // afterLoad is invoked by stateify.
@@ -389,6 +408,14 @@ func (o *rmAllocObject) Restore(ctx goContext.Context) error {
 	return o.params.restore()
 }
 
+// Restore implements restorableObjectImpl.Restore. A GF100_TIMED_SEMAPHORE_SW
+// exists only in nvproxy, so there is nothing to recreate in the driver. The
+// restored sandbox's mappings are not recorded again, so its releases are
+// not written until the application maps their memory again.
+func (ts *timedSemaphore) Restore(ctx goContext.Context) error {
+	return nil
+}
+
 // Restore implements restorableObjectImpl.Restore.
 func (c *rootClient) Restore(ctx goContext.Context) error {
 	// For root clients, the requested handle need to be passed as hRoot rather
@@ -401,5 +428,13 @@ func (c *rootClient) Restore(ctx goContext.Context) error {
 	// RS_COMPATABILITY_MODE is defined to 1 in src/nvidia/Makefile.
 	temp := c.params
 	temp.ioctlParams.HRoot = c.handle
+	c.setRestoredControlFile()
 	return temp.restore()
+}
+
+// setRestoredControlFile sets c.controlFile to the file that allocates c again
+// on restore. Its reopened host file has no registered control file, so RM
+// identifies the restored client's allocator by that file.
+func (c *rootClient) setRestoredControlFile() {
+	c.controlFile = c.params.fd
 }

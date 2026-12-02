@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
@@ -133,6 +134,30 @@ type frontendFD struct {
 	// clients are handles of clients owned by this frontendFD. clients is
 	// protected by dev.nvp.clientsMu.
 	clients map[*rootClient]struct{}
+
+	// registerMu is held across NV_ESC_REGISTER_FD and the allocation of a
+	// root client through this file, each with its RM ioctl, so that a
+	// client's controlFile is the file that RM identified its allocator by.
+	registerMu sync.Mutex `state:"nosave"`
+
+	// registeredControlFile is the control file that NV_ESC_REGISTER_FD
+	// registered on this file, or nil. RM refuses a second registration, and
+	// a restored sandbox's host files have none. It is written with both
+	// registerMu and dev.nvp.clientsMu locked, and read with either locked.
+	registeredControlFile *frontendFD `state:"nosave"`
+}
+
+// controlFileLocked returns the file that RM identifies the callers of fd by,
+// as src/nvidia/arch/nvalloc/unix/src/escape.c:RmIoctl() sets
+// API_SECURITY_INFO.clientOSInfo. This is the control file registered on fd,
+// or else fd.
+//
+// fd.dev.nvp.clientsMu must be locked.
+func (fd *frontendFD) controlFileLocked() *frontendFD {
+	if fd.registeredControlFile != nil {
+		return fd.registeredControlFile
+	}
+	return fd
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -429,7 +454,34 @@ func frontendRegisterFD(fi *frontendIoctlState) (uintptr, error) {
 	}
 	ioctlParams.CtlFD = ctlFile.hostFD
 	// The returned ctl_fd can't change, so skip copying out.
-	return frontendIoctlInvokeNoStatus(fi, &ioctlParams)
+	return registerControlFile(fi.fd, ctlFile, func() (uintptr, error) {
+		return frontendIoctlInvokeNoStatus(fi, &ioctlParams)
+	})
+}
+
+// registerControlFile makes the NV_ESC_REGISTER_FD of control file ctlFile on
+// fd with invoke, which invokes RM, and returns invoke's results. RM fails the
+// ioctl unless it registers ctlFile, so registerControlFile records ctlFile as
+// fd's registered control file only if invoke succeeds. fd.registerMu is held
+// across the ioctl and the record.
+func registerControlFile(fd, ctlFile *frontendFD, invoke func() (uintptr, error)) (uintptr, error) {
+	fd.registerMu.Lock()
+	defer fd.registerMu.Unlock()
+	n, err := invoke()
+	if err == nil {
+		fd.setRegisteredControlFile(ctlFile)
+	}
+	return n, err
+}
+
+// setRegisteredControlFile records that NV_ESC_REGISTER_FD registered control
+// file ctl on fd.
+//
+// fd.registerMu must be locked.
+func (fd *frontendFD) setRegisteredControlFile(ctl *frontendFD) {
+	fd.dev.nvp.clientsMu.Lock()
+	defer fd.dev.nvp.clientsMu.Unlock()
+	fd.registeredControlFile = ctl
 }
 
 // frontendExportToDMABufFD handles NV_ESC_EXPORT_TO_DMABUF_FD. CUDA uses this
@@ -711,17 +763,19 @@ func allocMemorySystem(ctx context.Context, nvp *nvproxy, mapFile *frontendFD, i
 	defer func() { ioctlParams.FD = origFD }()
 	n, err := invoke()
 	allocated := err == nil && ioctlParams.Params.Status == nvgpu.NV_OK
-	if allocated {
-		nvp.objAdd(ctx, client, ioctlParams.Params.HObjectNew, ioctlParams.Params.HClass, &miscObject{}, ioctlParams.Params.HObjectParent)
-		if createMmapCtx {
+	if createMmapCtx {
+		if allocated {
 			mapFile.memmapFile.mmapLength = ioctlParams.Params.Limit + 1
 			mapFile.memmapFile.memType = getMemoryType(ctx, mapFile.dev, nvgpu.NVOS33_FLAGS_CACHING_TYPE_DEFAULT)
 		}
-	}
-	// The caller's copy out may fault on a mapping of mapFile, whose
-	// MapInternal takes mmapMu.
-	if createMmapCtx {
+		// The caller's copy out may fault on a mapping of mapFile, whose
+		// MapInternal takes mmapMu. objAdd may free a
+		// GF100_TIMED_SEMAPHORE_SW whose handle the new object takes, which
+		// takes clientsMu, so it runs after the unlock too.
 		mapFile.memmapFile.mmapMu.Unlock()
+	}
+	if allocated {
+		nvp.objAdd(ctx, client, ioctlParams.Params.HObjectNew, ioctlParams.Params.HClass, &miscObject{}, ioctlParams.Params.HObjectParent)
 		// With display, record the mapping that mapFile now holds, as
 		// rmMapMemory records one that NV_ESC_RM_MAP_MEMORY makes. Recording
 		// it may take mmapMu.
@@ -731,7 +785,7 @@ func allocMemorySystem(ctx context.Context, nvp *nvproxy, mapFile *frontendFD, i
 		// mapping fails, in
 		// src/nvidia/interface/deprecated/rmapi_deprecated_allocmemory.c:_rmAllocMemorySystem(),
 		// so the mapping is writable if mapFileWritable allows it.
-		if allocated && ioctlParams.Params.PMemory != 0 && nvp.capsEnabled&nvconf.CapDisplay != 0 {
+		if createMmapCtx && ioctlParams.Params.PMemory != 0 && nvp.capsEnabled&nvconf.CapDisplay != 0 {
 			client.recordCPUMappingLocked(&mapFile.memmapFile, ioctlParams.Params.HObjectParent, ioctlParams.Params.HObjectNew, 0, ioctlParams.Params.Limit+1, ioctlParams.Params.PMemory, mapFileWritable(mapFile))
 		}
 	}
@@ -1009,6 +1063,69 @@ func rmDupObject(fi *frontendIoctlState) (uintptr, error) {
 	return n, nil
 }
 
+// freeLocked frees the object that ioctlParams names in client, for
+// NV_ESC_RM_FREE by fd. It invokes RM through invoke, unless the object exists
+// only in nvproxy, which nvproxy frees without RM after RM's file and client
+// checks. It returns the results of invoke and the releases to run once
+// client.objsMu is unlocked. For an object that exists only in nvproxy, it
+// returns EINVAL if fd is not a file of the control device, as RM refuses
+// NV_ESC_RM_FREE on other files.
+//
+// client.objsMu must be locked.
+func freeLocked(ctx context.Context, nvp *nvproxy, fd *frontendFD, client *rootClient, ioctlParams *nvgpu.NVOS00_PARAMETERS, invoke func() (uintptr, error)) (uintptr, []func(), error) {
+	var (
+		n   uintptr
+		err error
+	)
+	switch {
+	case !client.usedOnlyByNvproxyLocked(ioctlParams.HObjectOld):
+		n, err = invoke()
+	case !fd.dev.isCtlDevice():
+		err = linuxerr.EINVAL
+	case !nvp.fileMayUseClient(fd, client):
+		ioctlParams.Status = nvgpu.NV_ERR_INVALID_CLIENT
+	default:
+		ioctlParams.Status = nvgpu.NV_OK
+	}
+	var deferReleases []func()
+	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
+		deferReleases = nvp.objFree(ctx, client, ioctlParams.HObjectOld)
+	}
+	return n, deferReleases, err
+}
+
+// refuseAllocOfNvproxyObjectLocked sets ioctlParams.Status for
+// NV_ESC_RM_ALLOC by fd with the handle of an object in client that exists
+// only in nvproxy, which RM would refuse as a duplicate if it knew the object,
+// after the checks that RM makes first and that depend on neither the class
+// nor the GPU. It returns EINVAL if fd is not a file of the control device,
+// unless the class is NV01_EVENT_OS_EVENT, the only event class that nvproxy
+// allocates, since src/nvidia/arch/nvalloc/unix/src/escape.c:RmIoctl()
+// refuses NV_ESC_RM_ALLOC of classes other than events on other files.
+// Otherwise it sets NV_ERR_INVALID_CLIENT if fd may not use client,
+// NV_ERR_OBJECT_NOT_FOUND for a parent that names no object, and
+// NV_ERR_INSERT_DUPLICATE_NAME for any other allocation. The checks of
+// src/nvidia/src/kernel/rmapi/alloc_free.c:serverAllocResourceUnderLock()
+// that depend on the class or the GPU, such as the classes its parent may
+// have, also come before the duplicate in RM, and nvproxy does not make them.
+//
+// client.objsMu must be locked.
+func refuseAllocOfNvproxyObjectLocked(nvp *nvproxy, fd *frontendFD, client *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS) error {
+	if !fd.dev.isCtlDevice() && ioctlParams.HClass != nvgpu.NV01_EVENT_OS_EVENT {
+		return linuxerr.EINVAL
+	}
+	_, parentFound := client.resources[ioctlParams.HObjectParent]
+	switch {
+	case !nvp.fileMayUseClient(fd, client):
+		ioctlParams.Status = nvgpu.NV_ERR_INVALID_CLIENT
+	case !parentFound:
+		ioctlParams.Status = nvgpu.NV_ERR_OBJECT_NOT_FOUND
+	default:
+		ioctlParams.Status = nvgpu.NV_ERR_INSERT_DUPLICATE_NAME
+	}
+	return nil
+}
+
 func rmFree(fi *frontendIoctlState) (uintptr, error) {
 	var ioctlParams nvgpu.NVOS00_PARAMETERS
 	if fi.ioctlParamsSize != nvgpu.SizeofNVOS00Parameters {
@@ -1022,11 +1139,9 @@ func rmFree(fi *frontendIoctlState) (uintptr, error) {
 	if client == nil {
 		return 0, frontendFailWithStatus(fi, &ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
-	n, err := frontendIoctlInvoke(fi, &ioctlParams)
-	var deferReleases []func()
-	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
-		deferReleases = fi.fd.dev.nvp.objFree(fi.ctx, client, ioctlParams.HObjectOld)
-	}
+	n, deferReleases, err := freeLocked(fi.ctx, fi.fd.dev.nvp, fi.fd, client, &ioctlParams, func() (uintptr, error) {
+		return frontendIoctlInvoke(fi, &ioctlParams)
+	})
 	unlock()
 	for _, release := range deferReleases {
 		release()
@@ -1599,26 +1714,36 @@ func rmAllocRootClient(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMET
 	if !ioctlParams.HClass.IsRootClient() {
 		panic(fmt.Sprintf("rmAllocRootClient() was invoked with HClass whose IsRootClient()==false: %#x", ioctlParams.HClass))
 	}
+	fi.fd.registerMu.Lock()
+	defer fi.fd.registerMu.Unlock()
 	return rmAllocSimpleParams(fi, ioctlParams, isNVOS64, func(fi *frontendIoctlState, _ *rootClient, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *nvgpu.Handle) {
-		client := newRootClient(fi.fd, ioctlParams, rightsRequested, allocParams)
-		// Record the root object under client.objsMu before publishing
-		// client in nvp.clients, so no concurrent lookup can observe an
-		// uninitialized client.handle or client.resources map.
-		client.objsMu.Lock()
-		fi.fd.dev.nvp.objAdd(fi.ctx, client, ioctlParams.HObjectNew, ioctlParams.HClass, client, nvgpu.Handle{Val: nvgpu.NV01_NULL_OBJECT} /* parentH */)
-		nvp := fi.fd.dev.nvp
-		nvp.clientsMu.Lock()
-		if _, ok := nvp.clients[ioctlParams.HObjectNew]; ok {
-			fi.ctx.Warningf("nvproxy: client handle %v already in use", ioctlParams.HObjectNew)
-		}
-		nvp.clients[ioctlParams.HObjectNew] = client
-		if fi.fd.clients == nil {
-			fi.fd.clients = make(map[*rootClient]struct{})
-		}
-		fi.fd.clients[client] = struct{}{}
-		nvp.clientsMu.Unlock()
-		client.objsMu.Unlock()
+		addRootClient(fi.ctx, fi.fd, newRootClient(fi.fd, ioctlParams, rightsRequested, allocParams), ioctlParams.HObjectNew, ioctlParams.HClass)
 	})
+}
+
+// addRootClient adds client, which RM allocated through fd with handle h and
+// class, to nvproxy. RM identifies the client's allocator by fd's control
+// file, in src/nvidia/src/kernel/rmapi/client.c:rmclientConstruct_IMPL().
+//
+// fd.registerMu must be locked.
+func addRootClient(ctx context.Context, fd *frontendFD, client *rootClient, h nvgpu.Handle, class nvgpu.ClassID) {
+	nvp := fd.dev.nvp
+	// Record the root object under client.objsMu before publishing client in
+	// nvp.clients, so that a lookup of the client finds its root object.
+	client.objsMu.Lock()
+	defer client.objsMu.Unlock()
+	nvp.objAdd(ctx, client, h, class, client, nvgpu.Handle{Val: nvgpu.NV01_NULL_OBJECT} /* parentH */)
+	nvp.clientsMu.Lock()
+	defer nvp.clientsMu.Unlock()
+	client.controlFile = fd.controlFileLocked()
+	if _, ok := nvp.clients[h]; ok {
+		ctx.Warningf("nvproxy: client handle %v already in use", h)
+	}
+	nvp.clients[h] = client
+	if fd.clients == nil {
+		fd.clients = make(map[*rootClient]struct{})
+	}
+	fd.clients[client] = struct{}{}
 }
 
 func rmAllocEventOSEvent(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS64_PARAMETERS, isNVOS64 bool) (uintptr, error) {
@@ -2070,7 +2195,7 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 		return 0, linuxerr.EINVAL
 	}
 
-	n, err := mapMemoryAndRecord(fi.ctx, fi.fd.dev.nvp, mapFile, &ioctlParams, func() (uintptr, error) {
+	n, err := mapMemoryAndRecord(fi.ctx, fi.fd.dev.nvp, fi.fd, mapFile, &ioctlParams, func() (uintptr, error) {
 		return rmMapMemoryInvoke(fi, mapFile, &ioctlParams)
 	})
 	if err != nil {
@@ -2085,14 +2210,20 @@ func rmMapMemory(fi *frontendIoctlState) (uintptr, error) {
 }
 
 // mapMemoryAndRecord makes the NV_ESC_RM_MAP_MEMORY of ioctlParams through
-// mapFile with invoke, which invokes RM, and returns invoke's results. With
-// display, it records a successful mapping, through which nvproxy makes writes
-// that RM makes through its kernel mapping of the memory. An RM-reported
-// failure makes existing files at the same memory and address ineligible for
-// lookup, since rollback may have removed an older mapping. The client's
-// objsMu is held across the ioctl, so the memory cannot be freed and its
-// handle reused before the record.
-func mapMemoryAndRecord(ctx context.Context, nvp *nvproxy, mapFile *frontendFD, ioctlParams *nvgpu.IoctlNVOS33ParametersWithFD, invoke func() (uintptr, error)) (uintptr, error) {
+// mapFile on behalf of callingFile with invoke, which invokes RM, and returns
+// invoke's results. With display, it records a successful mapping, through
+// which nvproxy makes writes that RM makes through its kernel mapping of the
+// memory. An RM-reported failure by a caller that passes strict file-client
+// validation makes existing files at the same memory and address ineligible
+// for lookup, since rollback may have removed an older mapping. The calling
+// file's registerMu is held across the ioctl and record update, so registration
+// cannot change the caller identity. The client's objsMu is held across the
+// ioctl, so the memory cannot be freed and its handle reused before the record.
+func mapMemoryAndRecord(ctx context.Context, nvp *nvproxy, callingFile, mapFile *frontendFD, ioctlParams *nvgpu.IoctlNVOS33ParametersWithFD, invoke func() (uintptr, error)) (uintptr, error) {
+	if nvp.capsEnabled&nvconf.CapDisplay != 0 {
+		callingFile.registerMu.Lock()
+		defer callingFile.registerMu.Unlock()
+	}
 	var client *rootClient
 	unlock := func() {}
 	if nvp.capsEnabled&nvconf.CapDisplay != 0 {
@@ -2106,7 +2237,7 @@ func mapMemoryAndRecord(ctx context.Context, nvp *nvproxy, mapFile *frontendFD, 
 		if ioctlParams.Params.Status == nvgpu.NV_OK {
 			writable := ioctlParams.Params.Flags&nvgpu.NVOS33_FLAGS_ACCESS_MASK != nvgpu.NVOS33_FLAGS_ACCESS_READ_ONLY && mapFileWritable(mapFile)
 			client.recordCPUMappingLocked(&mapFile.memmapFile, ioctlParams.Params.HDevice, ioctlParams.Params.HMemory, ioctlParams.Params.Offset, ioctlParams.Params.Length, ioctlParams.Params.PLinearAddress, writable)
-		} else {
+		} else if nvp.fileMayUseClient(callingFile, client) {
 			client.makeCPUMappingsAmbiguousLocked(ioctlParams.Params.HMemory, ioctlParams.Params.PLinearAddress)
 		}
 	}
