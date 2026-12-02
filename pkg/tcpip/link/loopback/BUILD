@@ -1,5 +1,5 @@
 load("//pkg/sync/locking:locking.bzl", "declare_rwmutex")
-load("//tools:defs.bzl", "go_library")
+load("//tools:defs.bzl", "go_library", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -23,6 +23,18 @@ go_library(
     deps = [
         "//pkg/sync",
         "//pkg/sync/locking",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/stack",
+    ],
+)
+
+go_test(
+    name = "loopback_test",
+    srcs = ["loopback_test.go"],
+    embed = [":loopback"],
+    deps = [
+        "//pkg/buffer",
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/stack",

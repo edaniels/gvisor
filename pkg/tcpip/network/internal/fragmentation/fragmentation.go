@@ -327,14 +327,18 @@ func (f *Fragmentation) releaseReassemblersLocked() {
 
 // PacketFragmenter is the book-keeping struct for packet fragmentation.
 type PacketFragmenter struct {
-	transportHeader    []byte
-	data               buffer.Buffer
-	reserve            int
-	fragmentPayloadLen int
-	fragmentCount      int
-	currentFragment    int
-	fragmentOffset     int
-	mark               uint32
+	transportHeader             []byte
+	data                        buffer.Buffer
+	reserve                     int
+	fragmentPayloadLen          int
+	fragmentCount               int
+	currentFragment             int
+	fragmentOffset              int
+	mark                        uint32
+	transportProtocolNumber     tcpip.TransportProtocolNumber
+	transportChecksumSuppressed bool
+	writeResult                 *stack.UDPWriteResult
+	aggregate                   *stack.PacketBuffer
 }
 
 // MakePacketFragmenter prepares the struct needed for packet fragmentation.
@@ -359,13 +363,21 @@ func MakePacketFragmenter(pkt *stack.PacketBuffer, fragmentPayloadLen uint32, re
 	pktBuf := pkt.Data().ToBuffer()
 	fragmentableData.Merge(&pktBuf)
 	fragmentCount := (uint32(fragmentableData.Size()) + fragmentPayloadLen - 1) / fragmentPayloadLen
+	var aggregate *stack.PacketBuffer
+	if pkt.GSOOptions.WriteResult != nil {
+		aggregate = pkt
+	}
 
 	return PacketFragmenter{
-		data:               fragmentableData,
-		reserve:            reserve,
-		fragmentPayloadLen: int(fragmentPayloadLen),
-		fragmentCount:      int(fragmentCount),
-		mark:               pkt.Mark,
+		data:                        fragmentableData,
+		reserve:                     reserve,
+		fragmentPayloadLen:          int(fragmentPayloadLen),
+		fragmentCount:               int(fragmentCount),
+		mark:                        pkt.Mark,
+		transportProtocolNumber:     pkt.TransportProtocolNumber,
+		transportChecksumSuppressed: pkt.TransportChecksumSuppressed,
+		writeResult:                 pkt.GSOOptions.WriteResult,
+		aggregate:                   aggregate,
 	}
 }
 
@@ -387,6 +399,12 @@ func (pf *PacketFragmenter) BuildNextFragment() (*stack.PacketBuffer, int, int, 
 		ReserveHeaderBytes: pf.reserve,
 		Mark:               pf.mark,
 	})
+	fragPkt.TransportProtocolNumber = pf.transportProtocolNumber
+	fragPkt.TransportChecksumSuppressed = pf.transportChecksumSuppressed
+	fragPkt.GSOOptions.WriteResult = pf.writeResult
+	if pf.aggregate != nil {
+		fragPkt.RetainUntilRelease(pf.aggregate)
+	}
 
 	// Copy data for the fragment.
 	copied := fragPkt.Data().ReadFrom(&pf.data, pf.fragmentPayloadLen)

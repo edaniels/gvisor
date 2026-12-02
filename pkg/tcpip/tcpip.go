@@ -639,6 +639,13 @@ type SendableControlMessages struct {
 
 	// IPv6PacketInfo holds interface and address data on an incoming packet.
 	IPv6PacketInfo IPv6PacketInfo
+
+	// GSOSize is the payload size of each datagram a UDP write is split
+	// into, as UDP_SEGMENT sets it. Zero sends the write as one datagram.
+	GSOSize uint16
+
+	// NoCheck6Tx suppresses UDP checksum generation for IPv6 writes.
+	NoCheck6Tx bool
 }
 
 // ReceivableControlMessages contains socket control messages that can be
@@ -1030,6 +1037,10 @@ const (
 	// IPv6MulticastInterfaceOption is used to set/get the NIC used for
 	// IPv6 multicast Tx.
 	IPv6MulticastInterfaceOption
+
+	// IPv6MTUDiscoverOption is used to set/get the IPv6 path MTU discovery
+	// setting.
+	IPv6MTUDiscoverOption
 )
 
 const (
@@ -1063,6 +1074,14 @@ const (
 	// PMTUDiscoveryProbe is a setting of the MTUDiscoverOption to set DF
 	// but ignore path MTU.
 	PMTUDiscoveryProbe
+
+	// PMTUDiscoveryInterface is a setting of the MTUDiscoverOption to use the
+	// outgoing interface MTU.
+	PMTUDiscoveryInterface
+
+	// PMTUDiscoveryOmit is a setting of the MTUDiscoverOption to omit path MTU
+	// discovery.
+	PMTUDiscoveryOmit
 )
 
 // GettableNetworkProtocolOption is a marker interface for network protocol
@@ -1634,6 +1653,9 @@ type Route struct {
 	// If MTU is 0, this field is ignored and the MTU of the NIC for which this route
 	// is configured is used for egress packets.
 	MTU uint32
+
+	// MTULocked prevents path MTU discovery from changing this route's MTU.
+	MTULocked bool
 }
 
 // String implements the fmt.Stringer interface.

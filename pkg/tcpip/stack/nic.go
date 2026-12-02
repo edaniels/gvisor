@@ -480,6 +480,18 @@ func (n *nic) WritePacket(r *Route, pkt *PacketBuffer) tcpip.Error {
 		pkt.EgressRoute = routeInfo
 		return n.writePacket(pkt)
 	case *tcpip.ErrWouldBlock:
+		var mtuErr tcpip.Error
+		// Check the final route's segment size before resolution can retain the aggregate.
+		if r.Loop()&PacketLoop == 0 && !n.IsLoopback() && IsUDPGSO(pkt) {
+			writer, ok := n.networkEndpoints[pkt.NetworkProtocolNumber].(UDPPacketFragmentWriter)
+			if !ok {
+				panic("UDP GSO network endpoint cannot check segment MTU")
+			}
+			mtuErr = writer.CheckUDPPacketMTU(pkt)
+			if mtuErr != nil && (pkt.NetworkProtocolNumber != header.IPv6ProtocolNumber || !writer.HasFittingUDPSegment(pkt)) {
+				return mtuErr
+			}
+		}
 		// As per relevant RFCs, we should queue packets while we wait for link
 		// resolution to complete.
 		//
@@ -497,7 +509,11 @@ func (n *nic) WritePacket(r *Route, pkt *PacketBuffer) tcpip.Error {
 		//   SHOULD be limited to some small value. When a queue overflows, the new
 		//   arrival SHOULD replace the oldest entry. Once address resolution
 		//   completes, the node transmits any queued packets.
-		return n.linkResQueue.enqueue(r, pkt)
+		err := n.linkResQueue.enqueue(r, pkt)
+		if mtuErr != nil {
+			return mtuErr
+		}
+		return err
 	default:
 		return err
 	}
@@ -516,6 +532,17 @@ func (n *nic) WritePacketToRemote(remoteLinkAddr tcpip.LinkAddress, pkt *PacketB
 }
 
 func (n *nic) writePacket(pkt *PacketBuffer) tcpip.Error {
+	if pkt.EgressRoute.Loop != PacketLoop && !n.IsLoopback() && IsUDPGSO(pkt) {
+		writer, ok := n.networkEndpoints[pkt.NetworkProtocolNumber].(UDPPacketFragmentWriter)
+		if !ok {
+			panic("UDP GSO network endpoint cannot write fragments")
+		}
+		return WriteUDPSegments(pkt, writer.WritePacketWithFragments)
+	}
+	return n.writePacketOnLink(pkt)
+}
+
+func (n *nic) writePacketOnLink(pkt *PacketBuffer) tcpip.Error {
 	n.NetworkLinkEndpoint.AddHeader(pkt)
 	return n.writeRawPacket(pkt)
 }
@@ -901,7 +928,7 @@ func (n *nic) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Pa
 		return
 	}
 
-	pkt.RXChecksumValidated = n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
+	pkt.RXChecksumValidated = !pkt.TransportChecksumSuppressed && n.NetworkLinkEndpoint.Capabilities()&CapabilityRXChecksumOffload != 0
 
 	if n.deliverLinkPackets {
 		n.DeliverLinkPacket(protocol, pkt)
@@ -920,17 +947,20 @@ func (n *nic) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *Packe
 	}()
 	deliverPacketEPs := func(ep PacketEndpoint) {
 		if packetEPPkt == nil {
-			// Packet endpoints hold the full packet.
-			//
-			// We perform a deep copy because higher-level endpoints may point to
-			// the middle of a view that is held by a packet endpoint. Save/Restore
-			// does not support overlapping slices and will panic in this case.
+			// Packet endpoints hold the full packet. UDP GSO segments share
+			// aggregate backing, so their capture data needs a deep copy.
 			//
 			// TODO(https://gvisor.dev/issue/6517): Avoid this copy once S/R supports
 			// overlapping slices (e.g. by passing a shallow copy of pkt to the packet
 			// endpoint).
+			payload := BufferSince(pkt.LinkHeader())
+			if pkt.GSOOptions.WriteResult != nil {
+				deepPayload := payload.DeepClone()
+				payload.Release()
+				payload = deepPayload
+			}
 			packetEPPkt = NewPacketBuffer(PacketBufferOptions{
-				Payload: BufferSince(pkt.LinkHeader()),
+				Payload: payload,
 			})
 			// If a link header was populated in the original packet buffer, then
 			// populate it in the packet buffer we provide to packet endpoints as

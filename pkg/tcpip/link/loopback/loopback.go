@@ -117,9 +117,23 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		// In order to properly loop back to the inbound side we must create a
 		// fresh packet that only contains the underlying payload with no headers
 		// or struct fields set.
+		clone := pkt
+		if pkt.GSOOptions.WriteResult != nil {
+			clone = stack.CloneForUDPWrite(pkt)
+		}
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: pkt.ToBuffer(),
+			Payload: clone.ToBuffer(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		if clone.TransportProtocolNumber == header.UDPProtocolNumber {
+			newPkt.GSOOptions = clone.GSOOptions
+			if clone != pkt {
+				newPkt.RetainUntilRelease(clone)
+			}
+		}
+		if clone != pkt {
+			clone.DecRef()
+		}
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
 		}

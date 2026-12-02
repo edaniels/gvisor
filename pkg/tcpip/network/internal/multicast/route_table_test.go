@@ -189,6 +189,39 @@ func TestGetRouteResultStates(t *testing.T) {
 	}
 }
 
+func TestPendingRouteRetainsUDPWriteAggregate(t *testing.T) {
+	table := RouteTable{}
+	defer table.Close()
+	if err := table.Init(defaultConfig()); err != nil {
+		t.Fatalf("table.Init: %v", err)
+	}
+
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData([]byte("udp")),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.TransportProtocolNumber = 17
+	pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult()
+	if _, ok := table.GetRouteOrInsertPending(defaultRouteKey, pkt); !ok {
+		t.Fatal("table.GetRouteOrInsertPending rejected a packet")
+	}
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatalf("aggregate released with a pending multicast copy = %d, want 0", released)
+	}
+	pending := table.AddInstalledRoute(defaultRouteKey, table.NewInstalledRoute(defaultRoute))
+	if len(pending) != 1 {
+		t.Fatalf("pending packet count = %d, want 1", len(pending))
+	}
+	pending[0].DecRef()
+	if released != 1 {
+		t.Errorf("aggregate released after pending copy release = %d, want 1", released)
+	}
+}
+
 func TestPendingRouteExpiration(t *testing.T) {
 	pkt := newPacketBuffer("foo")
 	defer pkt.DecRef()

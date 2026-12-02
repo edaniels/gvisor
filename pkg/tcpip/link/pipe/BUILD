@@ -33,5 +33,10 @@ go_test(
     name = "pipe_test",
     srcs = ["pipe_test.go"],
     embed = [":pipe"],
-    deps = ["//pkg/tcpip"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/stack",
+    ],
 )

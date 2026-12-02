@@ -18,6 +18,11 @@ import (
 	"sync"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/sentry/ktime"
+	"gvisor.dev/gvisor/pkg/sentry/socket"
+	"gvisor.dev/gvisor/pkg/syserr"
+	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
 )
 
@@ -48,5 +53,76 @@ func TestConcurrentReadiness(t *testing.T) {
 	}
 	if got := s.eventInfo.Ready.Load(); got != uint64(common) {
 		t.Errorf("cached readiness = %#x, want %#x", got, common)
+	}
+}
+
+func TestSetSockOptRefusesUDPSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		family   int
+		skType   linux.SockType
+		protocol int
+		optVal   []byte
+		want     *syserr.Error
+	}{
+		{name: "IPv4 UDP", family: linux.AF_INET, skType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP, optVal: make([]byte, 4), want: syserr.ErrProtocolNotAvailable},
+		{name: "IPv6 UDP default protocol", family: linux.AF_INET6, skType: linux.SOCK_DGRAM, optVal: make([]byte, 4), want: syserr.ErrProtocolNotAvailable},
+		{name: "UDP short optval", family: linux.AF_INET, skType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP, optVal: make([]byte, 2), want: syserr.ErrInvalidArgument},
+		{name: "TCP", family: linux.AF_INET, skType: linux.SOCK_STREAM, protocol: linux.IPPROTO_TCP, optVal: make([]byte, 2), want: syserr.ErrProtocolNotAvailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := socketOperations{family: tc.family, skType: tc.skType, protocol: tc.protocol}
+			if got := s.SetSockOpt(nil, linux.SOL_UDP, linux.UDP_SEGMENT, tc.optVal); got != tc.want {
+				t.Errorf("SetSockOpt(SOL_UDP, UDP_SEGMENT, %d bytes) = %v, want %v", len(tc.optVal), got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetSockOptRefusesUDPSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		family   int
+		skType   linux.SockType
+		protocol int
+		outLen   int
+	}{
+		{name: "IPv4 UDP", family: linux.AF_INET, skType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP, outLen: 4},
+		{name: "IPv6 UDP default protocol", family: linux.AF_INET6, skType: linux.SOCK_DGRAM, outLen: 4},
+		{name: "UDP zero optlen", family: linux.AF_INET, skType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP},
+		{name: "TCP", family: linux.AF_INET, skType: linux.SOCK_STREAM, protocol: linux.IPPROTO_TCP, outLen: 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := socketOperations{family: tc.family, skType: tc.skType, protocol: tc.protocol}
+			// Without a plugin, the backend entrypoints panic, so this also
+			// checks that the plugin is not asked.
+			if _, got := s.GetSockOpt(nil, linux.SOL_UDP, linux.UDP_SEGMENT, 0, tc.outLen); got != syserr.ErrProtocolNotAvailable {
+				t.Errorf("GetSockOpt(SOL_UDP, UDP_SEGMENT, %d bytes) error = %v, want %v", tc.outLen, got, syserr.ErrProtocolNotAvailable)
+			}
+		})
+	}
+}
+
+func TestSendMsgRefusesUDPSegment(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		family int
+		flags  int
+	}{
+		{name: "IPv4 blocking", family: linux.AF_INET},
+		{name: "IPv6 nonblocking", family: linux.AF_INET6, flags: linux.MSG_DONTWAIT},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := socketOperations{family: tc.family, skType: linux.SOCK_DGRAM, protocol: linux.IPPROTO_UDP}
+			var cms socket.ControlMessages
+			cms.IP.HasGSOSize = true
+			cms.IP.GSOSize = 600
+			// Without a plugin, the backend entrypoints panic, so this also
+			// checks that nothing is sent.
+			n, err := s.SendMsg(nil, usermem.BytesIOSequence(make([]byte, 1200)), nil, tc.flags, false, ktime.Time{}, cms)
+			if n != 0 || err != syserr.ErrInvalidArgument {
+				t.Errorf("SendMsg(1200 bytes, UDP_SEGMENT 600) = (%d, %v), want (0, %v)", n, err, syserr.ErrInvalidArgument)
+			}
+		})
 	}
 }

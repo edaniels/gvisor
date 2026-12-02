@@ -30,6 +30,22 @@ go_library(
 )
 
 go_test(
+    name = "network_internal_test",
+    size = "small",
+    srcs = ["route_cache_test.go"],
+    embed = [":network"],
+    deps = [
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/network/ipv6",
+        "//pkg/tcpip/stack",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
     name = "network_test",
     size = "small",
     srcs = ["endpoint_test.go"],

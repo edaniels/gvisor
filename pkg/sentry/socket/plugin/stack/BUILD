@@ -56,5 +56,12 @@ go_test(
         "socket_test.go",
     ],
     embed = [":stack"],
-    deps = ["//pkg/waiter"],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/sentry/ktime",
+        "//pkg/sentry/socket",
+        "//pkg/syserr",
+        "//pkg/usermem",
+        "//pkg/waiter",
+    ],
 )

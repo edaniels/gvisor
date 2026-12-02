@@ -59,6 +59,8 @@ type SockOpt struct {
 //   - SO_SNDTIMEOU, SO_RCVTIMEO are handled internally by setting the embedded
 //     socket.SendReceiveTimeout.
 var SockOpts = []SockOpt{
+	{linux.SOL_UDP, linux.UDP_NO_CHECK6_TX, sizeofInt32, true, true, true},
+	{linux.SOL_UDPLITE, linux.UDP_NO_CHECK6_TX, sizeofInt32, true, true, true},
 	{linux.SOL_IP, linux.IP_ADD_MEMBERSHIP, 0, false, true, false},
 	{linux.SOL_IP, linux.IP_DROP_MEMBERSHIP, 0, false, true, false},
 	{linux.SOL_IP, linux.IP_HDRINCL, sizeofInt32, true, true, false},
@@ -242,6 +244,20 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr
 			return nil
 		}
 	}
+	if level == linux.SOL_UDP || level == linux.SOL_UDPLITE {
+		// Only UDP sockets have SOL_UDP and SOL_UDPLITE options.
+		if !s.isUDP() {
+			return syserr.ErrProtocolNotAvailable
+		}
+		// UDP_SEGMENT is unavailable, as on a kernel without UDP GSO, because
+		// SendMsg refuses its control message.
+		if name == linux.UDP_SEGMENT {
+			if len(opt) < sizeofInt32 {
+				return syserr.ErrInvalidArgument
+			}
+			return syserr.ErrProtocolNotAvailable
+		}
+	}
 	sockOpt, ok := sockOptMap[levelName{uint64(level), uint64(name)}]
 	if !ok {
 		// Pretend to accept socket options we don't understand. This
@@ -270,4 +286,11 @@ func (s *Socket) SetSockOpt(t *kernel.Task, level, name int, opt []byte) *syserr
 		return syserr.FromError(errno)
 	}
 	return nil
+}
+
+// isUDP reports whether the socket is an IPv4 or IPv6 UDP socket.
+func (s *Socket) isUDP() bool {
+	return (s.family == linux.AF_INET || s.family == linux.AF_INET6) &&
+		s.stype == linux.SOCK_DGRAM &&
+		(s.protocol == 0 || s.protocol == linux.IPPROTO_UDP)
 }

@@ -606,6 +606,25 @@ func Parse(t *kernel.Task, socketOrEndpoint any, buf []byte, width uint) (socket
 			default:
 				return socket.ControlMessages{}, linuxerr.EINVAL
 			}
+		case linux.SOL_UDP:
+			// Sockets other than UDP sockets ignore SOL_UDP control
+			// messages, as in Linux.
+			if !isUDPSocket(socketOrEndpoint) {
+				break
+			}
+			switch h.Type {
+			case linux.UDP_SEGMENT:
+				var gsoSize primitive.Uint16
+				if length != gsoSize.SizeBytes() {
+					return socket.ControlMessages{}, linuxerr.EINVAL
+				}
+				gsoSize.UnmarshalUnsafe(buf)
+				cmsgs.IP.HasGSOSize = true
+				cmsgs.IP.GSOSize = uint16(gsoSize)
+
+			default:
+				return socket.ControlMessages{}, linuxerr.EINVAL
+			}
 		default:
 			return socket.ControlMessages{}, linuxerr.EINVAL
 		}
@@ -629,6 +648,18 @@ func Parse(t *kernel.Task, socketOrEndpoint any, buf []byte, width uint) (socket
 	}
 
 	return cmsgs, nil
+}
+
+// isUDPSocket reports whether socketOrEndpoint is an IPv4 or IPv6 UDP socket.
+func isUDPSocket(socketOrEndpoint any) bool {
+	s, ok := socketOrEndpoint.(socket.Socket)
+	if !ok {
+		return false
+	}
+	family, skType, protocol := s.Type()
+	return (family == linux.AF_INET || family == linux.AF_INET6) &&
+		skType == linux.SOCK_DGRAM &&
+		(protocol == 0 || protocol == linux.IPPROTO_UDP)
 }
 
 func makeCreds(t *kernel.Task, socketOrEndpoint any) SCMCredentials {

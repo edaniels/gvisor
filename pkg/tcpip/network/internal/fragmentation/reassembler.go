@@ -172,7 +172,7 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 			last:   last,
 			filled: true,
 			final:  currentHole.final,
-			pkt:    pkt.Clone(),
+			pkt:    stack.CloneForUDPWrite(pkt),
 		}
 		r.filled++
 		// For IPv6, it is possible to have different Protocol values between
@@ -187,7 +187,7 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 			if r.pkt != nil {
 				r.pkt.DecRef()
 			}
-			r.pkt = pkt.Clone()
+			r.pkt = stack.CloneForUDPWrite(pkt)
 			r.proto = proto
 		}
 		break
@@ -206,7 +206,7 @@ func (r *reassembler) process(first, last uint16, more bool, proto uint8, pkt *s
 		return cmp.Compare(a.first, b.first)
 	})
 
-	resPkt := r.holes[0].pkt.Clone()
+	resPkt := stack.CloneForUDPWrite(r.holes[0].pkt)
 	for i := 1; i < len(r.holes); i++ {
 		stack.MergeFragment(resPkt, r.holes[i].pkt)
 	}

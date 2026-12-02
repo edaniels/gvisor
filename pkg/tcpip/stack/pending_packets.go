@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
@@ -51,6 +52,17 @@ type packetsPendingLinkResolutionMu struct {
 	//
 	// +checklocks:packetsPendingLinkResolutionMutex
 	cancelChans []<-chan struct{}
+
+	// retainedBytes holds the independent clone storage and distinct UDP write
+	// charges of each packet queue.
+	//
+	// +checklocks:packetsPendingLinkResolutionMutex
+	retainedBytes map[<-chan struct{}]int
+
+	// writeCharges holds the number of pending clones for each UDP write result.
+	//
+	// +checklocks:packetsPendingLinkResolutionMutex
+	writeCharges map[<-chan struct{}]map[*UDPWriteResult]int
 }
 
 // packetsPendingLinkResolution is a queue of packets pending link resolution.
@@ -76,6 +88,8 @@ func (f *packetsPendingLinkResolution) init(nic *nic) {
 	defer f.mu.Unlock()
 	f.nic = nic
 	f.mu.packets = make(map[<-chan struct{}][]pendingPacket)
+	f.mu.retainedBytes = make(map[<-chan struct{}]int)
+	f.mu.writeCharges = make(map[<-chan struct{}]map[*UDPWriteResult]int)
 }
 
 // afterLoad is invoked by stateify.
@@ -83,6 +97,127 @@ func (f *packetsPendingLinkResolution) afterLoad(context.Context) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mu.packets = make(map[<-chan struct{}][]pendingPacket)
+	f.mu.retainedBytes = make(map[<-chan struct{}]int)
+	f.mu.writeCharges = make(map[<-chan struct{}]map[*UDPWriteResult]int)
+}
+
+// validateUDPWriteResultForSave returns an error when a pending write lacks
+// the originating endpoint identity needed after restore.
+func validateUDPWriteResultForSave(pkt *PacketBuffer) error {
+	result := pkt.GSOOptions.WriteResult
+	if result == nil {
+		return nil
+	}
+
+	if result.EndpointStats == nil {
+		return fmt.Errorf("pending UDP write result has no originating endpoint stats")
+	}
+	if result.WriteOwner == nil {
+		return fmt.Errorf("pending UDP write result has no originating endpoint")
+	}
+	return nil
+}
+
+func validateUDPWriteResultsForSave(pending []pendingPacket) error {
+	for _, p := range pending {
+		if err := validateUDPWriteResultForSave(p.pkt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateUDPWritePacketsForSave(packets []*PacketBuffer) error {
+	for _, pkt := range packets {
+		if err := validateUDPWriteResultForSave(pkt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type restoredUDPWriteCharge struct {
+	release   func()
+	remaining atomicbitops.Int64
+}
+
+func (c *restoredUDPWriteCharge) attach(pkt *PacketBuffer) {
+	pkt.onRelease = func() {
+		if c.remaining.Add(-1) == 0 {
+			c.release()
+		}
+	}
+}
+
+type udpWriteRestoreState struct {
+	charges map[*UDPWriteResult]*restoredUDPWriteCharge
+}
+
+func newUDPWriteRestoreState(pendingQueues [][]pendingPacket) *udpWriteRestoreState {
+	state := &udpWriteRestoreState{charges: make(map[*UDPWriteResult]*restoredUDPWriteCharge)}
+	for _, pending := range pendingQueues {
+		for _, p := range pending {
+			result := p.pkt.GSOOptions.WriteResult
+			if result == nil || result.EndpointStats == nil || p.pkt.onRelease != nil {
+				continue
+			}
+			if charge, ok := state.charges[result]; ok {
+				charge.remaining.Add(1)
+				continue
+			}
+			if result.WriteOwner == nil {
+				panic("pending UDP write result has no originating endpoint")
+			}
+			charge := result.SendBufferCharge
+			if charge == 0 {
+				charge = int64(p.pkt.ReservedHeaderBytes()) + int64(p.pkt.Data().Size())
+			}
+			restoredCharge := &restoredUDPWriteCharge{release: result.WriteOwner.RestorePendingUDPWrite(charge)}
+			restoredCharge.remaining.Store(1)
+			state.charges[result] = restoredCharge
+		}
+	}
+	return state
+}
+
+// restoreUDPWriteResults restores send-buffer ownership for pending packets
+// before link resolution restarts.
+func (s *Stack) restoreUDPWriteResults(pending []pendingPacket, state *udpWriteRestoreState) {
+	for _, p := range pending {
+		result := p.pkt.GSOOptions.WriteResult
+		if result == nil || result.EndpointStats == nil {
+			continue
+		}
+		if p.pkt.onRelease == nil {
+			state.charges[result].attach(p.pkt)
+		}
+	}
+}
+
+// queueRetainedBytesLocked returns the queue's saved byte charge, rebuilding
+// it and the per-result clone counts once from restored packets.
+//
+// +checklocks:f.mu.packetsPendingLinkResolutionMutex
+func (f *packetsPendingLinkResolution) queueRetainedBytesLocked(ch <-chan struct{}, packets []pendingPacket) int {
+	if bytes, ok := f.mu.retainedBytes[ch]; ok {
+		return bytes
+	}
+	bytes := 0
+	charges := make(map[*UDPWriteResult]int)
+	for _, p := range packets {
+		bytes += p.pkt.MemSize()
+		result := p.pkt.GSOOptions.WriteResult
+		if result == nil || result.SendBufferCharge == 0 {
+			continue
+		}
+		charges[result]++
+		if charges[result] == 1 {
+			bytes += int(result.SendBufferCharge)
+		}
+	}
+	f.mu.writeCharges[ch] = charges
+	f.mu.retainedBytes[ch] = bytes
+	return bytes
 }
 
 // cancel drains all pending packet queues and release all packet
@@ -95,6 +230,8 @@ func (f *packetsPendingLinkResolution) cancel() {
 			p.pkt.DecRef()
 		}
 		delete(f.mu.packets, ch)
+		delete(f.mu.retainedBytes, ch)
+		delete(f.mu.writeCharges, ch)
 	}
 	f.mu.cancelChans = nil
 }
@@ -107,6 +244,8 @@ func (f *packetsPendingLinkResolution) dequeue(ch <-chan struct{}, linkAddr tcpi
 	f.mu.Lock()
 	packets, ok := f.mu.packets[ch]
 	delete(f.mu.packets, ch)
+	delete(f.mu.retainedBytes, ch)
+	delete(f.mu.writeCharges, ch)
 
 	if ok {
 		for i, cancelChan := range f.mu.cancelChans {
@@ -158,24 +297,49 @@ func (f *packetsPendingLinkResolution) enqueue(r *Route, pkt *PacketBuffer) tcpi
 
 	defer f.mu.Unlock()
 
+	pendingPkt := CloneForUDPWrite(pkt)
 	packets, ok := f.mu.packets[ch]
 	packets = append(packets, pendingPacket{
 		routeInfo: routeInfo,
-		pkt:       pkt.Clone(),
+		pkt:       pendingPkt,
 	})
-
-	if len(packets) > maxPendingPacketsPerResolution {
-		f.incrementOutgoingPacketErrors(packets[0].pkt)
-		packets[0].pkt.DecRef()
-		packets[0] = pendingPacket{}
-		packets = packets[1:]
-
-		if numPackets := len(packets); numPackets != maxPendingPacketsPerResolution {
-			panic(fmt.Sprintf("holding more queued packets than expected; got = %d, want <= %d", numPackets, maxPendingPacketsPerResolution))
+	retainedBytes := f.queueRetainedBytesLocked(ch, packets[:len(packets)-1]) + pendingPkt.MemSize()
+	if result := pendingPkt.GSOOptions.WriteResult; result != nil && result.SendBufferCharge != 0 {
+		charges := f.mu.writeCharges[ch]
+		if charges == nil {
+			charges = make(map[*UDPWriteResult]int)
+			f.mu.writeCharges[ch] = charges
+		}
+		charges[result]++
+		if charges[result] == 1 {
+			retainedBytes += int(result.SendBufferCharge)
 		}
 	}
 
+	// Bound the queue to full-sized skbs and evict only whole aggregates.
+	maxRetainedBytes := maxPendingPacketsPerResolution * int(f.nic.MTU())
+	for len(packets) > 1 && (len(packets) > maxPendingPacketsPerResolution || retainedBytes > maxRetainedBytes) {
+		oldest := packets[0].pkt
+		f.incrementOutgoingPacketErrors(oldest)
+		retainedBytes -= oldest.MemSize()
+		if result := oldest.GSOOptions.WriteResult; result != nil && result.SendBufferCharge != 0 {
+			charges := f.mu.writeCharges[ch]
+			charges[result]--
+			if charges[result] == 0 {
+				retainedBytes -= int(result.SendBufferCharge)
+				delete(charges, result)
+			}
+		}
+		oldest.DecRef()
+		packets[0] = pendingPacket{}
+		packets = packets[1:]
+	}
+	if len(packets) > maxPendingPacketsPerResolution {
+		panic(fmt.Sprintf("holding more queued packets than expected; got = %d, want <= %d", len(packets), maxPendingPacketsPerResolution))
+	}
+
 	f.mu.packets[ch] = packets
+	f.mu.retainedBytes[ch] = retainedBytes
 
 	if ok {
 		return nil
@@ -215,6 +379,8 @@ func (f *packetsPendingLinkResolution) newCancelChannelLocked(newCH <-chan struc
 		panic("must have a packet queue for an uncancelled channel")
 	}
 	delete(f.mu.packets, ch)
+	delete(f.mu.retainedBytes, ch)
+	delete(f.mu.writeCharges, ch)
 
 	return packets
 }

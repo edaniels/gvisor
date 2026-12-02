@@ -5061,6 +5061,7 @@ cc_binary(
     linkstatic = 1,
     malloc = "//test/util:errno_safe_allocator",
     deps = select_gtest() + [
+        ":iptables_types",
         ":socket_netlink_route_util",
         ":socket_netlink_util",
         "//test/util:capability_util",

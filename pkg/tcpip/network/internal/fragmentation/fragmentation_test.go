@@ -623,6 +623,156 @@ func TestPacketFragmenter(t *testing.T) {
 	}
 }
 
+func TestPacketFragmenterPreservesTransportChecksumSuppression(t *testing.T) {
+	const (
+		reserve = 60
+		proto   = 99
+	)
+	pkt := testutil.MakeRandPkt(0, reserve, []int{2000}, proto)
+	defer pkt.DecRef()
+	pkt.TransportChecksumSuppressed = true
+	pf := MakePacketFragmenter(pkt, 1000, reserve)
+	defer pf.Release()
+	fragments := 0
+	for {
+		fragPkt, _, _, more := pf.BuildNextFragment()
+		fragments++
+		if !fragPkt.TransportChecksumSuppressed {
+			t.Errorf("fragment %d lost checksum suppression", fragments)
+		}
+		fragPkt.DecRef()
+		if !more {
+			break
+		}
+	}
+	if fragments != 2 {
+		t.Errorf("fragment count = %d, want 2", fragments)
+	}
+}
+
+func TestPacketFragmenterPreservesAggregate(t *testing.T) {
+	const reserve = 60
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, 2000)),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult()
+	pf := MakePacketFragmenter(pkt, 1000, reserve)
+	first, _, _, more := pf.BuildNextFragment()
+	if !more {
+		t.Fatal("first fragment is also the last")
+	}
+	second, _, _, more := pf.BuildNextFragment()
+	if more {
+		t.Fatal("second fragment is not the last")
+	}
+	pf.Release()
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatal("aggregate released before its fragments")
+	}
+	if first.GSOOptions.WriteResult != pkt.GSOOptions.WriteResult || second.GSOOptions.WriteResult != pkt.GSOOptions.WriteResult {
+		t.Error("fragment lost the aggregate write result")
+	}
+	first.DecRef()
+	if released != 0 {
+		t.Fatal("aggregate released after only the first fragment")
+	}
+	second.DecRef()
+	if released != 1 {
+		t.Errorf("aggregate release count = %d, want 1", released)
+	}
+}
+
+func newReassemblyOwnershipAggregate(released *int) *stack.PacketBuffer {
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, 2000)),
+		OnRelease: func() {
+			(*released)++
+		},
+	})
+	pkt.TransportProtocolNumber = 17
+	pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult()
+	return pkt
+}
+
+func TestIncompleteReassemblyRetainsUDPWriteAggregate(t *testing.T) {
+	f := NewFragmentation(minBlockSize, HighFragThreshold, LowFragThreshold, reassembleTimeout, &faketime.NullClock{}, nil)
+	releasedFragmentation := false
+	defer func() {
+		if !releasedFragmentation {
+			f.Release()
+		}
+	}()
+	released := 0
+	aggregate := newReassemblyOwnershipAggregate(&released)
+	fragmenter := MakePacketFragmenter(aggregate, 1000, 60)
+	fragment, _, _, more := fragmenter.BuildNextFragment()
+	if !more {
+		t.Fatal("first fragment is also the last")
+	}
+	out, _, done, err := f.Process(FragmentID{ID: 41}, 0, 999, true, 17, fragment)
+	if err != nil || out != nil || done {
+		t.Fatalf("first Process = (%p, %t, %v), want (nil, false, nil)", out, done, err)
+	}
+	fragment.DecRef()
+	fragmenter.Release()
+	aggregate.DecRef()
+	if released != 0 {
+		t.Errorf("aggregate released while incomplete reassembly owns a fragment = %d, want 0", released)
+	}
+	f.Release()
+	releasedFragmentation = true
+	if released != 1 {
+		t.Errorf("aggregate release count after reassembly release = %d, want 1", released)
+	}
+}
+
+func TestCompletedReassemblyRetainsUDPWriteAggregate(t *testing.T) {
+	f := NewFragmentation(minBlockSize, HighFragThreshold, LowFragThreshold, reassembleTimeout, &faketime.NullClock{}, nil)
+	releasedFragmentation := false
+	defer func() {
+		if !releasedFragmentation {
+			f.Release()
+		}
+	}()
+	released := 0
+	aggregate := newReassemblyOwnershipAggregate(&released)
+	fragmenter := MakePacketFragmenter(aggregate, 1000, 60)
+	first, _, _, more := fragmenter.BuildNextFragment()
+	if !more {
+		t.Fatal("first fragment is also the last")
+	}
+	out, _, done, err := f.Process(FragmentID{ID: 42}, 0, 999, true, 17, first)
+	if err != nil || out != nil || done {
+		t.Fatalf("first Process = (%p, %t, %v), want (nil, false, nil)", out, done, err)
+	}
+	first.DecRef()
+	second, _, _, more := fragmenter.BuildNextFragment()
+	if more {
+		t.Fatal("second fragment is not the last")
+	}
+	out, _, done, err = f.Process(FragmentID{ID: 42}, 1000, 1999, false, 17, second)
+	if err != nil || out == nil || !done {
+		t.Fatalf("second Process = (%p, %t, %v), want (packet, true, nil)", out, done, err)
+	}
+	second.DecRef()
+	fragmenter.Release()
+	aggregate.DecRef()
+	if released != 0 {
+		t.Errorf("aggregate released while completed packet is owned by its caller = %d, want 0", released)
+	}
+	out.DecRef()
+	f.Release()
+	releasedFragmentation = true
+	if released != 1 {
+		t.Errorf("aggregate release count after completed packet and holes release = %d, want 1", released)
+	}
+}
+
 type testTimeoutHandler struct {
 	pkt *stack.PacketBuffer
 }

@@ -69,11 +69,11 @@ type ForwarderRequest struct {
 
 // NewForwarderRequest creates a new ForwarderRequest and takes a reference on
 // the packet.
-func NewForwarderRequest(stack *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer) *ForwarderRequest {
+func NewForwarderRequest(s *stack.Stack, id stack.TransportEndpointID, pkt *stack.PacketBuffer) *ForwarderRequest {
 	return &ForwarderRequest{
-		stack: stack,
+		stack: s,
 		id:    id,
-		pkt:   pkt.Clone(),
+		pkt:   stack.CloneForUDPWrite(pkt),
 	}
 }
 

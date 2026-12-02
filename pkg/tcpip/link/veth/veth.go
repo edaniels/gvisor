@@ -250,6 +250,11 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: payload.DeepClone(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber && pkt.GSOOptions.WriteResult != nil {
+			newPkt.GSOOptions.WriteResult = pkt.GSOOptions.WriteResult
+			newPkt.RetainUntilRelease(pkt)
+		}
 		payload.Release()
 		select {
 		case (e.veth.backlogQueue) <- vethPacket{

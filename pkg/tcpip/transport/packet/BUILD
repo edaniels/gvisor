@@ -73,6 +73,23 @@ go_library(
 )
 
 go_test(
+    name = "packet_internal_test",
+    size = "small",
+    srcs = ["receive_memory_test.go"],
+    embed = [":packet"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/refs",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
     name = "packet_test",
     srcs = ["packet_test.go"],
     deps = [

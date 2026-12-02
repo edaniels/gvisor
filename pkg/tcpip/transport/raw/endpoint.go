@@ -726,7 +726,13 @@ func (e *endpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			panic(fmt.Sprintf("unrecognized protocol number = %d", info.NetProto))
 		}
 
-		packet.data = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: combinedBuf.Clone()})
+		var payload buffer.Buffer
+		if pkt.GSOOptions.WriteResult != nil {
+			payload = combinedBuf.DeepClone()
+		} else {
+			payload = combinedBuf.Clone()
+		}
+		packet.data = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: payload})
 		packet.receivedAt = e.stack.Clock().Now()
 
 		e.rcvList.PushBack(packet)

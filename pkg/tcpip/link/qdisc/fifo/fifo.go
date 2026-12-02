@@ -118,7 +118,7 @@ func (qd *queueDispatcher) dispatchLoop() {
 				continue
 			}
 			qd.mu.Unlock()
-			_, _ = qd.lower.WritePackets(batch)
+			qd.lower.WritePackets(batch)
 			batch.Reset()
 			qd.mu.Lock()
 		}

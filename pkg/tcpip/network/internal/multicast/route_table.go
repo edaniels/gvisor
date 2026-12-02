@@ -234,6 +234,18 @@ func (r *RouteTable) Close() {
 	}
 }
 
+// PendingPackets returns the packets held by pending routes. The table retains
+// ownership of the returned packets.
+func (r *RouteTable) PendingPackets() []*stack.PacketBuffer {
+	r.pendingMu.RLock()
+	defer r.pendingMu.RUnlock()
+	var packets []*stack.PacketBuffer
+	for _, route := range r.pendingRoutes {
+		packets = append(packets, route.packets...)
+	}
+	return packets
+}
+
 // maybeStopCleanupRoutine stops the pending routes cleanup routine if no
 // pending routes exist.
 //
@@ -352,7 +364,7 @@ func (r *RouteTable) GetRouteOrInsertPending(key stack.UnicastSourceAndMulticast
 		// https://github.com/torvalds/linux/blob/ae085d7f936/net/ipv4/ipmr.c#L1147
 		return GetRouteResult{}, false
 	}
-	pendingRoute.packets = append(pendingRoute.packets, pkt.Clone())
+	pendingRoute.packets = append(pendingRoute.packets, stack.CloneForUDPWrite(pkt))
 	r.pendingRoutes[key] = pendingRoute
 
 	if !r.isCleanupRoutineRunning {

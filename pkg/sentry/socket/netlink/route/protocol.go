@@ -593,6 +593,16 @@ func (p *Protocol) AddRouteMessage(ms *nlmsg.MessageSet, typ uint16, nlFlags uin
 	if len(rt.GatewayAddr) > 0 {
 		m.PutAttr(linux.RTA_GATEWAY, primitive.AsByteSlice(rt.GatewayAddr))
 	}
+	if rt.MTU != 0 || rt.MTULocked {
+		var metrics nlmsg.NestedAttr
+		if rt.MTU != 0 {
+			metrics.PutAttr(linux.RTAX_MTU, primitive.AllocateUint32(rt.MTU))
+		}
+		if rt.MTULocked {
+			metrics.PutAttr(linux.RTAX_LOCK, primitive.AllocateUint32(1<<linux.RTAX_MTU))
+		}
+		m.PutNestedAttr(linux.RTA_METRICS, metrics)
+	}
 
 	// TODO(gvisor.dev/issue/578): There are many more attributes.
 }

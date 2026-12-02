@@ -134,7 +134,7 @@ func (q *queue) Write(pkt *stack.PacketBuffer) tcpip.Error {
 	}
 
 	wrote := false
-	p := pkt.Clone()
+	p := stack.CloneForUDPWriteTerminal(pkt)
 	select {
 	case q.c <- p:
 		wrote = true

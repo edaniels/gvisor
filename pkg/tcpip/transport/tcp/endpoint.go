@@ -654,7 +654,11 @@ type Endpoint struct {
 func calculateAdvertisedMSS(userMSS uint16, r *stack.Route) uint16 {
 	// The maximum possible MSS is dependent on the route.
 	// TODO(b/143359391): Respect TCP Min and Max size.
-	maxMSS := uint16(r.MTU() - header.TCPMinimumSize)
+	mtu := r.MTU()
+	if mtu < header.TCPMinimumSize {
+		mtu = r.NetworkEndpointMTU()
+	}
+	maxMSS := uint16(mtu - header.TCPMinimumSize)
 
 	if userMSS != 0 && userMSS < maxMSS {
 		return userMSS

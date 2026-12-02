@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
 	"gvisor.dev/gvisor/pkg/tcpip/link/loopback"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
@@ -4370,5 +4371,578 @@ func TestOutputDNATReroutesByDestination(t *testing.T) {
 				),
 			)
 		})
+	}
+}
+
+// TestOutputDNATSegmentsRespectReroutedMTU checks that UDP segments use IP
+// fragmentation when OUTPUT DNAT reroutes them to a smaller MTU. IPv4 WANT
+// segments have DF clear and their fragments reassemble into the original UDP
+// datagrams.
+func TestOutputDNATSegmentsRespectReroutedMTU(t *testing.T) {
+	const (
+		port            = 8080
+		backendLinkAddr = tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	)
+	for _, test := range []struct {
+		name          string
+		netProto      tcpip.NetworkProtocolNumber
+		defaultRoute  tcpip.Subnet
+		preDNATDst    tcpip.Address
+		backend       tcpip.Address
+		egressMTU     uint32
+		routeMTU      uint32
+		payloadSize   int
+		fragmentCount int
+		allowDF       bool
+	}{
+		{name: "IPv4", netProto: ipv4.ProtocolNumber, defaultRoute: header.IPv4EmptySubnet, preDNATDst: testutil.MustParse4("203.0.113.10"), backend: utils.Host2IPv4Addr.AddressWithPrefix.Address},
+		{name: "IPv4RouteMTU", netProto: ipv4.ProtocolNumber, defaultRoute: header.IPv4EmptySubnet, preDNATDst: testutil.MustParse4("203.0.113.10"), backend: utils.Host2IPv4Addr.AddressWithPrefix.Address, egressMTU: 1500, routeMTU: header.IPv6MinimumMTU},
+		{name: "IPv4SmallAggregate", netProto: ipv4.ProtocolNumber, defaultRoute: header.IPv4EmptySubnet, preDNATDst: testutil.MustParse4("203.0.113.10"), backend: utils.Host2IPv4Addr.AddressWithPrefix.Address, egressMTU: 1500, routeMTU: header.IPv6MinimumMTU, payloadSize: 1401, fragmentCount: 3, allowDF: true},
+		{name: "IPv6", netProto: ipv6.ProtocolNumber, defaultRoute: header.IPv6EmptySubnet, preDNATDst: testutil.MustParse6("2001:db8::10"), backend: utils.Host2IPv6Addr.AddressWithPrefix.Address},
+		{name: "IPv6NoFragmentation", netProto: ipv6.ProtocolNumber, defaultRoute: header.IPv6EmptySubnet, preDNATDst: testutil.MustParse6("2001:db8::10"), backend: utils.Host2IPv6Addr.AddressWithPrefix.Address, egressMTU: 1500, routeMTU: 1500, fragmentCount: 2},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{arp.NewProtocol, ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			ep1 := channel.New(1, 1500, "")
+			egressMTU := test.egressMTU
+			if egressMTU == 0 {
+				egressMTU = header.IPv6MinimumMTU
+			}
+			fragmentMTU := test.routeMTU
+			if fragmentMTU == 0 {
+				fragmentMTU = egressMTU
+			}
+			ep2 := channel.New(4, egressMTU, utils.LinkAddr3)
+			utils.SetupRouterStack(t, s, ep1, ethernet.NewWithNetworkMTU(ep2))
+			if err := s.AddStaticNeighbor(utils.RouterNICID2, test.netProto, test.backend, backendLinkAddr); err != nil {
+				t.Fatalf("AddStaticNeighbor: %v", err)
+			}
+			s.AddRoute(tcpip.Route{Destination: test.defaultRoute, NIC: utils.RouterNICID1})
+			if test.routeMTU != 0 {
+				backend := tcpip.AddressWithPrefix{Address: test.backend, PrefixLen: test.backend.BitLen()}
+				s.AddRoute(tcpip.Route{Destination: backend.Subnet(), NIC: utils.RouterNICID2, MTU: test.routeMTU})
+			}
+			setupNAT(t, s, test.netProto, stack.Output,
+				stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true},
+				&stack.DNATTarget{NetworkProtocol: test.netProto, Addr: test.backend, Port: port, ChangeAddress: true, ChangePort: true})
+
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, test.netProto, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint() failed: %v", err)
+			}
+			defer ep.Close()
+			if test.netProto == header.IPv4ProtocolNumber {
+				if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryWant)); err != nil {
+					t.Fatalf("ep.SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryWant): %v", err)
+				}
+			}
+			before := s.Stats().UDP.PacketsSent.Value()
+			payloadSize := test.payloadSize
+			if payloadSize == 0 {
+				payloadSize = 2800
+			}
+			fragmentCount := test.fragmentCount
+			if fragmentCount == 0 {
+				fragmentCount = 4
+			}
+			payload := make([]byte, payloadSize)
+			for i := range payload {
+				payload[i] = byte(i)
+			}
+			r := bytes.NewReader(payload)
+			opts := tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: test.preDNATDst, Port: port}}
+			opts.ControlMessages.GSOSize = 1400
+			if _, err := ep.Write(r, opts); err != nil {
+				t.Fatalf("Write() failed: %v", err)
+			}
+			if pkt := ep1.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Error("got a packet on NIC1, want all segments on NIC2")
+			}
+			type reassembly struct {
+				data      []byte
+				finalSize int
+			}
+			reassemblies := make(map[uint16]*reassembly)
+			for i := 0; i < fragmentCount; i++ {
+				pkt := ep2.Read()
+				if pkt == nil {
+					t.Fatalf("packet %d missing on NIC2", i)
+				}
+				if got := header.Ethernet(pkt.LinkHeader().Slice()).DestinationAddress(); got != backendLinkAddr {
+					t.Errorf("packet %d destination MAC = %s, want %s", i, got, backendLinkAddr)
+				}
+				if got := pkt.Size() - len(pkt.LinkHeader().Slice()); got > int(fragmentMTU) {
+					t.Errorf("packet %d network size = %d, want at most %d", i, got, fragmentMTU)
+				}
+				if test.netProto == header.IPv4ProtocolNumber {
+					ip := header.IPv4(pkt.NetworkHeader().Slice())
+					if !test.allowDF && ip.Flags()&header.IPv4FlagDontFragment != 0 {
+						t.Errorf("fragment %d DF is set, want clear", i)
+					}
+					fragment := pkt.Data().AsRange().ToSlice()
+					if !ip.More() && ip.FragmentOffset() == 0 {
+						fragment = append([]byte(nil), pkt.TransportHeader().Slice()...)
+						fragment = append(fragment, pkt.Data().AsRange().ToSlice()...)
+					}
+					if got, want := len(fragment), int(ip.PayloadLength()); got != want {
+						t.Errorf("fragment %d data size = %d, want %d", i, got, want)
+					}
+					offset := int(ip.FragmentOffset())
+					r := reassemblies[ip.ID()]
+					if r == nil {
+						r = new(reassembly)
+						reassemblies[ip.ID()] = r
+					}
+					if end := offset + len(fragment); len(r.data) < end {
+						r.data = append(r.data, make([]byte, end-len(r.data))...)
+						if !ip.More() {
+							r.finalSize = end
+						}
+					}
+					copy(r.data[offset:], fragment)
+				}
+				pkt.DecRef()
+			}
+			if pkt := ep2.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Errorf("got an extra packet on NIC2, want %d fragments", fragmentCount)
+			}
+			if test.netProto == header.IPv4ProtocolNumber {
+				if got := len(reassemblies); got != 2 {
+					t.Errorf("reassembled datagram count = %d, want 2", got)
+				}
+				matched := [2]bool{}
+				for id, r := range reassemblies {
+					if r.finalSize == 0 {
+						t.Errorf("datagram ID %d has no final fragment", id)
+						continue
+					}
+					if got := len(r.data); got != r.finalSize {
+						t.Errorf("datagram ID %d size = %d, want final size %d", id, got, r.finalSize)
+						continue
+					}
+					if len(r.data) < header.UDPMinimumSize {
+						t.Errorf("datagram ID %d size = %d, want at least %d", id, len(r.data), header.UDPMinimumSize)
+						continue
+					}
+					udp := header.UDP(r.data)
+					gotPayload := r.data[header.UDPMinimumSize:]
+					matchedPayload := false
+					for i, wantPayload := range [][]byte{payload[:1400], payload[1400:]} {
+						if matched[i] || len(gotPayload) != len(wantPayload) {
+							continue
+						}
+						if got, want := udp.Length(), uint16(header.UDPMinimumSize+len(wantPayload)); got != want {
+							t.Errorf("datagram ID %d UDP length = %d, want %d", id, got, want)
+						}
+						if bytes.Equal(gotPayload, wantPayload) {
+							matched[i] = true
+							matchedPayload = true
+							break
+						}
+					}
+					if !matchedPayload {
+						t.Errorf("datagram ID %d payload does not match either segment", id)
+					}
+				}
+				for i, ok := range matched {
+					if !ok {
+						t.Errorf("reassembled payload for segment %d is missing", i)
+					}
+				}
+			}
+			if got := s.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+				t.Errorf("PacketsSent grew by %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestOutputDNATSegmentsRejectTinyRouteMTU checks that UDP GSO rejects an
+// effective MTU too small for a fragment instead of panicking.
+func TestOutputDNATSegmentsRejectTinyRouteMTU(t *testing.T) {
+	const port = 8080
+	for _, test := range []struct {
+		name     string
+		netProto tcpip.NetworkProtocolNumber
+		dst      tcpip.Address
+		backend  tcpip.Address
+		routeMTU uint32
+	}{
+		{name: "IPv4", netProto: ipv4.ProtocolNumber, dst: testutil.MustParse4("203.0.113.10"), backend: utils.Host2IPv4Addr.AddressWithPrefix.Address, routeMTU: header.IPv4MinimumSize + 1},
+		{name: "IPv6", netProto: ipv6.ProtocolNumber, dst: testutil.MustParse6("2001:db8::10"), backend: utils.Host2IPv6Addr.AddressWithPrefix.Address, routeMTU: header.IPv6MinimumSize + 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			ep1 := channel.New(1, 1500, "")
+			ep2 := channel.New(1, 1500, "")
+			utils.SetupRouterStack(t, s, ep1, ep2)
+			s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: utils.RouterNICID1})
+			s.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: utils.RouterNICID1})
+			backendRoute := tcpip.AddressWithPrefix{Address: test.backend, PrefixLen: test.backend.BitLen()}
+			s.AddRoute(tcpip.Route{Destination: backendRoute.Subnet(), NIC: utils.RouterNICID2, MTU: test.routeMTU})
+			setupNAT(t, s, test.netProto, stack.Output,
+				stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true},
+				&stack.DNATTarget{NetworkProtocol: test.netProto, Addr: test.backend, Port: port, ChangeAddress: true, ChangePort: true})
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, test.netProto, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryWant)); err != nil {
+				t.Fatalf("SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryWant): %v", err)
+			}
+			before := s.Stats().UDP.PacketsSent.Value()
+			opts := tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: test.dst, Port: port}}
+			opts.ControlMessages.GSOSize = 1400
+			if _, err := ep.Write(bytes.NewReader(make([]byte, 2800)), opts); err == nil {
+				t.Fatal("Write succeeded, want ErrMessageTooLong")
+			} else if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+				t.Fatalf("Write error = %T, want ErrMessageTooLong", err)
+			}
+			for name, link := range map[string]*channel.Endpoint{"original": ep1, "DNAT": ep2} {
+				if pkt := link.Read(); pkt != nil {
+					pkt.DecRef()
+					t.Errorf("got a packet on the %s NIC, want no link writes", name)
+				}
+			}
+			if got := s.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+				t.Errorf("PacketsSent grew by %d, want 0", got)
+			}
+		})
+	}
+}
+
+// TestIPv6SegmentsIgnoreIPv4Probe checks that IPv4 PMTUDISC_PROBE does not
+// replace an IPv6 route MTU with the device MTU.
+func TestIPv6SegmentsIgnoreIPv4Probe(t *testing.T) {
+	const (
+		nicID      = 1
+		remotePort = 9999
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	ch := channel.New(2, 1500, "")
+	if err := s.CreateNIC(nicID, ch); err != nil {
+		t.Fatalf("CreateNIC: %v", err)
+	}
+	localAddr := testutil.MustParse6("2001:db8::1")
+	remoteAddr := testutil.MustParse6("2001:db8::2")
+	if err := s.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: localAddr, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %v", err)
+	}
+	remoteRoute := tcpip.AddressWithPrefix{Address: remoteAddr, PrefixLen: 128}
+	s.SetRouteTable([]tcpip.Route{{Destination: remoteRoute.Subnet(), NIC: nicID, MTU: header.IPv6MinimumMTU}})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryProbe): %v", err)
+	}
+	before := s.Stats().UDP.PacketsSent.Value()
+	opts := tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: remoteAddr, Port: remotePort}}
+	opts.ControlMessages.GSOSize = 1400
+	if n, err := ep.Write(bytes.NewReader(make([]byte, 2800)), opts); err == nil {
+		pkt := ch.Read()
+		if pkt == nil {
+			t.Fatal("Write succeeded without a packet, want ErrMessageTooLong")
+		}
+		size := pkt.Size()
+		pkt.DecRef()
+		t.Fatalf("Write = (%d, nil), want ErrMessageTooLong, first packet size = %d", n, size)
+	} else if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+		t.Fatalf("Write error = %T, want ErrMessageTooLong", err)
+	}
+	if pkt := ch.Read(); pkt != nil {
+		pkt.DecRef()
+		t.Error("got a packet, want no IPv6 frames")
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+		t.Errorf("PacketsSent grew by %d, want 0", got)
+	}
+}
+
+// TestOutputDNATSegmentsProbeUsesDeviceMTU checks that PMTUDISC_PROBE uses the
+// device MTU instead of a smaller route MTU for GSO segments.
+func TestOutputDNATSegmentsProbeUsesDeviceMTU(t *testing.T) {
+	const port = 8080
+	for _, test := range []struct {
+		name        string
+		netProto    tcpip.NetworkProtocolNumber
+		dst         tcpip.Address
+		backend     tcpip.Address
+		gsoSize     uint16
+		payloadSize int
+		wantSize    int
+		wantError   bool
+	}{
+		{name: "IPv4", netProto: ipv4.ProtocolNumber, dst: testutil.MustParse4("203.0.113.10"), backend: utils.Host2IPv4Addr.AddressWithPrefix.Address, gsoSize: 1400, payloadSize: 2800, wantSize: 1428},
+		{name: "IPv6", netProto: ipv6.ProtocolNumber, dst: testutil.MustParse6("2001:db8::10"), backend: utils.Host2IPv6Addr.AddressWithPrefix.Address, gsoSize: 1452, payloadSize: 2904, wantSize: 1500},
+		{name: "IPv6TooLarge", netProto: ipv6.ProtocolNumber, dst: testutil.MustParse6("2001:db8::10"), backend: utils.Host2IPv6Addr.AddressWithPrefix.Address, gsoSize: 1460, payloadSize: 1460, wantError: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer s.Destroy()
+			ep1 := channel.New(1, 1500, "")
+			ep2 := channel.New(2, 1500, "")
+			utils.SetupRouterStack(t, s, ep1, ep2)
+			defaultRoute := header.IPv4EmptySubnet
+			if test.netProto == header.IPv6ProtocolNumber {
+				defaultRoute = header.IPv6EmptySubnet
+			}
+			s.AddRoute(tcpip.Route{Destination: defaultRoute, NIC: utils.RouterNICID1})
+			backendRoute := tcpip.AddressWithPrefix{Address: test.backend, PrefixLen: test.backend.BitLen()}
+			s.AddRoute(tcpip.Route{Destination: backendRoute.Subnet(), NIC: utils.RouterNICID2, MTU: header.IPv6MinimumMTU})
+			setupNAT(t, s, test.netProto, stack.Output,
+				stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true},
+				&stack.DNATTarget{NetworkProtocol: test.netProto, Addr: test.backend, Port: port, ChangeAddress: true, ChangePort: true})
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, test.netProto, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint: %v", err)
+			}
+			defer ep.Close()
+			pmtudOption := tcpip.MTUDiscoverOption
+			if test.netProto == header.IPv6ProtocolNumber {
+				pmtudOption = tcpip.IPv6MTUDiscoverOption
+			}
+			if err := ep.SetSockOptInt(pmtudOption, int(tcpip.PMTUDiscoveryProbe)); err != nil {
+				t.Fatalf("SetSockOptInt(%d, PMTUDiscoveryProbe): %v", pmtudOption, err)
+			}
+			before := s.Stats().UDP.PacketsSent.Value()
+			opts := tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: test.dst, Port: port}}
+			opts.ControlMessages.GSOSize = test.gsoSize
+			if test.wantError {
+				if _, err := ep.Write(bytes.NewReader(make([]byte, test.payloadSize)), opts); err == nil {
+					t.Fatal("Write succeeded, want ErrMessageTooLong")
+				} else if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+					t.Fatalf("Write error = %T, want ErrMessageTooLong", err)
+				}
+				for name, link := range map[string]*channel.Endpoint{"original": ep1, "DNAT": ep2} {
+					if pkt := link.Read(); pkt != nil {
+						pkt.DecRef()
+						t.Errorf("got a packet on the %s NIC, want no UDP frames", name)
+					}
+				}
+				if got := s.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+					t.Errorf("PacketsSent grew by %d, want 0", got)
+				}
+				return
+			}
+			if n, err := ep.Write(bytes.NewReader(make([]byte, test.payloadSize)), opts); n != int64(test.payloadSize) || err != nil {
+				t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, test.payloadSize)
+			}
+			if pkt := ep1.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Error("got a packet on the original NIC, want both segments on DNAT egress")
+			}
+			for i := 0; i < 2; i++ {
+				pkt := ep2.Read()
+				if pkt == nil {
+					t.Fatalf("packet %d missing on DNAT egress", i)
+				}
+				if got := pkt.Size(); got != test.wantSize {
+					t.Errorf("packet %d size = %d, want %d", i, got, test.wantSize)
+				}
+				pkt.DecRef()
+			}
+			if pkt := ep2.Read(); pkt != nil {
+				pkt.DecRef()
+				t.Error("got an extra packet, want two segments")
+			}
+			if got := s.Stats().UDP.PacketsSent.Value() - before; got != 1 {
+				t.Errorf("PacketsSent grew by %d, want 1", got)
+			}
+		})
+	}
+}
+
+// TestOutputDNATSegmentsRejectOversizedDF checks that PMTUDISC_DO rejects a
+// segment that exceeds the rerouted MTU without emitting any fragments.
+func TestOutputDNATSegmentsRejectOversizedDF(t *testing.T) {
+	const port = 8080
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	ep1 := channel.New(1, 1500, "")
+	ep2 := channel.New(1, header.IPv6MinimumMTU, "")
+	utils.SetupRouterStack(t, s, ep1, ep2)
+	s.AddRoute(tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: utils.RouterNICID1})
+	preDNATDst := testutil.MustParse4("203.0.113.10")
+	backend := utils.Host2IPv4Addr.AddressWithPrefix.Address
+	setupNAT(t, s, header.IPv4ProtocolNumber, stack.Output,
+		stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true},
+		&stack.DNATTarget{NetworkProtocol: header.IPv4ProtocolNumber, Addr: backend, Port: port, ChangeAddress: true, ChangePort: true})
+
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, header.IPv4ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	if err := ep.SetSockOptInt(tcpip.MTUDiscoverOption, int(tcpip.PMTUDiscoveryDo)); err != nil {
+		t.Fatalf("SetSockOptInt(MTUDiscoverOption, PMTUDiscoveryDo): %v", err)
+	}
+	before := s.Stats().UDP.PacketsSent.Value()
+	opts := tcpip.WriteOptions{To: &tcpip.FullAddress{Addr: preDNATDst, Port: port}}
+	opts.ControlMessages.GSOSize = 1400
+	if _, err := ep.Write(bytes.NewReader(make([]byte, 2800)), opts); err == nil {
+		t.Fatal("Write succeeded, want ErrMessageTooLong")
+	} else if _, ok := err.(*tcpip.ErrMessageTooLong); !ok {
+		t.Fatalf("Write error = %T, want ErrMessageTooLong", err)
+	}
+	for name, ep := range map[string]*channel.Endpoint{"original": ep1, "DNAT": ep2} {
+		if pkt := ep.Read(); pkt != nil {
+			pkt.DecRef()
+			t.Errorf("got a packet on the %s NIC, want no UDP frames", name)
+		}
+	}
+	if got := s.Stats().UDP.PacketsSent.Value() - before; got != 0 {
+		t.Errorf("PacketsSent grew by %d, want 0", got)
+	}
+}
+
+func TestOutputDNATPreservesChecksumSuppression(t *testing.T) {
+	const port = 8080
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	ep1 := channel.New(1, header.IPv6MinimumMTU, "")
+	ep2 := channel.New(1, header.IPv6MinimumMTU, "")
+	ep1.LinkEPCapabilities = stack.CapabilityTXChecksumOffload
+	utils.SetupRouterStack(t, s, ep1, ep2)
+	s.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: utils.RouterNICID1})
+
+	preDNATDst := testutil.MustParse6("2001:db8::10")
+	backend := utils.Host2IPv6Addr.AddressWithPrefix.Address
+	setupNAT(t, s, header.IPv6ProtocolNumber, stack.Output,
+		stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true},
+		&stack.DNATTarget{
+			NetworkProtocol: header.IPv6ProtocolNumber,
+			Addr:            backend,
+			Port:            port,
+			ChangeAddress:   true,
+			ChangePort:      true,
+		})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, header.IPv6ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("s.NewEndpoint: %s", err)
+	}
+	defer ep.Close()
+
+	for _, suppressed := range []bool{true, false} {
+		var r bytes.Reader
+		r.Reset([]byte{1, 2, 3, 4})
+		opts := tcpip.WriteOptions{
+			To: &tcpip.FullAddress{Addr: preDNATDst, Port: port},
+			ControlMessages: tcpip.SendableControlMessages{
+				NoCheck6Tx: suppressed,
+			},
+		}
+		if _, err := ep.Write(&r, opts); err != nil {
+			t.Fatalf("ep.Write with suppression %t: %s", suppressed, err)
+		}
+		if pkt := ep1.Read(); pkt != nil {
+			pkt.DecRef()
+			t.Fatal("packet left through the original route")
+		}
+		pkt := ep2.Read()
+		if pkt == nil {
+			t.Fatal("expected the DNATed packet on NIC2")
+		}
+		if got := pkt.TransportChecksumSuppressed; got != suppressed {
+			t.Errorf("TransportChecksumSuppressed = %t, want %t", got, suppressed)
+		}
+		v := stack.PayloadSince(pkt.NetworkHeader())
+		udpPacket := header.UDP(header.IPv6(v.AsSlice()).Payload())
+		if suppressed && udpPacket.Checksum() != 0 {
+			t.Errorf("checksum = %#x, want zero", udpPacket.Checksum())
+		}
+		if !suppressed && !udpPacket.IsChecksumValid(utils.RouterNIC1IPv6Addr.AddressWithPrefix.Address, backend, checksum.Checksum(udpPacket.Payload(), 0)) {
+			t.Errorf("ordinary packet has invalid checksum %#x", udpPacket.Checksum())
+		}
+		v.Release()
+		pkt.DecRef()
+	}
+}
+
+func TestPostroutingSNATPreservesChecksumSuppression(t *testing.T) {
+	const port = 8080
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	ep1 := channel.New(1, header.IPv6MinimumMTU, "")
+	ep2 := channel.New(1, header.IPv6MinimumMTU, "")
+	utils.SetupRouterStack(t, s, ep1, ep2)
+	s.AddRoute(tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: utils.RouterNICID1})
+	setupNAT(t, s, header.IPv6ProtocolNumber, stack.Postrouting,
+		stack.IPHeaderFilter{Protocol: udp.ProtocolNumber, CheckProtocol: true},
+		&stack.SNATTarget{
+			NetworkProtocol: header.IPv6ProtocolNumber,
+			Addr:            utils.Host2IPv6Addr.AddressWithPrefix.Address,
+			Port:            port,
+			ChangeAddress:   true,
+			ChangePort:      true,
+		})
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, header.IPv6ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("s.NewEndpoint: %s", err)
+	}
+	defer ep.Close()
+	var r bytes.Reader
+	r.Reset([]byte{1, 2, 3, 4})
+	opts := tcpip.WriteOptions{
+		To: &tcpip.FullAddress{Addr: testutil.MustParse6("2001:db8::10"), Port: port},
+		ControlMessages: tcpip.SendableControlMessages{
+			NoCheck6Tx: true,
+		},
+	}
+	if _, err := ep.Write(&r, opts); err != nil {
+		t.Fatalf("ep.Write: %s", err)
+	}
+	pkt := ep1.Read()
+	if pkt == nil {
+		t.Fatal("expected the SNATed packet on NIC1")
+	}
+	defer pkt.DecRef()
+	if !pkt.TransportChecksumSuppressed {
+		t.Error("SNAT lost checksum suppression")
+	}
+	v := stack.PayloadSince(pkt.NetworkHeader())
+	defer v.Release()
+	udpPacket := header.UDP(header.IPv6(v.AsSlice()).Payload())
+	if got := udpPacket.Checksum(); got != 0 {
+		t.Errorf("checksum = %#x, want zero", got)
 	}
 }

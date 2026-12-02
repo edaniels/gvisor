@@ -18,13 +18,19 @@ import (
 	"bytes"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/buffer"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
+	"gvisor.dev/gvisor/pkg/tcpip/checksum"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
+	"gvisor.dev/gvisor/pkg/tcpip/link/ethernet"
+	"gvisor.dev/gvisor/pkg/tcpip/link/pipe"
+	"gvisor.dev/gvisor/pkg/tcpip/link/veth"
 	"gvisor.dev/gvisor/pkg/tcpip/network/arp"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
@@ -704,6 +710,614 @@ func TestPerInterfaceForwarding(t *testing.T) {
 						p.DecRef()
 					}
 				})
+			}
+		})
+	}
+}
+
+// TestForwardingTCPDoesNotPreserveGSO checks that forwarding a TCP packet with
+// software-GSO metadata still fragments it and preserves its checksum.
+func TestForwardingTCPDoesNotPreserveGSO(t *testing.T) {
+	const (
+		leftNICID  = 1
+		rightNICID = 2
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
+	})
+	defer s.Destroy()
+	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+	senderAddr := testutil.MustParse4("192.0.2.1")
+	routerLeftAddr := testutil.MustParse4("192.0.2.2")
+	routerRightAddr := testutil.MustParse4("198.51.100.1")
+	receiverAddr := testutil.MustParse4("198.51.100.2")
+	routerLeft := channel.New(4, 1500, "")
+	defer routerLeft.Close()
+	routerRight := channel.New(4, 1280, "")
+	defer routerRight.Close()
+	for _, nic := range []struct {
+		id   tcpip.NICID
+		ep   stack.LinkEndpoint
+		addr tcpip.Address
+	}{
+		{id: leftNICID, ep: routerLeft, addr: routerLeftAddr},
+		{id: rightNICID, ep: routerRight, addr: routerRightAddr},
+	} {
+		if err := s.CreateNIC(nic.id, nic.ep); err != nil {
+			t.Fatalf("CreateNIC(%d): %v", nic.id, err)
+		}
+		if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: nic.addr, PrefixLen: 24},
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress(%d): %v", nic.id, err)
+		}
+	}
+	s.SetRouteTable([]tcpip.Route{
+		{Destination: (tcpip.AddressWithPrefix{Address: routerLeftAddr, PrefixLen: 24}).Subnet(), NIC: leftNICID},
+		{Destination: (tcpip.AddressWithPrefix{Address: routerRightAddr, PrefixLen: 24}).Subnet(), NIC: rightNICID},
+	})
+
+	payload := make([]byte, 1400)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	frame := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize+len(payload))
+	ip := header.IPv4(frame)
+	ip.Encode(&header.IPv4Fields{
+		TotalLength: uint16(len(frame)),
+		TTL:         64,
+		Protocol:    uint8(header.TCPProtocolNumber),
+		SrcAddr:     senderAddr,
+		DstAddr:     receiverAddr,
+	})
+	ip.SetChecksum(^ip.CalculateChecksum())
+	tcpHeader := header.TCP(ip.Payload())
+	tcpHeader.Encode(&header.TCPFields{
+		SrcPort:    1000,
+		DstPort:    80,
+		SeqNum:     1,
+		DataOffset: header.TCPMinimumSize,
+		Flags:      header.TCPFlagAck,
+		WindowSize: 65535,
+	})
+	copy(tcpHeader.Payload(), payload)
+	xsum := header.PseudoHeaderChecksum(header.TCPProtocolNumber, senderAddr, receiverAddr, uint16(header.TCPMinimumSize+len(payload)))
+	xsum = checksum.Combine(xsum, checksum.Checksum(payload, 0))
+	tcpHeader.SetChecksum(^tcpHeader.CalculateChecksum(xsum))
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+	pkt.NetworkProtocolNumber = header.IPv4ProtocolNumber
+	pkt.TransportProtocolNumber = header.TCPProtocolNumber
+	pkt.GSOOptions = stack.GSO{Type: stack.GSOGvisor, NeedsCsum: true}
+	routerLeft.InjectInbound(ipv4.ProtocolNumber, pkt)
+	pkt.DecRef()
+
+	wantSizes := []int{1276, 184}
+	reassembled := make([]byte, header.TCPMinimumSize+len(payload))
+	for i, wantSize := range wantSizes {
+		forwarded := routerRight.Read()
+		if forwarded == nil {
+			t.Fatalf("forwarded packet %d missing", i)
+		}
+		if got := forwarded.Size(); got != wantSize {
+			t.Errorf("forwarded packet %d size = %d, want %d", i, got, wantSize)
+		}
+		if got := forwarded.GSOOptions.Type; got != stack.GSONone {
+			t.Errorf("forwarded packet %d GSO type = %v, want GSONone", i, got)
+		}
+		ip := header.IPv4(forwarded.NetworkHeader().Slice())
+		fragment := forwarded.Data().AsRange().ToSlice()
+		copy(reassembled[int(ip.FragmentOffset()):], fragment)
+		forwarded.DecRef()
+	}
+	if forwarded := routerRight.Read(); forwarded != nil {
+		forwarded.DecRef()
+		t.Error("got an extra forwarded packet, want two")
+	}
+	tcpHeader = header.TCP(reassembled)
+	if !tcpHeader.IsChecksumValid(senderAddr, receiverAddr, checksum.Checksum(reassembled[header.TCPMinimumSize:], 0), uint16(len(payload))) {
+		t.Error("reassembled TCP checksum is invalid")
+	}
+}
+
+// TestForwardingPreservesChecksumSuppression checks that forwarding does not
+// make a deliberately unchecked UDP6 datagram valid to an ordinary receiver.
+func TestForwardingPreservesChecksumSuppression(t *testing.T) {
+	const (
+		leftNICID    = 1
+		rightNICID   = 2
+		receiverPort = 1234
+	)
+	newStack := func() *stack.Stack {
+		return stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		})
+	}
+	router := newStack()
+	defer router.Destroy()
+	receiver := newStack()
+	defer receiver.Destroy()
+	if err := router.SetForwardingDefaultAndAllNICs(ipv6.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+
+	senderAddr := testutil.MustParse6("2001:db8:1::1")
+	routerLeftAddr := testutil.MustParse6("2001:db8:1::2")
+	routerRightAddr := testutil.MustParse6("2001:db8:2::1")
+	receiverAddr := testutil.MustParse6("2001:db8:2::2")
+	routerLeft := channel.New(4, 1500, "")
+	defer routerLeft.Close()
+	routerRight := channel.New(4, 1500, "")
+	defer routerRight.Close()
+	receiverLink := channel.New(4, 1500, "")
+	receiverLink.LinkEPCapabilities = stack.CapabilityRXChecksumOffload | stack.CapabilityTXChecksumOffload
+	defer receiverLink.Close()
+	for _, nic := range []struct {
+		id   tcpip.NICID
+		ep   *channel.Endpoint
+		addr tcpip.Address
+	}{
+		{id: leftNICID, ep: routerLeft, addr: routerLeftAddr},
+		{id: rightNICID, ep: routerRight, addr: routerRightAddr},
+	} {
+		if err := router.CreateNIC(nic.id, nic.ep); err != nil {
+			t.Fatalf("router.CreateNIC: %v", err)
+		}
+		if err := router.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: nic.addr, PrefixLen: 64},
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("router.AddProtocolAddress: %v", err)
+		}
+	}
+	router.SetRouteTable([]tcpip.Route{
+		{Destination: (tcpip.AddressWithPrefix{Address: routerLeftAddr, PrefixLen: 64}).Subnet(), NIC: leftNICID},
+		{Destination: (tcpip.AddressWithPrefix{Address: routerRightAddr, PrefixLen: 64}).Subnet(), NIC: rightNICID},
+	})
+	if err := receiver.CreateNIC(leftNICID, receiverLink); err != nil {
+		t.Fatalf("receiver.CreateNIC: %v", err)
+	}
+	if err := receiver.AddProtocolAddress(leftNICID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: receiverAddr, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("receiver.AddProtocolAddress: %v", err)
+	}
+
+	var receiverWQ waiter.Queue
+	receiverEP, err := receiver.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &receiverWQ)
+	if err != nil {
+		t.Fatalf("receiver.NewEndpoint: %v", err)
+	}
+	defer receiverEP.Close()
+	if err := receiverEP.Bind(tcpip.FullAddress{Addr: receiverAddr, Port: receiverPort}); err != nil {
+		t.Fatalf("receiver.Bind: %v", err)
+	}
+
+	for _, write := range []struct {
+		payload    byte
+		suppressed bool
+	}{
+		{payload: 'A', suppressed: true},
+		{payload: 'B', suppressed: false},
+	} {
+		payload := []byte{write.payload}
+		frame := make([]byte, header.IPv6MinimumSize+header.UDPMinimumSize+len(payload))
+		ip := header.IPv6(frame)
+		ip.Encode(&header.IPv6Fields{
+			PayloadLength:     uint16(header.UDPMinimumSize + len(payload)),
+			TransportProtocol: header.UDPProtocolNumber,
+			HopLimit:          64,
+			SrcAddr:           senderAddr,
+			DstAddr:           receiverAddr,
+		})
+		udpHdr := header.UDP(ip.Payload())
+		udpHdr.Encode(&header.UDPFields{
+			SrcPort: 1000,
+			DstPort: receiverPort,
+			Length:  uint16(header.UDPMinimumSize + len(payload)),
+		})
+		copy(udpHdr.Payload(), payload)
+		if !write.suppressed {
+			xsum := header.PseudoHeaderChecksum(header.UDPProtocolNumber, senderAddr, receiverAddr, uint16(header.UDPMinimumSize+len(payload)))
+			xsum = checksum.Combine(xsum, checksum.Checksum(payload, 0))
+			udpHdr.SetChecksum(^udpHdr.CalculateChecksum(xsum))
+		}
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(frame)})
+		pkt.TransportChecksumSuppressed = write.suppressed
+		routerLeft.InjectInbound(ipv6.ProtocolNumber, pkt)
+		pkt.DecRef()
+		forwarded := routerRight.Read()
+		if forwarded == nil {
+			t.Fatalf("forwarded packet %q missing", write.payload)
+		}
+		if forwarded.TransportProtocolNumber != header.UDPProtocolNumber {
+			t.Fatalf("forwarded packet %q protocol = %d, want UDP", write.payload, forwarded.TransportProtocolNumber)
+		}
+		if !write.suppressed {
+			udpHdr := header.UDP(forwarded.TransportHeader().Slice())
+			if !udpHdr.IsChecksumValid(senderAddr, receiverAddr, forwarded.Data().Checksum()) {
+				t.Fatalf("ordinary forwarded packet has invalid checksum %#x", udpHdr.Checksum())
+			}
+		}
+		inbound := forwarded.CloneToInbound()
+		if got := inbound.TransportChecksumSuppressed; got != write.suppressed {
+			t.Fatalf("inbound suppression for %q = %t, want %t", write.payload, got, write.suppressed)
+		}
+		receiverLink.InjectInbound(ipv6.ProtocolNumber, inbound)
+		inbound.DecRef()
+		forwarded.DecRef()
+	}
+	var received bytes.Buffer
+	result, err := receiverEP.Read(&received, tcpip.ReadOptions{})
+	if err != nil {
+		t.Fatalf("receiver.Read: %v", err)
+	}
+	if result.Count != 1 || !bytes.Equal(received.Bytes(), []byte{'B'}) {
+		t.Errorf("receiver got %q, want only B", received.Bytes())
+	}
+	received.Reset()
+	if _, err := receiverEP.Read(&received, tcpip.ReadOptions{}); err == nil {
+		t.Error("receiver accepted an additional datagram")
+	} else if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Errorf("second receiver.Read error = %T, want ErrWouldBlock", err)
+	}
+}
+
+type notifyingDispatcher struct {
+	stack.NetworkDispatcher
+	done chan struct{}
+	once sync.Once
+}
+
+func (d *notifyingDispatcher) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.NetworkDispatcher.DeliverNetworkPacket(protocol, pkt)
+	d.once.Do(func() { close(d.done) })
+}
+
+func (d *notifyingDispatcher) DeliverLinkPacket(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.NetworkDispatcher.DeliverLinkPacket(protocol, pkt)
+}
+
+type notifyingLinkEndpoint struct {
+	stack.LinkEndpoint
+	done chan struct{}
+}
+
+func (e *notifyingLinkEndpoint) Attach(dispatcher stack.NetworkDispatcher) {
+	e.LinkEndpoint.Attach(&notifyingDispatcher{NetworkDispatcher: dispatcher, done: e.done})
+}
+
+// TestBridgePreservesChecksumSuppression checks that flooded and FDB-directed
+// bridge copies do not make deliberately unchecked UDP6 datagrams valid.
+func TestBridgePreservesChecksumSuppression(t *testing.T) {
+	const (
+		senderNICID   = 1
+		bridgeNICID   = 2
+		bridgePort1ID = 3
+		bridgePort2ID = 4
+		receiverNICID = 1
+		port          = 1234
+	)
+	newStack := func() *stack.Stack {
+		return stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		})
+	}
+	sender := newStack()
+	defer sender.Destroy()
+	bridgeStack := newStack()
+	defer bridgeStack.Destroy()
+	receiver := newStack()
+	defer receiver.Destroy()
+
+	senderAddr := testutil.MustParse6("2001:db8::1")
+	receiverAddr := testutil.MustParse6("2001:db8::2")
+	senderLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x01")
+	bridgeLinkAddr1 := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x02")
+	bridgeLinkAddr2 := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x03")
+	receiverLinkAddr := tcpip.LinkAddress("\x02\x00\x00\x00\x00\x04")
+	senderLink, bridgeLink1 := veth.NewPair(1500, veth.DefaultBacklogSize)
+	defer senderLink.Close()
+	defer bridgeLink1.Close()
+	bridgeLink2, receiverLink := veth.NewPair(1500, veth.DefaultBacklogSize)
+	defer bridgeLink2.Close()
+	defer receiverLink.Close()
+	senderLink.SetLinkAddress(senderLinkAddr)
+	bridgeLink1.SetLinkAddress(bridgeLinkAddr1)
+	bridgeLink2.SetLinkAddress(bridgeLinkAddr2)
+	receiverLink.SetLinkAddress(receiverLinkAddr)
+
+	bridgeEndpoint := stack.NewBridgeEndpoint(1500)
+	if err := bridgeStack.CreateNIC(bridgeNICID, bridgeEndpoint); err != nil {
+		t.Fatalf("bridgeStack.CreateNIC: %v", err)
+	}
+	floodDelivered := make(chan struct{})
+	notifyingLink := &notifyingLinkEndpoint{LinkEndpoint: bridgeLink1, done: floodDelivered}
+	for _, port := range []struct {
+		id   tcpip.NICID
+		link stack.LinkEndpoint
+	}{
+		{id: bridgePort1ID, link: notifyingLink},
+		{id: bridgePort2ID, link: bridgeLink2},
+	} {
+		if err := bridgeStack.CreateNIC(port.id, ethernet.New(port.link)); err != nil {
+			t.Fatalf("bridgeStack.CreateNIC(%d): %v", port.id, err)
+		}
+		if err := bridgeStack.SetNICCoordinator(port.id, bridgeNICID); err != nil {
+			t.Fatalf("bridgeStack.SetNICCoordinator(%d): %v", port.id, err)
+		}
+	}
+	if err := sender.CreateNIC(senderNICID, ethernet.New(senderLink)); err != nil {
+		t.Fatalf("sender.CreateNIC: %v", err)
+	}
+	if err := sender.AddProtocolAddress(senderNICID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: senderAddr, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("sender.AddProtocolAddress: %v", err)
+	}
+	sender.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: senderNICID}})
+	if err := sender.AddStaticNeighbor(senderNICID, ipv6.ProtocolNumber, receiverAddr, receiverLinkAddr); err != nil {
+		t.Fatalf("sender.AddStaticNeighbor: %v", err)
+	}
+	if err := receiver.CreateNIC(receiverNICID, ethernet.New(receiverLink)); err != nil {
+		t.Fatalf("receiver.CreateNIC: %v", err)
+	}
+	if err := receiver.AddProtocolAddress(receiverNICID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: receiverAddr, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("receiver.AddProtocolAddress: %v", err)
+	}
+	receiver.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: receiverNICID}})
+	if err := receiver.AddStaticNeighbor(receiverNICID, ipv6.ProtocolNumber, senderAddr, senderLinkAddr); err != nil {
+		t.Fatalf("receiver.AddStaticNeighbor: %v", err)
+	}
+
+	var receiverWQ waiter.Queue
+	receiverEvent, receiverReadable := waiter.NewChannelEntry(waiter.ReadableEvents)
+	receiverWQ.EventRegister(&receiverEvent)
+	defer receiverWQ.EventUnregister(&receiverEvent)
+	senderEP, err := sender.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("sender.NewEndpoint: %v", err)
+	}
+	defer senderEP.Close()
+	if err := senderEP.Bind(tcpip.FullAddress{Addr: senderAddr, Port: port}); err != nil {
+		t.Fatalf("sender.Bind: %v", err)
+	}
+	if err := senderEP.Connect(tcpip.FullAddress{Addr: receiverAddr, Port: port}); err != nil {
+		t.Fatalf("sender.Connect: %v", err)
+	}
+	receiverEP, err := receiver.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &receiverWQ)
+	if err != nil {
+		t.Fatalf("receiver.NewEndpoint: %v", err)
+	}
+	defer receiverEP.Close()
+	if err := receiverEP.Bind(tcpip.FullAddress{Addr: receiverAddr, Port: port}); err != nil {
+		t.Fatalf("receiver.Bind: %v", err)
+	}
+	write := func(payload byte, suppressed bool) {
+		t.Helper()
+		n, err := senderEP.Write(bytes.NewReader([]byte{payload}), tcpip.WriteOptions{
+			ControlMessages: tcpip.SendableControlMessages{NoCheck6Tx: suppressed},
+		})
+		if n != 1 || err != nil {
+			t.Fatalf("sender.Write(%q) = (%d, %v), want (1, nil)", payload, n, err)
+		}
+	}
+
+	write('A', true)
+	select {
+	case <-floodDelivered:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for flooded delivery")
+	}
+	seedFrame := make([]byte, header.EthernetMinimumSize)
+	header.Ethernet(seedFrame).Encode(&header.EthernetFields{
+		SrcAddr: receiverLinkAddr,
+		DstAddr: senderLinkAddr,
+		Type:    header.IPv6ProtocolNumber,
+	})
+	seed := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(seedFrame)})
+	bridgeLink2.InjectInbound(ipv6.ProtocolNumber, seed)
+	seed.DecRef()
+	if got := bridgeEndpoint.FindFDBEntry(receiverLinkAddr).PortLinkAddress(); got != bridgeLinkAddr2 {
+		t.Fatalf("FDB receiver port = %s, want %s", got, bridgeLinkAddr2)
+	}
+
+	write('C', true)
+	write('D', false)
+	select {
+	case <-receiverReadable:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the ordinary datagram")
+	}
+	var received bytes.Buffer
+	result, err := receiverEP.Read(&received, tcpip.ReadOptions{})
+	if err != nil {
+		t.Fatalf("receiver.Read: %v", err)
+	}
+	if result.Count != 1 || !bytes.Equal(received.Bytes(), []byte{'D'}) {
+		t.Errorf("receiver got %q, want only D", received.Bytes())
+	}
+	received.Reset()
+	if _, err := receiverEP.Read(&received, tcpip.ReadOptions{}); err == nil {
+		t.Error("receiver accepted an additional datagram")
+	} else if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Errorf("second receiver.Read error = %T, want ErrWouldBlock", err)
+	}
+}
+
+// TestPipePreservesChecksumSuppression checks that pipe delivery does not make
+// a deliberately unchecked UDP6 datagram valid to an ordinary receiver. It also
+// checks router accounting for forwarded segmented and ordinary packets.
+func TestPipePreservesChecksumSuppression(t *testing.T) {
+	const (
+		leftNICID    = 1
+		rightNICID   = 2
+		receiverPort = 1234
+	)
+	newStack := func() *stack.Stack {
+		return stack.New(stack.Options{
+			NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+			TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		})
+	}
+	sender := newStack()
+	defer sender.Destroy()
+	router := newStack()
+	defer router.Destroy()
+	receiver := newStack()
+	defer receiver.Destroy()
+	if err := router.SetForwardingDefaultAndAllNICs(ipv6.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+
+	senderAddr := testutil.MustParse6("2001:db8:1::1")
+	routerLeftAddr := testutil.MustParse6("2001:db8:1::2")
+	routerRightAddr := testutil.MustParse6("2001:db8:2::1")
+	receiverAddr := testutil.MustParse6("2001:db8:2::2")
+	senderPipe, routerLeft := pipe.New("", "", 1500)
+	routerRight, receiverPipe := pipe.New("", "", 1500)
+	if err := sender.CreateNIC(leftNICID, senderPipe); err != nil {
+		t.Fatalf("sender.CreateNIC: %v", err)
+	}
+	if err := sender.AddProtocolAddress(leftNICID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: senderAddr, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("sender.AddProtocolAddress: %v", err)
+	}
+	sender.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: leftNICID}})
+	for _, nic := range []struct {
+		id   tcpip.NICID
+		ep   *pipe.Endpoint
+		addr tcpip.Address
+	}{
+		{id: leftNICID, ep: routerLeft, addr: routerLeftAddr},
+		{id: rightNICID, ep: routerRight, addr: routerRightAddr},
+	} {
+		if err := router.CreateNIC(nic.id, nic.ep); err != nil {
+			t.Fatalf("router.CreateNIC: %v", err)
+		}
+		if err := router.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: nic.addr, PrefixLen: 64},
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("router.AddProtocolAddress: %v", err)
+		}
+	}
+	router.SetRouteTable([]tcpip.Route{
+		{Destination: (tcpip.AddressWithPrefix{Address: routerLeftAddr, PrefixLen: 64}).Subnet(), NIC: leftNICID},
+		{Destination: (tcpip.AddressWithPrefix{Address: routerRightAddr, PrefixLen: 64}).Subnet(), NIC: rightNICID},
+	})
+	if err := receiver.CreateNIC(leftNICID, receiverPipe); err != nil {
+		t.Fatalf("receiver.CreateNIC: %v", err)
+	}
+	if err := receiver.AddProtocolAddress(leftNICID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: receiverAddr, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("receiver.AddProtocolAddress: %v", err)
+	}
+
+	var receiverWQ waiter.Queue
+	receiverEvent, receiverReadable := waiter.NewChannelEntry(waiter.ReadableEvents)
+	receiverWQ.EventRegister(&receiverEvent)
+	defer receiverWQ.EventUnregister(&receiverEvent)
+	receiverEP, err := receiver.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &receiverWQ)
+	if err != nil {
+		t.Fatalf("receiver.NewEndpoint: %v", err)
+	}
+	defer receiverEP.Close()
+	if err := receiverEP.Bind(tcpip.FullAddress{Addr: receiverAddr, Port: receiverPort}); err != nil {
+		t.Fatalf("receiver.Bind: %v", err)
+	}
+	senderEP, err := sender.NewEndpoint(udp.ProtocolNumber, ipv6.ProtocolNumber, &waiter.Queue{})
+	if err != nil {
+		t.Fatalf("sender.NewEndpoint: %v", err)
+	}
+	defer senderEP.Close()
+	if err := senderEP.Connect(tcpip.FullAddress{Addr: receiverAddr, Port: receiverPort}); err != nil {
+		t.Fatalf("sender.Connect: %v", err)
+	}
+	for _, write := range []struct {
+		payload    byte
+		suppressed bool
+	}{
+		{payload: 'A', suppressed: true},
+		{payload: 'B', suppressed: false},
+	} {
+		n, err := senderEP.Write(bytes.NewReader([]byte{write.payload}), tcpip.WriteOptions{
+			ControlMessages: tcpip.SendableControlMessages{NoCheck6Tx: write.suppressed},
+		})
+		if n != 1 || err != nil {
+			t.Fatalf("sender.Write(%q) = (%d, %v), want (1, nil)", write.payload, n, err)
+		}
+	}
+	select {
+	case <-receiverReadable:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the ordinary datagram")
+	}
+	var received bytes.Buffer
+	result, err := receiverEP.Read(&received, tcpip.ReadOptions{})
+	if err != nil {
+		t.Fatalf("receiver.Read: %v", err)
+	}
+	if result.Count != 1 || !bytes.Equal(received.Bytes(), []byte{'B'}) {
+		t.Errorf("receiver got %q, want only B", received.Bytes())
+	}
+	received.Reset()
+	if _, err := receiverEP.Read(&received, tcpip.ReadOptions{}); err == nil {
+		t.Error("receiver accepted an additional datagram")
+	} else if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
+		t.Errorf("second receiver.Read error = %T, want ErrWouldBlock", err)
+	}
+
+	for _, test := range []struct {
+		name    string
+		writes  [][]byte
+		gsoSize uint16
+	}{
+		{name: "segmented", writes: [][]byte{[]byte("AB")}, gsoSize: 1},
+		{name: "ordinary", writes: [][]byte{[]byte("C"), []byte("D")}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			routerBefore := router.Stats().IP.PacketsSent.Value()
+			senderBefore := sender.Stats().UDP.PacketsSent.Value()
+			for _, payload := range test.writes {
+				n, err := senderEP.Write(bytes.NewReader(payload), tcpip.WriteOptions{
+					ControlMessages: tcpip.SendableControlMessages{GSOSize: test.gsoSize, NoCheck6Tx: false},
+				})
+				if n != int64(len(payload)) || err != nil {
+					t.Fatalf("sender.Write(%q) = (%d, %v), want (%d, nil)", payload, n, err, len(payload))
+				}
+			}
+			if got := router.Stats().IP.PacketsSent.Value() - routerBefore; got != 2 {
+				t.Errorf("router PacketsSent grew by %d, want 2", got)
+			}
+			if got, want := sender.Stats().UDP.PacketsSent.Value()-senderBefore, uint64(len(test.writes)); got != want {
+				t.Errorf("sender PacketsSent grew by %d, want %d", got, want)
+			}
+			for _, payload := range test.writes {
+				for _, want := range payload {
+					received.Reset()
+					result, err := receiverEP.Read(&received, tcpip.ReadOptions{})
+					if err != nil {
+						t.Fatalf("receiver.Read: %v", err)
+					}
+					if result.Count != 1 || !bytes.Equal(received.Bytes(), []byte{want}) {
+						t.Errorf("receiver got %q, want %q", received.Bytes(), []byte{want})
+					}
+				}
 			}
 		})
 	}

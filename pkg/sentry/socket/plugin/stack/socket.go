@@ -66,6 +66,9 @@ var _ = socket.Socket(&socketOperations{})
 const (
 	sizeofSockaddr = syscall.SizeofSockaddrInet6
 
+	// sizeofInt32 is the size of an int socket option value.
+	sizeofInt32 = 4
+
 	// Lo IF index.
 	ifLoIndex = 1
 )
@@ -213,7 +216,15 @@ func (s *socketOperations) Shutdown(t *kernel.Task, how int) *syserr.Error {
 }
 
 // GetSockOpt implements socket.Socket.GetSockOpt.
+//
+// It returns ENOPROTOOPT for SOL_UDP or SOL_UDPLITE UDP_SEGMENT, as a kernel
+// without UDP GSO
+// does.
 func (s *socketOperations) GetSockOpt(t *kernel.Task, level int, name int, outPtr hostarch.Addr, outLen int) (marshal.Marshallable, *syserr.Error) {
+	// UDP_SEGMENT is unavailable because SendMsg refuses its control message.
+	if (level == linux.SOL_UDP || level == linux.SOL_UDPLITE) && name == linux.UDP_SEGMENT {
+		return nil, syserr.ErrProtocolNotAvailable
+	}
 	optVal := make([]byte, outLen)
 	if outLen == 0 {
 		optPtr := primitive.ByteSlice(optVal)
@@ -228,7 +239,18 @@ func (s *socketOperations) GetSockOpt(t *kernel.Task, level int, name int, outPt
 }
 
 // SetSockOpt implements socket.Socket.SetSockOpt.
+//
+// It returns ENOPROTOOPT for SOL_UDP or SOL_UDPLITE UDP_SEGMENT, as a kernel
+// without UDP GSO
+// does, and EINVAL first when a UDP socket's optVal is shorter than an int.
 func (s *socketOperations) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *syserr.Error {
+	// UDP_SEGMENT is unavailable because SendMsg refuses its control message.
+	if (level == linux.SOL_UDP || level == linux.SOL_UDPLITE) && name == linux.UDP_SEGMENT {
+		if s.isUDP() && len(optVal) < sizeofInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		return syserr.ErrProtocolNotAvailable
+	}
 	rc := cgo.Setsockopt(s.fd, level, name, optVal)
 	return int2err(rc)
 }
@@ -246,6 +268,13 @@ func (s *socketOperations) State() uint32 {
 // Type implements socket.Socket.Type.
 func (s *socketOperations) Type() (family int, skType linux.SockType, protocol int) {
 	return s.family, s.skType, s.protocol
+}
+
+// isUDP reports whether the socket is an IPv4 or IPv6 UDP socket.
+func (s *socketOperations) isUDP() bool {
+	return (s.family == linux.AF_INET || s.family == linux.AF_INET6) &&
+		s.skType == linux.SOCK_DGRAM &&
+		(s.protocol == 0 || s.protocol == linux.IPPROTO_UDP)
 }
 
 // OnClose implements vfs.FileDescriptionImpl.OnClose.
@@ -764,8 +793,16 @@ func (s *socketOperations) send(t *kernel.Task, src usermem.IOSequence, to []byt
 
 // SendMsg implements socket.Socket.SendMsg.
 //
+// It returns EINVAL for a UDP_SEGMENT control message, which the plugin stack
+// does not receive.
+//
 // +checklocksexclude:s.eventInfo.Wq.mu
 func (s *socketOperations) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flags int, haveDeadline bool, deadline ktime.Time, controlMessages socket.ControlMessages) (int, *syserr.Error) {
+	// Refuse the control message instead of sending the whole write as one
+	// datagram.
+	if controlMessages.IP.HasGSOSize {
+		return 0, syserr.ErrInvalidArgument
+	}
 	total := src.NumBytes()
 	nonblock := flags & syscall.MSG_DONTWAIT
 	sysflags := flags | syscall.MSG_DONTWAIT

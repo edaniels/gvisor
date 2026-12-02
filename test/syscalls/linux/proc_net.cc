@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <netinet/in.h>
+#include <netinet/udp.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -56,6 +57,13 @@
 #include "test/util/socket_util.h"
 #include "test/util/temp_path.h"
 #include "test/util/test_util.h"
+
+#ifndef SOL_UDP
+#define SOL_UDP 17
+#endif
+#ifndef UDP_SEGMENT
+#define UDP_SEGMENT 103
+#endif
 
 namespace gvisor {
 namespace testing {
@@ -574,6 +582,88 @@ TEST(ProcNetSnmp, UdpIn) {
     // increased by at least 1.
     EXPECT_LE(oldOutDatagrams + 1, newOutDatagrams);
     EXPECT_LE(oldInDatagrams + 1, newInDatagrams);
+  }
+}
+
+// A UDP_SEGMENT write counts as one datagram and one IP packet sent, though it
+// leaves as several datagrams, since Linux counts the GSO packet that it builds
+// for the write.
+TEST(ProcNetSnmp, UdpSegmentedWriteIsOneOutDatagram) {
+  // hostinet sockets do not implement UDP_SEGMENT.
+  SKIP_IF(IsRunningWithHostinet());
+
+  // TODO(gvisor.dev/issue/866): epsocket metrics are not savable.
+  const DisableSave ds;
+
+  for (int family : {AF_INET}) {
+    SCOPED_TRACE(family);
+    FileDescriptor server =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_DGRAM, 0));
+    struct sockaddr_storage addr = {
+        .ss_family = static_cast<sa_family_t>(family),
+    };
+    socklen_t addrlen = 0;
+    if (family == AF_INET) {
+      auto* sin = reinterpret_cast<struct sockaddr_in*>(&addr);
+      ASSERT_EQ(inet_pton(AF_INET, "127.0.0.1", &sin->sin_addr), 1);
+      addrlen = sizeof(*sin);
+    } else {
+      auto* sin6 = reinterpret_cast<struct sockaddr_in6*>(&addr);
+      ASSERT_EQ(inet_pton(AF_INET6, "::1", &sin6->sin6_addr), 1);
+      addrlen = sizeof(*sin6);
+    }
+    ASSERT_THAT(bind(server.get(), AsSockAddr(&addr), addrlen),
+                SyscallSucceeds());
+    ASSERT_THAT(getsockname(server.get(), AsSockAddr(&addr), &addrlen),
+                SyscallSucceeds());
+    FileDescriptor client =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(family, SOCK_DGRAM, 0));
+    ASSERT_THAT(connect(client.get(), AsSockAddr(&addr), addrlen),
+                SyscallSucceeds());
+
+    auto snmp = ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp"));
+    uint64_t const oldOutDatagrams = ASSERT_NO_ERRNO_AND_VALUE(
+        GetSNMPMetricFromProc(snmp, "Udp", "OutDatagrams"));
+    uint64_t const oldOutRequests = ASSERT_NO_ERRNO_AND_VALUE(
+        GetSNMPMetricFromProc(snmp, "Ip", "OutRequests"));
+
+    // 300 bytes in segments of 100 leave as three datagrams.
+    char data[300] = {};
+    struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+    char control[CMSG_SPACE(sizeof(uint16_t))] = {};
+    struct msghdr msg = {};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
+    cmsg->cmsg_level = SOL_UDP;
+    cmsg->cmsg_type = UDP_SEGMENT;
+    cmsg->cmsg_len = CMSG_LEN(sizeof(uint16_t));
+    uint16_t const gso_size = 100;
+    memcpy(CMSG_DATA(cmsg), &gso_size, sizeof(gso_size));
+    ASSERT_THAT(sendmsg(client.get(), &msg, 0),
+                SyscallSucceedsWithValue(sizeof(data)));
+    for (int i = 0; i < 3; i++) {
+      char received[100];
+      ASSERT_THAT(RecvTimeout(server.get(), received, sizeof(received), 1),
+                  IsPosixErrorOkAndHolds(sizeof(received)));
+    }
+
+    snmp = ASSERT_NO_ERRNO_AND_VALUE(GetContents("/proc/net/snmp"));
+    uint64_t const newOutDatagrams = ASSERT_NO_ERRNO_AND_VALUE(
+        GetSNMPMetricFromProc(snmp, "Udp", "OutDatagrams"));
+    uint64_t const newOutRequests = ASSERT_NO_ERRNO_AND_VALUE(
+        GetSNMPMetricFromProc(snmp, "Ip", "OutRequests"));
+    if (GetMibsAllocationSysctl()) {
+      EXPECT_EQ(oldOutDatagrams + 1, newOutDatagrams);
+      EXPECT_EQ(oldOutRequests + 1, newOutRequests);
+    } else {
+      // System-wide statistics can have some noise. These metrics should have
+      // increased by at least 1.
+      EXPECT_LE(oldOutDatagrams + 1, newOutDatagrams);
+      EXPECT_LE(oldOutRequests + 1, newOutRequests);
+    }
   }
 }
 
