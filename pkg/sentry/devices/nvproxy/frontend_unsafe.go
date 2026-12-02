@@ -591,54 +591,87 @@ func rmIdleChannelsInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS30_PARA
 	return n, nil
 }
 
-func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {
-	allocSizeParams := (*nvgpu.NVOS32AllocSize)(unsafe.Pointer(&ioctlParams.Data))
-	origAddress := allocSizeParams.Address
-	var addr uint64
-	if allocSizeParams.Address != 0 {
-		if _, err := primitive.CopyUint64In(fi.t, addrFromP64(allocSizeParams.Address), &addr); err != nil {
-			return 0, err
-		}
-		allocSizeParams.Address = p64FromPtr(unsafe.Pointer(&addr))
-	}
+var rmVidHeapControlAllocHostInvoke = func(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {
+	return frontendIoctlInvoke(fi, ioctlParams)
+}
 
+// rmVidHeapControlAllocInvoke invokes an NVOS32 allocation function whose
+// parameters hold address, an output field that RM never dereferences. The
+// host driver is given NULL in place of the application's value, and the
+// parameters copied out to the application hold the address that RM returns,
+// which is NULL whether the allocation succeeds or fails. RM copies address
+// into NV_MEMORY_ALLOCATION_PARAMS and back, and the constructor of every
+// class these functions allocate calls
+// src/nvidia/src/kernel/mem_mgr/standard_mem.c:stdmemValidateParams(), which
+// sets it to NULL. Natively RM returns NULL if it fails after that point, as
+// when it runs out of memory or rejects the type, and the application's value
+// if it fails before, as on an invalid parent or, on newer drivers, a zero
+// size. Passing NULL leaves nvproxy unable to tell the two cases apart, so it
+// returns NULL, since the failures after that point are the ones that a
+// well-formed request can meet. addObjLocked is called with the client's lock
+// held if the allocation succeeds.
+func rmVidHeapControlAllocInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS, address *nvgpu.P64, addObjLocked func(client *rootClient)) (uintptr, error) {
 	client, unlock := fi.fd.dev.nvp.getClientWithLock(fi.ctx, ioctlParams.HRoot)
 	if client == nil {
-		allocSizeParams.Address = origAddress
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
 	}
-	n, err := frontendIoctlInvoke(fi, ioctlParams)
+	*address = 0
+	n, err := rmVidHeapControlAllocHostInvoke(fi, ioctlParams)
 	if err == nil && ioctlParams.Status == nvgpu.NV_OK {
-		// src/nvidia/interface/deprecated/rmapi_deprecated_vidheapctrl.c:_rmVidHeapControlAllocCommon()
-		if allocSizeParams.Flags&nvgpu.NVOS32_ALLOC_FLAGS_VIRTUAL != 0 {
-			// src/nvidia/src/kernel/mem_mgr/virtual_mem.c:virtmemConstruct_IMPL() => refAddDependant()
-			fi.fd.dev.nvp.objAdd(fi.ctx, client, allocSizeParams.HMemory, nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{}, ioctlParams.HObjectParent, ioctlParams.HVASpace)
-		} else {
-			classID := nvgpu.ClassID(nvgpu.NV01_MEMORY_SYSTEM)
-			if (allocSizeParams.Attr2>>nvgpu.NVOS32_ATTR2_USE_EGM_SHIFT)&nvgpu.NVOS32_ATTR2_USE_EGM_MASK == nvgpu.NVOS32_ATTR2_USE_EGM_TRUE {
-				classID = nvgpu.NV_MEMORY_EXTENDED_USER
-			} else if (allocSizeParams.Attr>>nvgpu.NVOS32_ATTR_LOCATION_SHIFT)&nvgpu.NVOS32_ATTR_LOCATION_MASK == nvgpu.NVOS32_ATTR_LOCATION_VIDMEM {
-				classID = nvgpu.NV01_MEMORY_LOCAL_USER
-			}
-			fi.fd.dev.nvp.objAdd(fi.ctx, client, allocSizeParams.HMemory, classID, &miscObject{}, ioctlParams.HObjectParent)
-		}
+		addObjLocked(client)
 	}
 	unlock()
-	allocSizeParams.Address = origAddress
 	if err != nil {
 		return n, err
 	}
 
-	if allocSizeParams.Address != 0 {
-		if _, err := primitive.CopyUint64Out(fi.t, addrFromP64(allocSizeParams.Address), addr); err != nil {
-			return n, err
-		}
-	}
 	if _, err := ioctlParams.CopyOut(fi.t, fi.ioctlParamsAddr); err != nil {
 		return n, err
 	}
 
 	return n, nil
+}
+
+func rmVidHeapControlAllocSize(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {
+	allocSizeParams := (*nvgpu.NVOS32AllocSize)(unsafe.Pointer(&ioctlParams.Data))
+	flags, attr, attr2 := allocSizeParams.Flags, allocSizeParams.Attr, allocSizeParams.Attr2
+	return rmVidHeapControlAllocInvoke(fi, ioctlParams, &allocSizeParams.Address, func(client *rootClient) {
+		vidHeapAllocAddObject(fi, client, ioctlParams, allocSizeParams.HMemory, flags, attr, attr2)
+	})
+}
+
+// vidHeapAllocAddObject records the memory object created by a successful
+// NVOS32_FUNCTION_ALLOC_SIZE or NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT
+// requested with flags, attr and attr2. It picks the class from the requested
+// values as RM does on drivers that check attr2 for EGM, since RM may rewrite
+// attr and attr2 before copying them back. See
+// src/nvidia/interface/deprecated/rmapi_deprecated_vidheapctrl.c:_rmVidHeapControlAllocCommon().
+func vidHeapAllocAddObject(fi *frontendIoctlState, client *rootClient, ioctlParams *nvgpu.NVOS32_PARAMETERS, hMemory nvgpu.Handle, flags, attr, attr2 uint32) {
+	if flags&nvgpu.NVOS32_ALLOC_FLAGS_VIRTUAL != 0 {
+		// src/nvidia/src/kernel/mem_mgr/virtual_mem.c:virtmemConstruct_IMPL() => refAddDependant()
+		fi.fd.dev.nvp.objAdd(fi.ctx, client, hMemory, nvgpu.NV50_MEMORY_VIRTUAL, &miscObject{}, ioctlParams.HObjectParent, ioctlParams.HVASpace)
+		return
+	}
+	classID := nvgpu.ClassID(nvgpu.NV01_MEMORY_SYSTEM)
+	if (attr2>>nvgpu.NVOS32_ATTR2_USE_EGM_SHIFT)&nvgpu.NVOS32_ATTR2_USE_EGM_MASK == nvgpu.NVOS32_ATTR2_USE_EGM_TRUE {
+		classID = nvgpu.NV_MEMORY_EXTENDED_USER
+	} else if (attr>>nvgpu.NVOS32_ATTR_LOCATION_SHIFT)&nvgpu.NVOS32_ATTR_LOCATION_MASK == nvgpu.NVOS32_ATTR_LOCATION_VIDMEM {
+		classID = nvgpu.NV01_MEMORY_LOCAL_USER
+	}
+	fi.fd.dev.nvp.objAdd(fi.ctx, client, hMemory, classID, &miscObject{}, ioctlParams.HObjectParent)
+}
+
+// rmVidHeapControlAllocTiledPitchHeight handles
+// NVOS32_FUNCTION_ALLOC_TILED_PITCH_HEIGHT, which the NVIDIA X driver uses for
+// its primary surface. It is ALLOC_SIZE with the size computed from height and
+// pitch, so it is handled the same way. See
+// src/nvidia/interface/deprecated/rmapi_deprecated_vidheapctrl.c:_nvos32FunctionAllocTiledPitchHeight().
+func rmVidHeapControlAllocTiledPitchHeight(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {
+	tiledParams := (*nvgpu.NVOS32AllocTiledPitchHeight)(unsafe.Pointer(&ioctlParams.Data))
+	flags, attr, attr2 := tiledParams.Flags, tiledParams.Attr, tiledParams.Attr2
+	return rmVidHeapControlAllocInvoke(fi, ioctlParams, &tiledParams.Address, func(client *rootClient) {
+		vidHeapAllocAddObject(fi, client, ioctlParams, tiledParams.HMemory, flags, attr, attr2)
+	})
 }
 
 func rmVidHeapControlAllocOSDescriptor(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS32_PARAMETERS) (uintptr, error) {
