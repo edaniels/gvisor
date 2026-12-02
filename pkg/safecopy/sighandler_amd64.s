@@ -110,6 +110,15 @@ not_casuint32:
 	JMP handle_fault
 
 not_loaduint32:
+	CMPQ CX, ·storeUint32Begin(SB)
+	JB not_storeuint32
+	CMPQ CX, ·storeUint32End(SB)
+	JAE not_storeuint32
+
+	LEAQ handleStoreUint32Fault(SB), CX
+	JMP handle_fault
+
+not_storeuint32:
 	CMPQ CX, ·checkXstateBegin(SB)
 	JB not_checkXstate
 	CMPQ CX, ·checkXstateEnd(SB)

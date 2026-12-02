@@ -93,6 +93,15 @@ func compareAndSwapUint32(ptr unsafe.Pointer, old, new uint32) (prev uint32, sig
 //go:noescape
 func loadUint32(ptr unsafe.Pointer) (val uint32, sig int32)
 
+// storeUint32 stores val into *ptr with a single 32-bit store, ordered after
+// earlier stores and before later ones on memory of every type, and returns 0.
+// If a SIGSEGV or SIGBUS signal is received during the store, sig is the
+// number of the signal that was received. ptr must be aligned to a 4-byte
+// boundary.
+//
+//go:noescape
+func storeUint32(ptr unsafe.Pointer, val uint32) (sig int32)
+
 // Return the start address of the functions above.
 //
 // In Go 1.17+, Go references to assembly functions resolve to an ABIInternal
@@ -104,6 +113,7 @@ func addrOfSwapUint32() uintptr
 func addrOfSwapUint64() uintptr
 func addrOfCompareAndSwapUint32() uintptr
 func addrOfLoadUint32() uintptr
+func addrOfStoreUint32() uintptr
 
 // CopyIn copies len(dst) bytes from src to dst. It returns the number of bytes
 // copied and an error if SIGSEGV or SIGBUS is received while reading from src.
@@ -321,6 +331,21 @@ func LoadUint32(ptr unsafe.Pointer) (uint32, error) {
 	}
 	val, sig := loadUint32(ptr)
 	return val, errorFromFaultSignal(uintptr(ptr), sig)
+}
+
+// StoreUint32 stores val into *ptr with a single 32-bit store, which takes no
+// bus lock. The store is ordered after every earlier store of the calling
+// thread and before every later one, on memory of every type, including
+// uncached and write-combining device memory, as Linux's wmb() orders them.
+// It returns a SegvError or BusError if SIGSEGV or SIGBUS is received while
+// storing to ptr, and an AlignmentError if ptr is not aligned to a 4-byte
+// boundary.
+func StoreUint32(ptr unsafe.Pointer, val uint32) error {
+	if addr := uintptr(ptr); addr&3 != 0 {
+		return AlignmentError{addr, 4}
+	}
+	sig := storeUint32(ptr, val)
+	return errorFromFaultSignal(uintptr(ptr), sig)
 }
 
 func errorFromFaultSignal(addr uintptr, sig int32) error {

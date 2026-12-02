@@ -158,3 +158,40 @@ TEXT ·addrOfLoadUint32(SB), NOSPLIT|NOFRAME, $0-8
   MOVQ $·loadUint32(SB), AX
   MOVQ AX, ret+0(FP)
   RET
+
+// handleStoreUint32Fault returns the value stored in DI. Control is
+// transferred to it when storeUint32 below receives SIGSEGV or SIGBUS, with
+// the signal number stored in DI.
+//
+// It must have the same frame configuration as storeUint32 so that it can undo
+// any potential call frame set up by the assembler.
+TEXT handleStoreUint32Fault(SB), NOSPLIT|NOFRAME, $0-20
+  MOVL DI, sig+16(FP)
+  RET
+
+// storeUint32 stores val into *ptr with a single MOVL between two SFENCEs, as
+// Linux's wmb() fences, and returns 0. The fences order the store after
+// earlier stores and before later ones on write-combining memory too. Unlike
+// XCHG, MOVL takes no bus lock on uncached or write-combining memory. If a
+// SIGSEGV or SIGBUS signal is received during the store, sig is the number of
+// the signal that was received. ptr must be aligned to a 4-byte boundary.
+//
+//func storeUint32(ptr unsafe.Pointer, val uint32) (sig int32)
+TEXT ·storeUint32(SB), NOSPLIT|NOFRAME, $0-20
+  // Store 0 as the returned signal number, which the caller sees if the
+  // store completes. If a signal is received, handleStoreUint32Fault stores
+  // the signal number here instead.
+  MOVL $0, sig+16(FP)
+
+  MOVQ ptr+0(FP), DI
+  MOVL val+8(FP), AX
+  SFENCE
+  MOVL AX, 0(DI)
+  SFENCE
+  RET
+
+// func addrOfStoreUint32() uintptr
+TEXT ·addrOfStoreUint32(SB), NOSPLIT|NOFRAME, $0-8
+  MOVQ $·storeUint32(SB), AX
+  MOVQ AX, ret+0(FP)
+  RET

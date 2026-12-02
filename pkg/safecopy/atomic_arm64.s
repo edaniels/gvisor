@@ -150,3 +150,41 @@ TEXT ·addrOfLoadUint32(SB), $0-8
 	MOVD	$·loadUint32(SB), R0
 	MOVD	R0, ret+0(FP)
 	RET
+
+// handleStoreUint32Fault returns the value stored in R1. Control is
+// transferred to it when storeUint32 below receives SIGSEGV or SIGBUS, with
+// the signal number stored in R1.
+//
+// It must have the same frame configuration as storeUint32 so that it can undo
+// any potential call frame set up by the assembler.
+TEXT handleStoreUint32Fault(SB), NOSPLIT, $0-20
+	MOVW R1, sig+16(FP)
+	RET
+
+// storeUint32 stores val into *ptr with a single 32-bit STR between two
+// DSB STs, as Linux's wmb() fences, and returns 0. The barriers order the
+// store after earlier stores and before later ones on device and
+// non-cacheable memory too. Unlike an exclusive store, STR completes on
+// memory of every type. If a SIGSEGV or SIGBUS signal is received during the
+// store, sig is the number of the signal that was received. ptr must be
+// aligned to a 4-byte boundary.
+//
+//func storeUint32(ptr unsafe.Pointer, val uint32) (sig int32)
+TEXT ·storeUint32(SB), NOSPLIT, $0-20
+	// Store 0 as the returned signal number, which the caller sees if the
+	// store completes. If a signal is received, handleStoreUint32Fault stores
+	// the signal number here instead.
+	MOVW $0, sig+16(FP)
+
+	MOVD ptr+0(FP), R0
+	MOVW val+8(FP), R1
+	DSB $14 // dsb(st)
+	MOVW R1, (R0)
+	DSB $14 // dsb(st)
+	RET
+
+// func addrOfStoreUint32() uintptr
+TEXT ·addrOfStoreUint32(SB), $0-8
+	MOVD	$·storeUint32(SB), R0
+	MOVD	R0, ret+0(FP)
+	RET
