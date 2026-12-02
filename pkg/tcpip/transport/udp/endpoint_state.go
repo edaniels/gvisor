@@ -41,16 +41,16 @@ func (e *endpoint) beforeSave() {
 // +checklocksexclude:e.mu
 func (e *endpoint) Restore(s *stack.Stack) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	if err := e.net.Resume(s); err != nil {
 		log.Warningf("Closing the UDP endpoint as it cannot be restored, err: %v", err)
 		e.closeTransportLocked()
+		e.mu.Unlock()
 		return
 	}
 
 	e.thaw()
 	e.ops.InitHandler(e, e.stack, tcpip.GetStackSendBufferLimits, tcpip.GetStackReceiveBufferLimits)
+	e.mu.Unlock()
 }
 
 // Resume implements stack.ResumableEndpoint.Resume.

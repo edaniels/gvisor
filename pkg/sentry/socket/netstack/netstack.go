@@ -38,6 +38,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/abi/linux/errno"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/eventchannel"
@@ -465,6 +466,15 @@ type sock struct {
 	//
 	// +checklocks:readMu
 	sockOptInq bool
+
+	// udpGSOSize corresponds to UDP_SEGMENT. It is the payload size of each
+	// datagram a write is split into when the write carries no UDP_SEGMENT
+	// control message, and zero sends each write as one datagram.
+	udpGSOSize atomicbitops.Uint32
+
+	// udpNoCheck6Tx corresponds to UDP_NO_CHECK6_TX. It is independent of
+	// SO_NO_CHECK and affects only IPv6 writes.
+	udpNoCheck6Tx atomicbitops.Bool
 }
 
 var _ = socket.Socket(&sock{})
@@ -592,7 +602,13 @@ func (s *sock) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Write
 		n, err = s.Endpoint.Write(&s.readWriter, tcpip.WriteOptions{})
 		s.mu.Unlock()
 	default:
-		n, err = s.Endpoint.Write(src.Reader(ctx), tcpip.WriteOptions{})
+		writeOpts := tcpip.WriteOptions{
+			ControlMessages: tcpip.SendableControlMessages{
+				GSOSize:    uint16(s.udpGSOSize.Load()),
+				NoCheck6Tx: s.udpNoCheck6Tx.Load(),
+			},
+		}
+		n, err = s.Endpoint.Write(src.Reader(ctx), writeOpts)
 	}
 	if _, ok := err.(*tcpip.ErrWouldBlock); ok {
 		return 0, linuxerr.ErrWouldBlock
@@ -708,7 +724,21 @@ func (s *sock) GetSockOpt(t *kernel.Task, level, name int, outPtr hostarch.Addr,
 
 	case linux.SOL_PACKET:
 		return s.getSockOptPacket(t, s.Endpoint, name, outPtr, outLen)
-	case linux.SOL_UDP, linux.SOL_RAW:
+
+	case linux.SOL_UDP, linux.SOL_UDPLITE:
+		if name == linux.UDP_SEGMENT && s.isUDP() {
+			// Copy out at most outLen bytes of the value.
+			return truncateInt32Result(primitive.Int32(s.udpGSOSize.Load()), outLen)
+		}
+		if name == linux.UDP_NO_CHECK6_TX && s.isUDP() {
+			val := primitive.Int32(0)
+			if s.udpNoCheck6Tx.Load() {
+				val = 1
+			}
+			return truncateInt32Result(val, outLen)
+		}
+
+	case linux.SOL_RAW:
 		// Not supported.
 	}
 
@@ -767,11 +797,41 @@ func (s *sock) SetSockOpt(t *kernel.Task, level int, name int, optVal []byte) *s
 	case linux.SOL_PACKET:
 		return s.setSockOptPacket(t, s.Endpoint, name, optVal)
 
-	case linux.SOL_UDP, linux.SOL_RAW:
+	case linux.SOL_UDP, linux.SOL_UDPLITE:
+		// Only UDP sockets have SOL_UDP and SOL_UDPLITE options.
+		if !s.isUDP() {
+			return syserr.ErrProtocolNotAvailable
+		}
+		if name == linux.UDP_SEGMENT {
+			if len(optVal) < sizeOfInt32 {
+				return syserr.ErrInvalidArgument
+			}
+			v := int32(hostarch.ByteOrder.Uint32(optVal))
+			if v < 0 || v > math.MaxUint16 {
+				return syserr.ErrInvalidArgument
+			}
+			s.udpGSOSize.Store(uint32(v))
+			return nil
+		}
+		if name == linux.UDP_NO_CHECK6_TX {
+			if len(optVal) < sizeOfInt32 {
+				return syserr.ErrInvalidArgument
+			}
+			s.udpNoCheck6Tx.Store(hostarch.ByteOrder.Uint32(optVal) != 0)
+			return nil
+		}
+
+	case linux.SOL_RAW:
 		// Not supported.
 	}
 
 	return nil
+}
+
+// isUDP reports whether the socket is an IPv4 or IPv6 UDP socket.
+func (s *sock) isUDP() bool {
+	return (s.family == linux.AF_INET || s.family == linux.AF_INET6) &&
+		s.skType == linux.SOCK_DGRAM && s.protocol == linux.IPPROTO_UDP
 }
 
 // minSockAddrLen returns the minimum length in bytes of a socket address for
@@ -1482,6 +1542,29 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 		v := primitive.Int32(boolToInt32(ep.SocketOptions().GetV6Only()))
 		return &v, nil
 
+	case linux.IPV6_MTU_DISCOVER:
+		v, err := ep.GetSockOptInt(tcpip.IPv6MTUDiscoverOption)
+		if err != nil {
+			return nil, syserr.TranslateNetstackError(err)
+		}
+		switch tcpip.PMTUDStrategy(v) {
+		case tcpip.PMTUDiscoveryWant:
+			v = linux.IP_PMTUDISC_WANT
+		case tcpip.PMTUDiscoveryDont:
+			v = linux.IP_PMTUDISC_DONT
+		case tcpip.PMTUDiscoveryDo:
+			v = linux.IP_PMTUDISC_DO
+		case tcpip.PMTUDiscoveryProbe:
+			v = linux.IP_PMTUDISC_PROBE
+		case tcpip.PMTUDiscoveryInterface:
+			v = linux.IP_PMTUDISC_INTERFACE
+		case tcpip.PMTUDiscoveryOmit:
+			v = linux.IP_PMTUDISC_OMIT
+		default:
+			panic(fmt.Errorf("unknown PMTUD option: %d", v))
+		}
+		return truncateInt32Result(primitive.Int32(v), outLen)
+
 	case linux.IPV6_UNICAST_HOPS:
 		if outLen < sizeOfInt32 {
 			return nil, syserr.ErrInvalidArgument
@@ -1915,6 +1998,10 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 			v = linux.IP_PMTUDISC_DO
 		case tcpip.PMTUDiscoveryProbe:
 			v = linux.IP_PMTUDISC_PROBE
+		case tcpip.PMTUDiscoveryInterface:
+			v = linux.IP_PMTUDISC_INTERFACE
+		case tcpip.PMTUDiscoveryOmit:
+			v = linux.IP_PMTUDISC_OMIT
 		default:
 			panic(fmt.Errorf("unknown PMTUD option: %d", v))
 		}
@@ -2629,6 +2716,34 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 	case linux.IP6T_SO_SET_ADD_COUNTERS:
 		log.Infof("IP6T_SO_SET_ADD_COUNTERS is not supported")
 		return nil
+	case linux.IPV6_MTU_DISCOVER:
+		if len(optVal) == 0 {
+			return syserr.ErrInvalidArgument
+		}
+		if len(optVal) < sizeOfInt32 {
+			return syserr.ErrInvalidArgument
+		}
+		v, err := parseIntOrChar(optVal)
+		if err != nil {
+			return err
+		}
+		switch v {
+		case linux.IP_PMTUDISC_DONT:
+			v = int32(tcpip.PMTUDiscoveryDont)
+		case linux.IP_PMTUDISC_WANT:
+			v = int32(tcpip.PMTUDiscoveryWant)
+		case linux.IP_PMTUDISC_DO:
+			v = int32(tcpip.PMTUDiscoveryDo)
+		case linux.IP_PMTUDISC_PROBE:
+			v = int32(tcpip.PMTUDiscoveryProbe)
+		case linux.IP_PMTUDISC_INTERFACE:
+			v = int32(tcpip.PMTUDiscoveryInterface)
+		case linux.IP_PMTUDISC_OMIT:
+			v = int32(tcpip.PMTUDiscoveryOmit)
+		default:
+			return syserr.ErrInvalidArgument
+		}
+		return syserr.TranslateNetstackError(ep.SetSockOptInt(tcpip.IPv6MTUDiscoverOption, int(v)))
 	case linux.IPV6_MULTICAST_LOOP,
 		linux.IPV6_MULTICAST_HOPS,
 		linux.IPV6_MTU,
@@ -2638,7 +2753,6 @@ func (s *sock) setSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, optVa
 		linux.IPV6_AUTOFLOWLABEL,
 		linux.IPV6_DONTFRAG,
 		linux.IPV6_ROUTER_ALERT_ISOLATE,
-		linux.IPV6_MTU_DISCOVER,
 		linux.IPV6_FLOWINFO_SEND,
 		linux.IPV6_ADDR_PREFERENCES,
 		linux.IPV6_UNICAST_IF,
@@ -2940,8 +3054,10 @@ func (s *sock) setSockOptIP(t *kernel.Task, ep commonEndpoint, name int, optVal 
 			v = int32(tcpip.PMTUDiscoveryDo)
 		case linux.IP_PMTUDISC_PROBE:
 			v = int32(tcpip.PMTUDiscoveryProbe)
-		case linux.IP_PMTUDISC_INTERFACE, linux.IP_PMTUDISC_OMIT:
-			return nil // Noop.
+		case linux.IP_PMTUDISC_INTERFACE:
+			v = int32(tcpip.PMTUDiscoveryInterface)
+		case linux.IP_PMTUDISC_OMIT:
+			v = int32(tcpip.PMTUDiscoveryOmit)
 		default:
 			return syserr.ErrNotSupported
 		}
@@ -3246,11 +3362,17 @@ func (s *sock) netstackToLinuxControlMessages(cm tcpip.ReceivableControlMessages
 }
 
 func (s *sock) linuxToNetstackControlMessages(cm socket.ControlMessages) tcpip.SendableControlMessages {
+	gsoSize := uint16(s.udpGSOSize.Load())
+	if cm.IP.HasGSOSize {
+		gsoSize = cm.IP.GSOSize
+	}
 	return tcpip.SendableControlMessages{
 		HasTTL:      cm.IP.HasTTL,
 		TTL:         uint8(cm.IP.TTL),
 		HasHopLimit: cm.IP.HasHopLimit,
 		HopLimit:    uint8(cm.IP.HopLimit),
+		GSOSize:     gsoSize,
+		NoCheck6Tx:  s.udpNoCheck6Tx.Load(),
 	}
 }
 

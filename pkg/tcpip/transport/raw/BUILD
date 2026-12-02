@@ -45,6 +45,21 @@ go_library(
 )
 
 go_test(
+    name = "raw_test",
+    size = "small",
+    srcs = ["receive_memory_test.go"],
+    embed = [":raw"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/network/ipv4",
+        "//pkg/tcpip/stack",
+        "//pkg/waiter",
+    ],
+)
+
+go_test(
     name = "raw_x_test",
     size = "small",
     srcs = ["raw_test.go"],

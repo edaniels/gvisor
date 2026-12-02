@@ -55,10 +55,14 @@ type Route struct {
 	// +checklocks:mu
 	neighborEntry *neighborEntry
 
-	// mtu is the maximum transmission unit to use for this route.
-	// If mtu is 0, this field is ignored and the MTU of the outgoing NIC
-	// is used for egress packets.
+	// mtu is the payload MTU to use for this route.
 	mtu uint32
+	// mtuSet indicates that mtu was explicitly configured, including zero.
+	mtuSet bool
+	// mtuLocked prevents path MTU discovery from changing this route's MTU.
+	mtuLocked bool
+	// generation is the route-table generation when this route was constructed.
+	generation uint64
 }
 
 // +stateify savable
@@ -99,6 +103,12 @@ func (r *Route) NextHop() tcpip.Address {
 // NetProto returns the route's network-layer protocol number.
 func (r *Route) NetProto() tcpip.NetworkProtocolNumber {
 	return r.routeInfo.NetProto
+}
+
+// RouteGeneration returns the route-table generation when this route was
+// constructed.
+func (r *Route) RouteGeneration() uint64 {
+	return r.generation
 }
 
 // Loop returns the route's required packet looping.
@@ -145,7 +155,7 @@ func (r *Route) fieldsLocked() RouteInfo {
 // ownership of the provided local address.
 //
 // Returns an empty route if validation fails.
-func constructAndValidateRoute(netProto tcpip.NetworkProtocolNumber, addressEndpoint AssignableAddressEndpoint, localAddressNIC, outgoingNIC *nic, gateway, localAddr, remoteAddr tcpip.Address, handleLocal, multicastLoop bool, mtu uint32) *Route {
+func constructAndValidateRoute(netProto tcpip.NetworkProtocolNumber, addressEndpoint AssignableAddressEndpoint, localAddressNIC, outgoingNIC *nic, gateway, localAddr, remoteAddr tcpip.Address, handleLocal, multicastLoop bool, mtu uint32, mtuLocked bool) *Route {
 	if localAddr.BitLen() == 0 {
 		localAddr = addressEndpoint.AddressWithPrefix().Address
 	}
@@ -171,6 +181,7 @@ func constructAndValidateRoute(netProto tcpip.NetworkProtocolNumber, addressEndp
 		handleLocal,
 		multicastLoop,
 		mtu,
+		mtuLocked,
 	)
 
 	return r
@@ -178,7 +189,7 @@ func constructAndValidateRoute(netProto tcpip.NetworkProtocolNumber, addressEndp
 
 // makeRoute initializes a new route. It takes ownership of the provided
 // AssignableAddressEndpoint.
-func makeRoute(netProto tcpip.NetworkProtocolNumber, gateway, localAddr, remoteAddr tcpip.Address, outgoingNIC, localAddressNIC *nic, localAddressEndpoint AssignableAddressEndpoint, handleLocal, multicastLoop bool, mtu uint32) *Route {
+func makeRoute(netProto tcpip.NetworkProtocolNumber, gateway, localAddr, remoteAddr tcpip.Address, outgoingNIC, localAddressNIC *nic, localAddressEndpoint AssignableAddressEndpoint, handleLocal, multicastLoop bool, mtu uint32, mtuLocked bool) *Route {
 	if localAddressNIC.stack != outgoingNIC.stack {
 		panic("cannot create a route with NICs from different stacks")
 	}
@@ -204,7 +215,7 @@ func makeRoute(netProto tcpip.NetworkProtocolNumber, gateway, localAddr, remoteA
 		}
 	}
 
-	r := makeRouteInner(netProto, localAddr, remoteAddr, outgoingNIC, localAddressNIC, localAddressEndpoint, loop, mtu)
+	r := makeRouteInner(netProto, localAddr, remoteAddr, outgoingNIC, localAddressNIC, localAddressEndpoint, loop, mtu, mtuLocked)
 	if r.Loop()&PacketOut == 0 {
 		// Packet will not leave the stack, no need for a gateway or a remote link
 		// address.
@@ -244,8 +255,9 @@ func makeRoute(netProto tcpip.NetworkProtocolNumber, gateway, localAddr, remoteA
 	return r
 }
 
-func makeRouteInner(netProto tcpip.NetworkProtocolNumber, localAddr, remoteAddr tcpip.Address, outgoingNIC, localAddressNIC *nic, localAddressEndpoint AssignableAddressEndpoint, loop PacketLooping, mtu uint32) *Route {
-	if mtu != 0 {
+func makeRouteInner(netProto tcpip.NetworkProtocolNumber, localAddr, remoteAddr tcpip.Address, outgoingNIC, localAddressNIC *nic, localAddressEndpoint AssignableAddressEndpoint, loop PacketLooping, mtu uint32, mtuLocked bool) *Route {
+	mtuSet := mtu != 0
+	if mtuSet {
 		adjusted := mtu - outgoingNIC.getNetworkEndpoint(netProto).EndpointHeaderSize()
 		if adjusted > mtu {
 			mtu = 0
@@ -264,6 +276,9 @@ func makeRouteInner(netProto tcpip.NetworkProtocolNumber, localAddr, remoteAddr 
 		localAddressNIC: localAddressNIC,
 		outgoingNIC:     outgoingNIC,
 		mtu:             mtu,
+		mtuSet:          mtuSet,
+		mtuLocked:       mtuLocked,
+		generation:      outgoingNIC.stack.routeGeneration.Load(),
 	}
 
 	r.mu.Lock()
@@ -285,7 +300,7 @@ func makeLocalRoute(netProto tcpip.NetworkProtocolNumber, localAddr, remoteAddr 
 	if outgoingNIC.IsLoopback() {
 		loop = PacketOut
 	}
-	return makeRouteInner(netProto, localAddr, remoteAddr, outgoingNIC, localAddressNIC, localAddressEndpoint, loop, 0 /* mtu */)
+	return makeRouteInner(netProto, localAddr, remoteAddr, outgoingNIC, localAddressNIC, localAddressEndpoint, loop, 0 /* mtu */, false /* mtuLocked */)
 }
 
 // RemoteLinkAddress returns the link-layer (MAC) address of the next hop in
@@ -525,13 +540,29 @@ func (r *Route) DefaultTTL() uint8 {
 	return r.outgoingNIC.getNetworkEndpoint(r.NetProto()).DefaultTTL()
 }
 
-// MTU returns the MTU of the route if present, otherwise the MTU of the underlying network endpoint.
+// MTU returns the configured payload MTU, or the underlying network endpoint
+// MTU when no route MTU is configured. A locked IPv4 gateway route without an
+// explicit MTU is capped at the minimum processable datagram size.
 func (r *Route) MTU() uint32 {
-	if r.mtu > 0 {
-		// r.mtu is already adjusted to account for IP headers. See makeRouteInner.
+	if r.mtuSet {
 		return r.mtu
 	}
-	return r.outgoingNIC.getNetworkEndpoint(r.NetProto()).MTU()
+	mtu := r.outgoingNIC.getNetworkEndpoint(r.NetProto()).MTU()
+	if r.NetProto() == header.IPv4ProtocolNumber && r.mtuLocked && r.NextHop().BitLen() != 0 {
+		mtu = min(mtu, header.IPv4MinimumProcessableDatagramSize-header.IPv4MinimumSize)
+	}
+	return mtu
+}
+
+// HasConfiguredMTU reports whether the route has an explicitly configured MTU.
+func (r *Route) HasConfiguredMTU() bool {
+	return r.mtuSet
+}
+
+// HasLockedMTU reports whether the route's MTU is locked against path MTU
+// discovery.
+func (r *Route) HasLockedMTU() bool {
+	return r.mtuLocked
 }
 
 // Release decrements the reference counter of the resources associated with the

@@ -359,6 +359,135 @@ func TestBindNICID(t *testing.T) {
 	}
 }
 
+func TestWriteContextKeepsExperimentOptionValue(t *testing.T) {
+	const nicID = 1
+	data := []byte{1, 2, 4, 5}
+
+	tests := []struct {
+		name       string
+		netProto   tcpip.NetworkProtocolNumber
+		remoteAddr tcpip.Address
+		// acquiredValue is the experiment option value when the write context
+		// is acquired, and laterValue the value set before the packet is built
+		// and sent.
+		acquiredValue uint16
+		laterValue    uint16
+	}{
+		{
+			name:          "IPv4 value set after acquire",
+			netProto:      ipv4.ProtocolNumber,
+			remoteAddr:    ipv4RemoteAddr,
+			acquiredValue: 0,
+			laterValue:    99,
+		},
+		{
+			name:          "IPv4 value cleared after acquire",
+			netProto:      ipv4.ProtocolNumber,
+			remoteAddr:    ipv4RemoteAddr,
+			acquiredValue: 99,
+			laterValue:    0,
+		},
+		{
+			name:          "IPv6 value set after acquire",
+			netProto:      ipv6.ProtocolNumber,
+			remoteAddr:    ipv6RemoteAddr,
+			acquiredValue: 0,
+			laterValue:    99,
+		},
+		{
+			name:          "IPv6 value cleared after acquire",
+			netProto:      ipv6.ProtocolNumber,
+			remoteAddr:    ipv6RemoteAddr,
+			acquiredValue: 99,
+			laterValue:    0,
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+				Clock:              &faketime.NullClock{},
+			})
+			defer s.Destroy()
+			e := channel.New(1, header.IPv6MinimumMTU, "")
+			if err := s.CreateNICWithOptions(nicID, e, stack.NICOptions{EnableExperimentIPOption: true}); err != nil {
+				t.Fatalf("s.CreateNICWithOptions(%d, _, _): %s", nicID, err)
+			}
+			for _, addr := range []tcpip.ProtocolAddress{
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: ipv4NICAddr.WithPrefix()},
+				{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: ipv6NICAddr.WithPrefix()},
+			} {
+				if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("s.AddProtocolAddress(%d, %+v, {}): %s", nicID, addr, err)
+				}
+			}
+			s.SetRouteTable([]tcpip.Route{
+				{Destination: ipv4RemoteAddr.WithPrefix().Subnet(), NIC: nicID},
+				{Destination: ipv6RemoteAddr.WithPrefix().Subnet(), NIC: nicID},
+			})
+
+			var ops tcpip.SocketOptions
+			ops.SetSendBufferSize(header.IPv6MinimumMTU, false /* notify */)
+			var ep network.Endpoint
+			var wq waiter.Queue
+			ep.Init(s, test.netProto, udp.ProtocolNumber, &ops, &wq)
+			defer ep.Close()
+			connectAddr := tcpip.FullAddress{Addr: test.remoteAddr}
+			if err := ep.Connect(connectAddr); err != nil {
+				t.Fatalf("ep.Connect(%#v): %s", connectAddr, err)
+			}
+
+			ops.SetExperimentOptionValue(test.acquiredValue)
+			ctx, err := ep.AcquireContextForWrite(tcpip.WriteOptions{})
+			if err != nil {
+				t.Fatalf("ep.AcquireContextForWrite({}): %s", err)
+			}
+			defer ctx.Release()
+			ops.SetExperimentOptionValue(test.laterValue)
+
+			payload := buffer.MakeWithData(data)
+			pkt := ctx.TryNewPacketBuffer(int(ctx.PacketInfo().MaxHeaderLength), payload)
+			if pkt == nil {
+				payload.Release()
+				t.Fatal("ctx.TryNewPacketBuffer(_, _) = nil, want a packet")
+			}
+			defer pkt.DecRef()
+			if err := ctx.WritePacket(pkt, false /* headerIncluded */); err != nil {
+				t.Fatalf("ctx.WritePacket(_, false): %s", err)
+			}
+			sent := e.Read()
+			if sent == nil {
+				t.Fatal("expected packet to be read from link endpoint")
+			}
+			defer sent.DecRef()
+			v := stack.PayloadSince(sent.NetworkHeader())
+			defer v.Release()
+
+			switch test.netProto {
+			case ipv4.ProtocolNumber:
+				var wantOptions header.IPv4Options
+				if test.acquiredValue != 0 {
+					wantOptions = header.IPv4Options{
+						byte(header.IPv4OptionExperimentType),
+						byte(header.IPv4OptionExperimentLength),
+						byte(test.acquiredValue >> 8),
+						byte(test.acquiredValue),
+					}
+				}
+				checker.IPv4(t, v, checker.IPv4Options(wantOptions), checker.IPPayload(data))
+			case ipv6.ProtocolNumber:
+				var wantExtHdrs []checker.IPv6ExtHdrChecker
+				if test.acquiredValue != 0 {
+					wantExtHdrs = append(wantExtHdrs, checker.IPv6ExperimentHeader(test.acquiredValue))
+				}
+				checker.IPv6WithExtHdr(t, v, checker.IPv6ExtHdr(wantExtHdrs...), checker.IPPayload(data))
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
@@ -83,6 +84,155 @@ func (f *packetsPendingLinkResolution) afterLoad(context.Context) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.mu.packets = make(map[<-chan struct{}][]pendingPacket)
+}
+
+// validateUDPWriteResultsForSave returns an error when an incomplete pending
+// write lacks the originating endpoint identity needed after restore.
+func validateUDPWriteResultsForSave(pending []pendingPacket) error {
+	for _, p := range pending {
+		result := p.pkt.GSOOptions.WriteResult
+		if result == nil {
+			continue
+		}
+		result.completionMu.Lock()
+		result.completionMu.Unlock()
+		if result.EndpointStats == nil {
+			return fmt.Errorf("pending UDP write result has no originating endpoint stats")
+		}
+	}
+	return nil
+}
+
+type udpWriteOwnerLookup map[*tcpip.TransportEndpointStats]struct{}
+
+// validateUDPWriteResultOwnersForSave returns an error when an incomplete
+// pending write no longer has a live originating endpoint.
+func (s *Stack) validateUDPWriteResultOwnersForSave(pending []pendingPacket) error {
+	var owners udpWriteOwnerLookup
+	return validateUDPWriteResultOwnersForSaveUsing(s, pending, (*Stack).registeredEndpointsLocked, &owners)
+}
+
+func validateUDPWriteResultOwnersForSaveUsing(s *Stack, pending []pendingPacket, registeredEndpointsLocked func(*Stack) []TransportEndpoint, owners *udpWriteOwnerLookup) error {
+	if err := validateUDPWriteResultsForSave(pending); err != nil {
+		return err
+	}
+	hasWriteResults := false
+	for _, p := range pending {
+		if p.pkt.GSOOptions.WriteResult != nil {
+			hasWriteResults = true
+			break
+		}
+	}
+	if !hasWriteResults {
+		return nil
+	}
+	if *owners == nil {
+		lookup := make(udpWriteOwnerLookup)
+		for _, endpoint := range registeredEndpointsLocked(s) {
+			statsEndpoint, ok := endpoint.(interface{ Stats() tcpip.EndpointStats })
+			if !ok {
+				continue
+			}
+			if stats, ok := statsEndpoint.Stats().(*tcpip.TransportEndpointStats); ok {
+				lookup[stats] = struct{}{}
+			}
+		}
+		*owners = lookup
+	}
+	for _, p := range pending {
+		result := p.pkt.GSOOptions.WriteResult
+		if result == nil {
+			continue
+		}
+		if _, ok := (*owners)[result.EndpointStats]; !ok {
+			return fmt.Errorf("pending UDP write result has no live originating endpoint")
+		}
+	}
+	return nil
+}
+
+type restoredUDPWriteCharge struct {
+	release   func()
+	remaining atomicbitops.Int64
+}
+
+func (c *restoredUDPWriteCharge) attach(pkt *PacketBuffer) {
+	pkt.onRelease = func() {
+		if c.remaining.Add(-1) == 0 {
+			c.release()
+		}
+	}
+}
+
+type udpWriteRestoreState struct {
+	charges map[*UDPWriteResult]*restoredUDPWriteCharge
+}
+
+func newUDPWriteRestoreState(pendingQueues [][]pendingPacket, endpoints []RestoredEndpoint) *udpWriteRestoreState {
+	state := &udpWriteRestoreState{charges: make(map[*UDPWriteResult]*restoredUDPWriteCharge)}
+	var owners map[*tcpip.TransportEndpointStats]PendingUDPWriteEndpoint
+	for _, pending := range pendingQueues {
+		for _, p := range pending {
+			result := p.pkt.GSOOptions.WriteResult
+			if result == nil || result.EndpointStats == nil || p.pkt.onRelease != nil {
+				continue
+			}
+			if charge, ok := state.charges[result]; ok {
+				charge.remaining.Add(1)
+				continue
+			}
+			if owners == nil {
+				owners = make(map[*tcpip.TransportEndpointStats]PendingUDPWriteEndpoint)
+				for _, endpoint := range endpoints {
+					statsEndpoint, ok := endpoint.(interface{ Stats() tcpip.EndpointStats })
+					if !ok {
+						continue
+					}
+					stats, ok := statsEndpoint.Stats().(*tcpip.TransportEndpointStats)
+					if !ok {
+						continue
+					}
+					owner, ok := endpoint.(PendingUDPWriteEndpoint)
+					if ok {
+						owners[stats] = owner
+					}
+				}
+			}
+			owner := owners[result.EndpointStats]
+			if owner == nil {
+				panic("pending UDP write result has no originating endpoint")
+			}
+			charge := result.SendBufferCharge
+			if charge == 0 {
+				charge = int64(p.pkt.ReservedHeaderBytes()) + int64(p.pkt.Data().Size())
+			}
+			restoredCharge := &restoredUDPWriteCharge{release: owner.RestorePendingUDPWrite(charge)}
+			restoredCharge.remaining.Store(1)
+			state.charges[result] = restoredCharge
+		}
+	}
+	return state
+}
+
+// restoreUDPWriteResults reconstructs deferred UDP accounting and send-buffer
+// ownership for pending packets before link resolution restarts.
+func (s *Stack) restoreUDPWriteResults(pending []pendingPacket, state *udpWriteRestoreState) {
+	for _, p := range pending {
+		result := p.pkt.GSOOptions.WriteResult
+		if result == nil || result.EndpointStats == nil {
+			continue
+		}
+		if !result.Completed.Load() && result.onFirstSegmentWritten == nil {
+			endpointStats := result.EndpointStats
+			result.onFirstSegmentWritten = func() {
+				s.stats.UDP.PacketsSent.Increment()
+				endpointStats.PacketsSent.Increment()
+			}
+		}
+		if p.pkt.onRelease == nil {
+			state.charges[result].attach(p.pkt)
+		}
+	}
 }
 
 // cancel drains all pending packet queues and release all packet
@@ -158,10 +308,14 @@ func (f *packetsPendingLinkResolution) enqueue(r *Route, pkt *PacketBuffer) tcpi
 
 	defer f.mu.Unlock()
 
+	pendingPkt := pkt.Clone()
+	if IsUDPGSO(pkt) {
+		pendingPkt.RetainUntilRelease(pkt)
+	}
 	packets, ok := f.mu.packets[ch]
 	packets = append(packets, pendingPacket{
 		routeInfo: routeInfo,
-		pkt:       pkt.Clone(),
+		pkt:       pendingPkt,
 	})
 
 	if len(packets) > maxPendingPacketsPerResolution {

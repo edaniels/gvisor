@@ -100,6 +100,11 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 				ReserveHeaderBytes: int(port.nic.MaxHeaderLength()),
 				Payload:            pkt.ToBuffer(),
 			})
+			newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+			newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+			if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+				newPkt.GSOOptions = pkt.GSOOptions
+			}
 			port.nic.writeRawPacket(newPkt)
 			newPkt.DecRef()
 		}
@@ -109,6 +114,11 @@ func (p *bridgePort) DeliverNetworkPacket(protocol tcpip.NetworkProtocolNumber, 
 			ReserveHeaderBytes: int(destPort.nic.MaxHeaderLength()),
 			Payload:            pkt.ToBuffer(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+			newPkt.GSOOptions = pkt.GSOOptions
+		}
 		destPort.nic.writeRawPacket(newPkt)
 		newPkt.DecRef()
 	}
@@ -192,6 +202,11 @@ func (b *BridgeEndpoint) WritePackets(pkts PacketBufferList) (int, tcpip.Error) 
 				Payload:            pkt.ToBuffer(),
 				ReserveHeaderBytes: int(p.nic.MaxHeaderLength()),
 			})
+			newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+			newPkt.TransportProtocolNumber = pkt.TransportProtocolNumber
+			if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+				newPkt.GSOOptions = pkt.GSOOptions
+			}
 			newPkt.EgressRoute = pkt.EgressRoute
 			newPkt.NetworkProtocolNumber = pkt.NetworkProtocolNumber
 			p.nic.writePacket(newPkt)

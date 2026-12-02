@@ -261,6 +261,12 @@ type Route struct {
 
 	// GatewayAddr is the route gateway address (RTA_GATEWAY).
 	GatewayAddr []byte
+
+	// MTU is the configured route MTU in bytes, including IP headers.
+	MTU uint32
+
+	// MTULocked prevents path MTU discovery from changing the route's MTU.
+	MTULocked bool
 }
 
 // Below SNMP metrics are from Linux/usr/include/linux/snmp.h.

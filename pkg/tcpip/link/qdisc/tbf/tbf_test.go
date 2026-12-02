@@ -50,6 +50,9 @@ type fakeEndpoint struct {
 	packetsWritten int
 	packetsWanted  int // 0 disables the done signal
 	done           chan struct{}
+	started        chan struct{}
+	pauseAfterDone bool
+	release        chan struct{}
 }
 
 // +checklocksexclude:e.mu
@@ -59,6 +62,9 @@ func (e *fakeEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Err
 	for _, pkt := range pkts.AsSlice() {
 		bytes += pkt.Size()
 		n++
+	}
+	if e.started != nil {
+		close(e.started)
 	}
 	e.mu.Lock()
 	e.batchSizes = append(e.batchSizes, n)
@@ -72,6 +78,9 @@ func (e *fakeEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Err
 		}
 	}
 	e.mu.Unlock()
+	if e.pauseAfterDone {
+		<-e.release
+	}
 	return n, nil
 }
 
@@ -282,6 +291,108 @@ func TestWriteRefusedAfterClosed(t *testing.T) {
 	gotErr := d.WritePacket(pkt)
 	if _, ok := gotErr.(*tcpip.ErrClosedForSend); !ok {
 		t.Errorf("WritePacket after Close: err = %v, want ErrClosedForSend", gotErr)
+	}
+}
+
+func releaseAndCloseTBF(d stack.QueueingDiscipline, release chan struct{}) {
+	close(release)
+	d.Close()
+}
+
+// TestTBFCleanupAfterTimeout checks that cleanup releases a paused writer
+// before waiting for the dispatcher to close.
+func TestTBFCleanupAfterTimeout(t *testing.T) {
+	ep := &fakeEndpoint{
+		mtu:             1500,
+		maxHeaderLength: 14,
+		packetsWanted:   2,
+		done:            make(chan struct{}),
+		started:         make(chan struct{}),
+		pauseAfterDone:  true,
+		release:         make(chan struct{}),
+	}
+	d, err := tbf.New(ep, &faketime.NullClock{}, 1<<20, 1<<17, 10)
+	if err != nil {
+		t.Fatalf("tbf.New: %v", err)
+	}
+	defer releaseAndCloseTBF(d, ep.release)
+	pkt := newPkt(128)
+	defer pkt.DecRef()
+	if err := d.WritePacket(pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	select {
+	case <-ep.started:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for the lower writer to start")
+	}
+	select {
+	case <-ep.done:
+		t.Fatal("one write unexpectedly satisfied packetsWanted=2")
+	case <-time.After(10 * time.Millisecond):
+	}
+}
+
+// TestWritePacketsReportsUDPWriteResult checks that TBF reports a UDP segment
+// after the lower link accepts it.
+func TestWritePacketsReportsUDPWriteResult(t *testing.T) {
+	ep := &fakeEndpoint{
+		mtu:             1500,
+		maxHeaderLength: 14,
+		packetsWanted:   1,
+		done:            make(chan struct{}),
+		pauseAfterDone:  true,
+		release:         make(chan struct{}),
+	}
+	d, err := tbf.New(ep, &faketime.NullClock{}, 1<<20, 1<<17, 10)
+	if err != nil {
+		t.Fatalf("tbf.New: %v", err)
+	}
+	released := false
+	defer func() {
+		if !released {
+			releaseAndCloseTBF(d, ep.release)
+		}
+	}()
+	var callbackMu sync.Mutex
+	calls := 0
+	callbackDone := make(chan struct{})
+	pkt := newPkt(128)
+	defer pkt.DecRef()
+	pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult(func() {
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		calls++
+		if calls == 1 {
+			close(callbackDone)
+		}
+	})
+	callbackCalls := func() int {
+		callbackMu.Lock()
+		defer callbackMu.Unlock()
+		return calls
+	}
+	if err := d.WritePacket(pkt); err != nil {
+		t.Fatalf("WritePacket: %v", err)
+	}
+	select {
+	case <-ep.done:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for lower writer")
+	}
+	if got := callbackCalls(); got != 0 {
+		t.Errorf("write result calls before release = %d, want 0", got)
+	}
+	close(ep.release)
+	released = true
+	select {
+	case <-callbackDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for write result callback")
+	}
+	d.Close()
+	if got := callbackCalls(); got != 1 {
+		t.Errorf("write result calls = %d, want 1", got)
 	}
 }
 

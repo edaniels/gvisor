@@ -1430,6 +1430,12 @@ type DuplicateAddressDetector interface {
 	DuplicateAddressProtocol() tcpip.NetworkProtocolNumber
 }
 
+// UDPPacketFragmentWriter writes a standalone UDP datagram with any required IP
+// fragmentation.
+type UDPPacketFragmentWriter interface {
+	WritePacketWithFragments(*PacketBuffer) tcpip.Error
+}
+
 // LinkAddressResolver handles link address resolution for a network protocol.
 type LinkAddressResolver interface {
 	// LinkAddressRequest sends a request for the link address of the target
@@ -1475,7 +1481,7 @@ const (
 	GSOTCPv6
 
 	// GSOGvisor is used for gVisor GSO segments which have to be sent by
-	// endpoint.WritePackets.
+	// the NIC.
 	GSOGvisor
 )
 
@@ -1497,6 +1503,32 @@ type GSO struct {
 
 	// MaxSize is maximum GSO packet size.
 	MaxSize uint32
+
+	// WriteResult tracks local aggregate delivery or the first standalone UDP
+	// segment written by the link.
+	WriteResult *UDPWriteResult
+
+	// IPv4FragmentSegments indicates that DF must be clear on IPv4 UDP
+	// segments so that downstream routers can fragment them.
+	IPv4FragmentSegments bool
+
+	// IPv4AllowLocalFragmentation indicates that IPv4 UDP segments may be
+	// fragmented locally even when DF is set.
+	IPv4AllowLocalFragmentation bool
+
+	// IPv6AllowLocalFragmentation indicates that IPv6 UDP segments may be
+	// fragmented locally.
+	IPv6AllowLocalFragmentation bool
+
+	// IPv4BaseID is the first ID reserved for a GSO aggregate by its socket.
+	IPv4BaseID uint16
+
+	// UseDeviceMTU indicates that GSO validation and fragmentation use the
+	// outgoing device MTU instead of the selected route MTU.
+	UseDeviceMTU bool
+
+	// EgressMTU is the selected route MTU for GSO segmentation.
+	EgressMTU uint32
 }
 
 // SupportedGSO is the type of segmentation offloading supported.

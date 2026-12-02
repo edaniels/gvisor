@@ -98,12 +98,19 @@ const (
 	SOL_SOCKET  = 1
 	SOL_TCP     = 6
 	SOL_UDP     = 17
+	SOL_UDPLITE = 136
 	SOL_IPV6    = 41
 	SOL_ICMPV6  = 58
 	SOL_RAW     = 255
 	SOL_PACKET  = 263
 	SOL_NETLINK = 270
 	SOL_TLS     = 282
+)
+
+// UDP socket options, from uapi/linux/udp.h.
+const (
+	UDP_NO_CHECK6_TX = 101
+	UDP_SEGMENT      = 103
 )
 
 // A SockType is a type (as opposed to family) of sockets. These are enumerated

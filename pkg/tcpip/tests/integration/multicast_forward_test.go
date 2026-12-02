@@ -15,6 +15,7 @@
 package multicast_forward_test
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"testing"
@@ -34,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
 	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 const (
@@ -1149,6 +1151,142 @@ func TestMulticastForwarding(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestMulticastForwardingPreservesGSO checks that forwarding retains UDP
+// segmentation and reports the aggregate once across local and external copies.
+func TestMulticastForwardingPreservesGSO(t *testing.T) {
+	const (
+		nicID     = 1
+		otherNIC  = 2
+		groupPort = 9999
+	)
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+	})
+	defer s.Destroy()
+	if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetForwardingDefaultAndAllNICs: %v", err)
+	}
+	if _, err := s.EnableMulticastForwardingForProtocol(ipv4.ProtocolNumber, &fakeMulticastEventDispatcher{}); err != nil {
+		t.Fatalf("EnableMulticastForwardingForProtocol: %v", err)
+	}
+	localAddr := tcpip.AddrFrom4([4]byte{10, 0, 0, 1})
+	otherAddr := tcpip.AddrFrom4([4]byte{11, 0, 0, 1})
+	groupAddr := tcpip.AddrFrom4([4]byte{224, 0, 0, 1})
+	var incoming, outgoing *channel.Endpoint
+	for _, nic := range []struct {
+		id   tcpip.NICID
+		addr tcpip.Address
+	}{
+		{id: nicID, addr: localAddr},
+		{id: otherNIC, addr: otherAddr},
+	} {
+		ep := channel.New(8, 1500, "")
+		defer ep.Close()
+		if nic.id == nicID {
+			incoming = ep
+		} else {
+			outgoing = ep
+		}
+		if err := s.CreateNIC(nic.id, ep); err != nil {
+			t.Fatalf("CreateNIC: %v", err)
+		}
+		if err := s.AddProtocolAddress(nic.id, tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: nic.addr, PrefixLen: 8},
+		}, stack.AddressProperties{}); err != nil {
+			t.Fatalf("AddProtocolAddress: %v", err)
+		}
+		s.SetNICMulticastForwarding(nic.id, ipv4.ProtocolNumber, true)
+	}
+	if err := s.AddMulticastRoute(ipv4.ProtocolNumber, stack.UnicastSourceAndMulticastDestination{
+		Source:      localAddr,
+		Destination: groupAddr,
+	}, stack.MulticastRoute{
+		ExpectedInputInterface: nicID,
+		OutgoingInterfaces: []stack.MulticastRouteOutgoingInterface{
+			{ID: otherNIC, MinTTL: 1},
+		},
+	}); err != nil {
+		t.Fatalf("AddMulticastRoute: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	if err := s.JoinGroup(ipv4.ProtocolNumber, nicID, groupAddr); err != nil {
+		t.Fatalf("JoinGroup: %v", err)
+	}
+	incoming.Drain()
+
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %v", err)
+	}
+	defer ep.Close()
+	ep.SocketOptions().SetMulticastLoop(true)
+	if err := ep.SetSockOptInt(tcpip.MulticastTTLOption, 2); err != nil {
+		t.Fatalf("SetSockOptInt: %v", err)
+	}
+	payload := make([]byte, 300)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	beforeStack := s.Stats().UDP.PacketsSent.Value()
+	beforeEndpoint := ep.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value()
+	outgoingEP, err := s.GetNetworkEndpoint(otherNIC, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatalf("GetNetworkEndpoint(%d, %d): %v", otherNIC, ipv4.ProtocolNumber, err)
+	}
+	outgoingStats, ok := outgoingEP.Stats().(stack.IPNetworkEndpointStats)
+	if !ok {
+		t.Fatalf("outgoing endpoint stats = %T, want stack.IPNetworkEndpointStats", outgoingEP.Stats())
+	}
+	beforeIP := outgoingStats.IPStats().PacketsSent.Value()
+	opts := tcpip.WriteOptions{
+		To:              &tcpip.FullAddress{Addr: groupAddr, Port: groupPort},
+		ControlMessages: tcpip.SendableControlMessages{GSOSize: 100},
+	}
+	if n, err := ep.Write(bytes.NewReader(payload), opts); n != int64(len(payload)) || err != nil {
+		t.Fatalf("Write = (%d, %v), want (%d, nil)", n, err, len(payload))
+	}
+
+	checkSegments := func(link *channel.Endpoint, name string, wantTTL uint8) {
+		t.Helper()
+		for i := 0; i < 3; i++ {
+			segment := link.Read()
+			if segment == nil {
+				t.Fatalf("%s segment %d missing", name, i)
+			}
+			packetData := stack.PayloadSince(segment.NetworkHeader())
+			ip := header.IPv4(packetData.AsSlice())
+			gotTTL := ip.TTL()
+			gotPayload := append([]byte(nil), header.UDP(ip.Payload()).Payload()...)
+			packetData.Release()
+			segment.DecRef()
+			if gotTTL != wantTTL {
+				t.Errorf("%s segment %d TTL = %d, want %d", name, i, gotTTL, wantTTL)
+			}
+			if want := payload[i*100 : (i+1)*100]; !bytes.Equal(gotPayload, want) {
+				t.Errorf("%s segment %d payload length or contents differ, got %d bytes, want %d", name, i, len(gotPayload), len(want))
+			}
+		}
+		if extra := link.Read(); extra != nil {
+			extra.DecRef()
+			t.Errorf("%s emitted an extra packet", name)
+		}
+	}
+	checkSegments(incoming, "incoming NIC", 2)
+	checkSegments(outgoing, "forwarding NIC", 1)
+	if got := s.Stats().UDP.PacketsSent.Value() - beforeStack; got != 1 {
+		t.Errorf("stack PacketsSent grew by %d, want 1", got)
+	}
+	if got := ep.Stats().(*tcpip.TransportEndpointStats).PacketsSent.Value() - beforeEndpoint; got != 1 {
+		t.Errorf("endpoint PacketsSent grew by %d, want 1", got)
+	}
+	if got := outgoingStats.IPStats().PacketsSent.Value() - beforeIP; got != 3 {
+		t.Errorf("forwarding NIC IP PacketsSent grew by %d, want 3", got)
 	}
 }
 

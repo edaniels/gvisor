@@ -20,6 +20,7 @@
 #include <linux/in6.h>
 #include <netinet/ip_icmp.h>
 #endif  // __linux__
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -606,7 +607,7 @@ TEST_P(UDPSocketPairTest, PayloadTooBig) {
     ipv6 = memcmp(&ipv6addr->sin6_addr.s6_addr[0], v4MappedPrefix,
                   sizeof(v4MappedPrefix)) != 0;
   }
-  // Native behaviour for IPv4 packets is to not report to ERRQUEUE.
+  // An IPv4 or v4-mapped write over 0xffff bytes queues nothing here.
   if (!ipv6) {
     EXPECT_THAT(recvmsg(sockets->first_fd(), &msg, MSG_ERRQUEUE),
                 SyscallFailsWithErrno(EAGAIN));
@@ -635,7 +636,11 @@ TEST_P(UDPSocketPairTest, PayloadTooBig) {
   EXPECT_EQ(sock_err->ee_origin, SO_EE_ORIGIN_LOCAL);
   EXPECT_EQ(sock_err->ee_type, ICMP_ECHOREPLY);
   EXPECT_EQ(sock_err->ee_code, ICMP_NET_UNREACH);
-  EXPECT_EQ(sock_err->ee_info, kBufLen);
+  // The error reports the route MTU, which is the loopback MTU here.
+  struct ifreq ifr = {};
+  strncpy(ifr.ifr_name, "lo", sizeof(ifr.ifr_name));
+  ASSERT_THAT(ioctl(sockets->first_fd(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+  EXPECT_EQ(sock_err->ee_info, static_cast<uint32_t>(ifr.ifr_mtu));
   EXPECT_EQ(sock_err->ee_data, 0);
 
   // Verify that no socket error was put on the queue.

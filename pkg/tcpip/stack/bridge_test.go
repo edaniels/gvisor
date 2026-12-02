@@ -69,9 +69,17 @@ func TestWritePacketFromBridge(t *testing.T) {
 		t.Fatalf("s.SetNICCoordinator(%d, %d)", nicID2, bridgeID)
 	}
 	// When writing packets, the bridge will try all available bridge ports.
-	if err := s.WritePacketToRemote(bridgeID, remoteLinkAddr, netProto, buffer.Buffer{}); err != nil {
-		t.Fatalf("s.WritePacketToRemote(%d, %s, _): %s", bridgeID, remoteLinkAddr, err)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	pkt.TransportChecksumSuppressed = true
+	pkt.NetworkProtocolNumber = netProto
+	pkt.EgressRoute.LocalLinkAddress = bridgeLinkAddr
+	pkt.EgressRoute.RemoteLinkAddress = remoteLinkAddr
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := bridgeEndpoint.WritePackets(pkts); n != 1 || err != nil {
+		t.Fatalf("bridgeEndpoint.WritePackets() = (%d, %v), want (1, nil)", n, err)
 	}
+	pkt.DecRef()
 	for _, c := range []*channel.Endpoint{ch1, ch2} {
 		pkt := c.Read()
 		if pkt == nil {
@@ -79,6 +87,9 @@ func TestWritePacketFromBridge(t *testing.T) {
 		}
 
 		eth := header.Ethernet(pkt.LinkHeader().Slice())
+		if !pkt.TransportChecksumSuppressed {
+			t.Error("TransportChecksumSuppressed = false, want true")
+		}
 		pkt.DecRef()
 		if got := eth.SourceAddress(); got != bridgeLinkAddr {
 			t.Errorf("got eth.SourceAddress() = %s, want = %s", got, bridgeLinkAddr)

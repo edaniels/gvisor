@@ -474,6 +474,7 @@ var sockOptLevels = abi.ValueSet{
 	linux.SOL_SOCKET:  "SOL_SOCKET",
 	linux.SOL_TCP:     "SOL_TCP",
 	linux.SOL_UDP:     "SOL_UDP",
+	linux.SOL_UDPLITE: "SOL_UDPLITE",
 	linux.SOL_IPV6:    "SOL_IPV6",
 	linux.SOL_ICMPV6:  "SOL_ICMPV6",
 	linux.SOL_RAW:     "SOL_RAW",

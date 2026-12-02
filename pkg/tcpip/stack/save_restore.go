@@ -38,6 +38,8 @@ func (s *Stack) beforeSave() {
 	}
 	s.routeMu.RUnlock()
 
+	var udpWriteResultErr error
+	var udpWriteOwners udpWriteOwnerLookup
 	for _, nic := range s.preservedNICs {
 		nic.linkResQueue.mu.Lock()
 		for _, resolver := range nic.linkAddrResolvers {
@@ -45,13 +47,21 @@ func (s *Stack) beforeSave() {
 			for _, entry := range resolver.neigh.mu.cache {
 				entry.mu.Lock()
 				if entry.mu.done != nil {
-					entry.mu.pendingPackets = nic.linkResQueue.mu.packets[entry.mu.done]
+					pending := nic.linkResQueue.mu.packets[entry.mu.done]
+					if udpWriteResultErr == nil {
+						udpWriteResultErr = validateUDPWriteResultOwnersForSaveUsing(s, pending, (*Stack).registeredEndpointsLocked, &udpWriteOwners)
+					}
+					entry.mu.pendingPackets = pending
 				}
 				entry.mu.Unlock()
 			}
 			resolver.neigh.mu.Unlock()
 		}
 		nic.linkResQueue.mu.Unlock()
+	}
+	if udpWriteResultErr != nil {
+		s.mu.Unlock()
+		panic(&tcpip.ErrSaveRejection{Err: udpWriteResultErr})
 	}
 
 	if !s.removeConf {

@@ -166,6 +166,10 @@ type PacketBuffer struct {
 	// safely skipped.
 	RXChecksumValidated bool
 
+	// TransportChecksumSuppressed marks a packet whose transport checksum was
+	// intentionally omitted. RX offload must not treat such a packet as verified.
+	TransportChecksumSuppressed bool
+
 	// GROSegmentSize is the payload size of the TCP segments that GRO
 	// coalesced into an incoming packet, or zero.
 	GROSegmentSize uint16
@@ -220,6 +224,12 @@ func (pk *PacketBuffer) DecRef() {
 		pk.buf.Release()
 		pkPool.Put(pk)
 	})
+}
+
+// RetainUntilRelease keeps aggregate alive until pk is released.
+func (pk *PacketBuffer) RetainUntilRelease(aggregate *PacketBuffer) {
+	aggregate.IncRef()
+	pk.onRelease = aggregate.DecRef
 }
 
 func (pk *PacketBuffer) reset() {
@@ -407,10 +417,19 @@ func (pk *PacketBuffer) Clone() *PacketBuffer {
 	newPk.NICID = pk.NICID
 	newPk.InputNICID = pk.InputNICID
 	newPk.RXChecksumValidated = pk.RXChecksumValidated
+	newPk.TransportChecksumSuppressed = pk.TransportChecksumSuppressed
 	newPk.GROSegmentSize = pk.GROSegmentSize
 	newPk.NetworkPacketInfo = pk.NetworkPacketInfo
 	newPk.tuple = pk.tuple
 	newPk.InitRefs()
+	return newPk
+}
+
+// DeepClone makes a deep copy of pk, including its backing storage.
+func (pk *PacketBuffer) DeepClone() *PacketBuffer {
+	newPk := pk.Clone()
+	newPk.buf.Release()
+	newPk.buf = pk.buf.DeepClone()
 	return newPk
 }
 
@@ -421,6 +440,13 @@ func (pk *PacketBuffer) ReserveHeaderBytes(reserved int) {
 		panic(fmt.Sprintf("ReserveHeaderBytes(...) called on packet with reserved=%d, want reserved=0", pk.reserved))
 	}
 	pk.reserved = reserved
+	pk.buf.Prepend(buffer.NewViewSize(reserved))
+}
+
+// ReserveAdditionalHeaderBytes adds reserved space for more headers without
+// moving existing packet data.
+func (pk *PacketBuffer) ReserveAdditionalHeaderBytes(reserved int) {
+	pk.reserved += reserved
 	pk.buf.Prepend(buffer.NewViewSize(reserved))
 }
 
@@ -451,6 +477,13 @@ func (pk *PacketBuffer) CloneToInbound() *PacketBuffer {
 	// Treat unfilled header portion as reserved.
 	newPk.reserved = pk.AvailableHeaderBytes()
 	newPk.Mark = pk.Mark
+	newPk.TransportChecksumSuppressed = pk.TransportChecksumSuppressed
+	if pk.TransportProtocolNumber == header.UDPProtocolNumber {
+		newPk.GSOOptions = pk.GSOOptions
+		if IsUDPGSO(pk) {
+			newPk.RetainUntilRelease(pk)
+		}
+	}
 	newPk.tuple = pk.tuple
 	return newPk
 }
@@ -488,6 +521,13 @@ func (pk *PacketBuffer) DeepCopyForForwarding(reservedHeaderBytes int) *PacketBu
 	newPk.tuple = pk.tuple
 	newPk.Mark = pk.Mark
 	newPk.InputNICID = pk.InputNICID
+	newPk.TransportChecksumSuppressed = pk.TransportChecksumSuppressed
+	if pk.TransportProtocolNumber == header.UDPProtocolNumber {
+		newPk.GSOOptions = pk.GSOOptions
+		if IsUDPGSO(pk) {
+			newPk.RetainUntilRelease(pk)
+		}
+	}
 
 	return newPk
 }
@@ -1173,6 +1213,10 @@ func (pk *PacketBuffer) CalculateTransportChecksum() {
 		t.SetChecksum(0)
 		t.SetChecksum(^t.CalculateChecksum(xsum))
 	case header.UDP:
+		if pk.TransportChecksumSuppressed {
+			t.SetChecksum(0)
+			return
+		}
 		src := netHdr.SourceAddress()
 		dst := netHdr.DestinationAddress()
 		totalLen := uint16(len(t) + pk.Data().Size())

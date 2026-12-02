@@ -2020,7 +2020,7 @@ func (e *Endpoint) SetSockOptInt(opt tcpip.SockOptInt, v int) tcpip.Error {
 		// since gVisor lacks ICMP PMTU feedback, it behaves
 		// identically to DO.
 		switch v := tcpip.PMTUDStrategy(v); v {
-		case tcpip.PMTUDiscoveryWant, tcpip.PMTUDiscoveryDont, tcpip.PMTUDiscoveryDo, tcpip.PMTUDiscoveryProbe:
+		case tcpip.PMTUDiscoveryWant, tcpip.PMTUDiscoveryDont, tcpip.PMTUDiscoveryDo, tcpip.PMTUDiscoveryProbe, tcpip.PMTUDiscoveryInterface, tcpip.PMTUDiscoveryOmit:
 			e.LockUser()
 			e.pmtud = v
 			e.UnlockUser()

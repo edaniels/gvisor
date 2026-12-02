@@ -101,6 +101,34 @@ func TestWritePacket(t *testing.T) {
 	}
 }
 
+// TestWritePacketsPreservesTransportChecksumSuppression checks that looped-back
+// packets retain deliberate checksum suppression.
+func TestWritePacketsPreservesTransportChecksumSuppression(t *testing.T) {
+	veth1, veth2 := veth.NewPair(1500, veth.DefaultBacklogSize)
+	defer veth1.Close()
+	defer veth2.Close()
+	var wg sync.WaitGroup
+	sink := &testNetworkDispatcher{ch: make(chan *stack.PacketBuffer, 1), wg: &wg}
+	veth2.Attach(sink)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{})
+	pkt.TransportChecksumSuppressed = true
+	var pkts stack.PacketBufferList
+	pkts.PushBack(pkt)
+	if n, err := veth1.WritePackets(pkts); err != nil || n != 1 {
+		t.Fatalf("WritePackets() = (%d, %v), want (1, nil)", n, err)
+	}
+	pkt.DecRef()
+	select {
+	case delivered := <-sink.ch:
+		defer delivered.DecRef()
+		if !delivered.TransportChecksumSuppressed {
+			t.Error("TransportChecksumSuppressed = false, want true")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for the looped-back packet")
+	}
+}
+
 func TestVethOverflows(t *testing.T) {
 	const (
 		localLinkAddr  = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")

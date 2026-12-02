@@ -120,8 +120,18 @@ func (e *endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: pkt.ToBuffer(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
+		if pkt.TransportProtocolNumber == header.UDPProtocolNumber {
+			newPkt.GSOOptions = pkt.GSOOptions
+			if stack.IsUDPGSO(pkt) {
+				newPkt.RetainUntilRelease(pkt)
+			}
+		}
 		if d != nil {
 			d.DeliverNetworkPacket(pkt.NetworkProtocolNumber, newPkt)
+			if result := pkt.GSOOptions.WriteResult; result != nil {
+				result.SegmentWritten()
+			}
 		}
 		newPkt.DecRef()
 	}

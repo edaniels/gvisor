@@ -2630,6 +2630,31 @@ TEST_P(TcpSocketTest, SetPMTUD) {
       SyscallFails());
 }
 
+TEST_P(TcpSocketTest, UnconnectedPMTUDInterfaceAndOmit) {
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+  for (const int strategy : {IP_PMTUDISC_INTERFACE, IP_PMTUDISC_OMIT}) {
+    SCOPED_TRACE(strategy);
+    ASSERT_THAT(setsockopt(sock.get(), SOL_IP, IP_MTU_DISCOVER, &strategy,
+                           sizeof(strategy)),
+                SyscallSucceeds());
+    int got = -1;
+    socklen_t got_len = sizeof(got);
+    ASSERT_THAT(getsockopt(sock.get(), SOL_IP, IP_MTU_DISCOVER, &got, &got_len),
+                SyscallSucceeds());
+    EXPECT_EQ(got, strategy);
+  }
+  int want = IP_PMTUDISC_WANT;
+  ASSERT_THAT(
+      setsockopt(sock.get(), SOL_IP, IP_MTU_DISCOVER, &want, sizeof(want)),
+      SyscallSucceeds());
+  int got = -1;
+  socklen_t got_len = sizeof(got);
+  ASSERT_THAT(getsockopt(sock.get(), SOL_IP, IP_MTU_DISCOVER, &got, &got_len),
+              SyscallSucceeds());
+  EXPECT_EQ(got, want);
+}
+
 TEST_P(SimpleTcpSocketTest, GetSocketAcceptConnWithShutdown) {
   // TODO(b/171345701): Fix the TCP state for listening socket on shutdown.
   SKIP_IF(IsRunningOnGvisor());

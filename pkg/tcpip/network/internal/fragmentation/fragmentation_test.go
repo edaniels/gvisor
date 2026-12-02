@@ -623,6 +623,70 @@ func TestPacketFragmenter(t *testing.T) {
 	}
 }
 
+func TestPacketFragmenterPreservesTransportChecksumSuppression(t *testing.T) {
+	const (
+		reserve = 60
+		proto   = 99
+	)
+	pkt := testutil.MakeRandPkt(0, reserve, []int{2000}, proto)
+	defer pkt.DecRef()
+	pkt.TransportChecksumSuppressed = true
+	pf := MakePacketFragmenter(pkt, 1000, reserve)
+	defer pf.Release()
+	fragments := 0
+	for {
+		fragPkt, _, _, more := pf.BuildNextFragment()
+		fragments++
+		if !fragPkt.TransportChecksumSuppressed {
+			t.Errorf("fragment %d lost checksum suppression", fragments)
+		}
+		fragPkt.DecRef()
+		if !more {
+			break
+		}
+	}
+	if fragments != 2 {
+		t.Errorf("fragment count = %d, want 2", fragments)
+	}
+}
+
+func TestPacketFragmenterPreservesAggregate(t *testing.T) {
+	const reserve = 60
+	released := 0
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(make([]byte, 2000)),
+		OnRelease: func() {
+			released++
+		},
+	})
+	pkt.GSOOptions.WriteResult = stack.NewUDPWriteResult(func() {})
+	pf := MakePacketFragmenter(pkt, 1000, reserve)
+	first, _, _, more := pf.BuildNextFragment()
+	if !more {
+		t.Fatal("first fragment is also the last")
+	}
+	second, _, _, more := pf.BuildNextFragment()
+	if more {
+		t.Fatal("second fragment is not the last")
+	}
+	pf.Release()
+	pkt.DecRef()
+	if released != 0 {
+		t.Fatal("aggregate released before its fragments")
+	}
+	if first.GSOOptions.WriteResult != pkt.GSOOptions.WriteResult || second.GSOOptions.WriteResult != pkt.GSOOptions.WriteResult {
+		t.Error("fragment lost the aggregate write result")
+	}
+	first.DecRef()
+	if released != 0 {
+		t.Fatal("aggregate released after only the first fragment")
+	}
+	second.DecRef()
+	if released != 1 {
+		t.Errorf("aggregate release count = %d, want 1", released)
+	}
+}
+
 type testTimeoutHandler struct {
 	pkt *stack.PacketBuffer
 }

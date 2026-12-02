@@ -250,6 +250,7 @@ func (e *Endpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) 
 		newPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 			Payload: payload.DeepClone(),
 		})
+		newPkt.TransportChecksumSuppressed = pkt.TransportChecksumSuppressed
 		payload.Release()
 		select {
 		case (e.veth.backlogQueue) <- vethPacket{

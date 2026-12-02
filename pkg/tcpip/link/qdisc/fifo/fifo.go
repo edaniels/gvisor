@@ -118,7 +118,15 @@ func (qd *queueDispatcher) dispatchLoop() {
 				continue
 			}
 			qd.mu.Unlock()
-			_, _ = qd.lower.WritePackets(batch)
+			written, _ := qd.lower.WritePackets(batch)
+			for i, pkt := range batch.AsSlice() {
+				if i >= written {
+					break
+				}
+				if result := pkt.GSOOptions.WriteResult; result != nil {
+					result.SegmentWritten()
+				}
+			}
 			batch.Reset()
 			qd.mu.Lock()
 		}
