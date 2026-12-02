@@ -574,6 +574,38 @@ func TestNonCanonicalSwitchPreservesState(t *testing.T) {
 	}, func(*vCPU) bool { return false })
 }
 
+func TestSyntheticUserRegsTrap(t *testing.T) {
+	const noncanonical = uint64(0xcccc000000000000)
+	tests := []struct {
+		name      string
+		regs      arch.Registers
+		wantOK    bool
+		wantSigno int32
+		wantTrap  uint64
+	}{
+		{name: "canonical", wantOK: true},
+		{name: "noncanonical RIP", regs: arch.Registers{Rip: noncanonical}, wantSigno: int32(unix.SIGSEGV)},
+		{name: "noncanonical RSP", regs: arch.Registers{Rsp: noncanonical}, wantSigno: int32(unix.SIGBUS), wantTrap: linux.X86_TRAP_SS},
+		{name: "noncanonical RIP and RSP", regs: arch.Registers{Rip: noncanonical, Rsp: noncanonical}, wantSigno: int32(unix.SIGSEGV)},
+		{name: "noncanonical FS base", regs: arch.Registers{Fs_base: noncanonical}, wantSigno: int32(unix.SIGBUS)},
+		{name: "noncanonical GS base", regs: arch.Registers{Gs_base: noncanonical}, wantSigno: int32(unix.SIGBUS)},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var info linux.SignalInfo
+			if got := checkUserRegs(&test.regs, &info); got != test.wantOK {
+				t.Fatalf("checkUserRegs() = %t, want %t", got, test.wantOK)
+			}
+			if !test.wantOK && info.Signo != test.wantSigno {
+				t.Errorf("signal = %d, want %d", info.Signo, test.wantSigno)
+			}
+			if got := syntheticUserRegsTrap(&test.regs); got != test.wantTrap {
+				t.Errorf("syntheticUserRegsTrap() = %d, want %d", got, test.wantTrap)
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	cpuid.Initialize()
 	dummyFPState = fpu.NewState()

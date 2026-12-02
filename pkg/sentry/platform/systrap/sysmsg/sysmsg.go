@@ -286,6 +286,9 @@ type ThreadContext struct {
 	Debug uint64
 	// SigError is an error code that clarifies the nature of the signal.
 	SigError uint64
+	// SigTrapno is the trap number of the exception that raised the signal.
+	// It is only populated on x86_64.
+	SigTrapno uint64
 }
 
 // StubError are values that represent known stub-thread failure modes.

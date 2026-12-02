@@ -147,8 +147,11 @@ func (s State) Proto() *rpb.Registers {
 // Fork creates and returns an identical copy of the state.
 func (s *State) Fork() State {
 	return State{
-		Regs:    s.Regs,
-		fpState: s.fpState.Fork(),
+		Regs:        s.Regs,
+		fpState:     s.fpState.Fork(),
+		faultTrapno: s.faultTrapno,
+		faultErr:    s.faultErr,
+		faultAddr:   s.faultAddr,
 	}
 }
 

@@ -54,6 +54,9 @@ type vCPUArchState struct {
 	// floatingPointState is the floating point state buffer used in guest
 	// to host transitions. See usage in bluepill_amd64.go.
 	floatingPointState fpu.State
+
+	// userVector is the vector returned by the most recent user-mode switch.
+	userVector ring0.Vector
 }
 
 // dropPageTables drops cached page table entries.
@@ -204,6 +207,17 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 	return accessType, platform.ErrContextSignal
 }
 
+// syntheticUserRegsTrap returns #SS for a noncanonical RSP when RIP is
+// canonical, and 0 for other register rejection reasons.
+//
+// +checkescape:hard
+func syntheticUserRegsTrap(regs *arch.Registers) uint64 {
+	if ring0.IsCanonical(regs.Rip) && !ring0.IsCanonical(regs.Rsp) {
+		return linux.X86_TRAP_SS
+	}
+	return 0
+}
+
 // checkUserRegs reports whether user control and segment-base registers are
 // canonical, filling info for the first one that is not.
 //
@@ -222,6 +236,16 @@ func checkUserRegs(regs *arch.Registers, info *linux.SignalInfo) bool {
 		return true
 	}
 	return false
+}
+
+// setPlatformTrap forwards the vector and error code from the last guest
+// exception.
+func (c *vCPU) setPlatformTrap(ac *arch.Context64) {
+	trapErr, user := c.ErrorCode()
+	if !user {
+		trapErr = 0
+	}
+	ac.SetPlatformTrap(uint64(c.userVector), uint64(trapErr))
 }
 
 // SwitchToUser checks user registers, then switches to user mode.
@@ -281,6 +305,7 @@ func (c *vCPU) switchToUser(switchOpts ring0.SwitchOpts, info *linux.SignalInfo)
 	c.PrefaultIDT()
 	vector = c.CPU.SwitchToUser(switchOpts)
 	exitsyscall()
+	c.userVector = vector
 
 	switch vector {
 	case ring0.Syscall, ring0.SyscallInt80:

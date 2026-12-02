@@ -32,6 +32,89 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
+// SetPlatformTrap sets the trap number and error code of the last exception
+// that the platform observed in the application.
+func (c *Context64) SetPlatformTrap(trapno, err uint64) {
+	c.platformTrapno, c.platformTrapErr = trapno, err
+}
+
+// RecordPageFault records a page fault at addr for later signal frames. It
+// uses the error code reported by the platform when available. Otherwise, the
+// error code has the user, write and instruction fetch bits, and the
+// protection bit if addr is a kernel address.
+func (c *Context64) RecordPageFault(at hostarch.AccessType, addr hostarch.Addr) {
+	err := c.platformTrapErr
+	if c.platformTrapno != linux.X86_TRAP_PF {
+		err = uint64(linux.X86_PF_USER)
+		if at.Write {
+			err |= linux.X86_PF_WRITE
+		}
+		if at.Execute {
+			err |= linux.X86_PF_INSTR
+		}
+	}
+	if uint64(addr) >= uint64(linux.TaskSize) {
+		err |= linux.X86_PF_PROT
+	}
+	c.faultTrapno, c.faultErr = linux.X86_TRAP_PF, err
+	c.faultAddr = uint64(addr)
+}
+
+// InstructionFetchNeedsReadFault returns whether a not-present instruction
+// fetch needs a read fault before its execute permission can be checked.
+func (c *Context64) InstructionFetchNeedsReadFault() bool {
+	return c.platformTrapno == linux.X86_TRAP_PF && c.platformTrapErr&linux.X86_PF_PROT == 0
+}
+
+// RecordTrap records the exception that raised a SIGSEGV without a
+// memory-manager access type. It records the trap number and error code that
+// the platform reported, or a general protection fault with error code 0 if
+// the platform reported none. A platform page fault with a nonstandard si_code
+// also updates the saved fault address. Without platform metadata, SEGV_PKUERR
+// uses the protection-key, protection and user bits and the current address.
+func (c *Context64) RecordTrap(addr hostarch.Addr, code int32) {
+	if c.platformTrapno == 0 && code == 4 /* SEGV_PKUERR */ {
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_PF, uint64(linux.X86_PF_USER|linux.X86_PF_PROT|linux.X86_PF_PK)
+		c.faultAddr = uint64(addr)
+		return
+	}
+	if c.platformTrapno == linux.X86_TRAP_PF && code != linux.SEGV_MAPERR && code != linux.SEGV_ACCERR {
+		c.faultAddr = uint64(addr)
+	}
+	if c.platformTrapno == 0 {
+		c.faultTrapno, c.faultErr = linux.X86_TRAP_GP, 0
+		return
+	}
+	c.faultTrapno, c.faultErr = c.platformTrapno, c.platformTrapErr
+}
+
+// RecordBusTrap records the exception that raised a SIGBUS for the frame of
+// that SIGBUS. A page-fault SIGBUS updates the saved fault address, while
+// other SIGBUS signals preserve it. NMI SIGBUS has no access type or new fault
+// address, so it clears trap and error metadata and preserves the previous
+// page-fault address. Other SIGBUS signals use the trap number and error code
+// reported by the platform. Without platform metadata, BUS_ADRERR and
+// synchronous BUS_MCEERR_AR use a user page fault and other codes use an
+// alignment check with error code 0.
+func (c *Context64) RecordBusTrap(addr hostarch.Addr, code int32) {
+	if c.platformTrapno == linux.X86_TRAP_NMI {
+		c.faultTrapno, c.faultErr = 0, 0
+		return
+	}
+	if c.platformTrapno == linux.X86_TRAP_PF || (c.platformTrapno == 0 && (code == 2 /* BUS_ADRERR */ || code == 4 /* BUS_MCEERR_AR */)) {
+		c.faultAddr = uint64(addr)
+	}
+	if c.platformTrapno == 0 {
+		if code == 2 /* BUS_ADRERR */ || code == 4 /* BUS_MCEERR_AR */ {
+			c.faultTrapno, c.faultErr = linux.X86_TRAP_PF, uint64(linux.X86_PF_USER)
+		} else {
+			c.faultTrapno, c.faultErr = linux.X86_TRAP_AC, 0
+		}
+		return
+	}
+	c.faultTrapno, c.faultErr = c.platformTrapno, c.platformTrapErr
+}
+
 // SignalContext64 is equivalent to struct sigcontext, the type passed as the
 // second argument to signal handlers set by signal(2).
 //
@@ -143,12 +226,12 @@ func (c *Context64) SignalSetup(st *Stack, act *linux.SigAction, info *linux.Sig
 		uc.Flags |= _UC_FP_XSTATE
 	}
 
-	// TODO(gvisor.dev/issue/159): Set SignalContext64.Err, Trapno, and Cr2
-	// based on the fault that caused the signal. For now, leave Err and
-	// Trapno unset and assume CR2 == info.Addr() for SIGSEGVs and
-	// SIGBUSes.
+	// SIGSEGV and SIGBUS frames copy the saved trap number, error code, and
+	// last page-fault address.
 	if linux.Signal(info.Signo) == linux.SIGSEGV || linux.Signal(info.Signo) == linux.SIGBUS {
-		uc.MContext.Cr2 = info.Addr()
+		uc.MContext.Cr2 = c.faultAddr
+		uc.MContext.Trapno = c.faultTrapno
+		uc.MContext.Err = c.faultErr
 	}
 
 	// "... the value (%rsp+8) is always a multiple of 16 (...) when
