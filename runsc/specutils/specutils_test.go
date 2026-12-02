@@ -831,6 +831,101 @@ func TestNvidiaDriverCapabilities(t *testing.T) {
 	}
 }
 
+// TestNvidiaDriverCapabilitiesDisplayRequestsGraphics checks that a container
+// that requests display also requests graphics, as nvidia-container-cli
+// --display also mounts the graphics libraries.
+func TestNvidiaDriverCapabilitiesDisplayRequestsGraphics(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		allowedCaps string
+		envCaps     string
+		want        nvconf.DriverCaps
+	}{
+		{
+			name:        "display",
+			allowedCaps: "compute,utility,graphics,display",
+			envCaps:     "display",
+			want:        nvconf.CapDisplay | nvconf.CapGraphics,
+		},
+		{
+			name:        "compute_and_display",
+			allowedCaps: "compute,utility,graphics,display",
+			envCaps:     "compute,display",
+			want:        nvconf.CapCompute | nvconf.CapDisplay | nvconf.CapGraphics,
+		},
+		{
+			name:        "all",
+			allowedCaps: "compute,utility,graphics,display",
+			envCaps:     nvconf.AllCapabilitiesName,
+			want:        nvconf.CapCompute | nvconf.CapUtility | nvconf.CapGraphics | nvconf.CapDisplay,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := config.Config{NVProxyAllowedDriverCapabilities: tc.allowedCaps}
+			spec := specs.Spec{Process: &specs.Process{Env: []string{fmt.Sprintf("%s=%s", nvidiaDriverCapsEnv, tc.envCaps)}}}
+			got, err := NVProxyDriverCapsFromEnv(&spec, &conf)
+			if err != nil {
+				t.Fatalf("NVProxyDriverCapsFromEnv() failed: %v", err)
+			}
+			if got != tc.want {
+				t.Errorf("NVProxyDriverCapsFromEnv() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestNvidiaDriverCapabilitiesDisplayErrorNamesMissingCaps checks that a
+// request for display that the allowed set does not cover fails with an error
+// that names only the capabilities the container requested, or names graphics
+// as the capability that display requires.
+func TestNvidiaDriverCapabilitiesDisplayErrorNamesMissingCaps(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		allowedCaps string
+		envCaps     string
+		wantErr     string
+	}{
+		{
+			name:        "display_not_allowed",
+			allowedCaps: "compute,utility,graphics",
+			envCaps:     "display",
+			wantErr:     `disallowed driver capabilities requested: "display" (allowed "")`,
+		},
+		{
+			name:        "display_not_allowed_by_default",
+			allowedCaps: "compute,utility",
+			envCaps:     "display",
+			wantErr:     `disallowed driver capabilities requested: "display" (allowed "")`,
+		},
+		{
+			name:        "compute_and_display_not_allowed",
+			allowedCaps: "compute,utility,graphics",
+			envCaps:     "compute,display",
+			wantErr:     `disallowed driver capabilities requested: "compute,display" (allowed "compute")`,
+		},
+		{
+			// Config validation rejects this allowed set, and the request
+			// still fails for a Config that skips validation.
+			name:        "graphics_not_allowed",
+			allowedCaps: "compute,utility,display",
+			envCaps:     "display",
+			wantErr:     `driver capability "display" requires "graphics"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := config.Config{NVProxyAllowedDriverCapabilities: tc.allowedCaps}
+			spec := specs.Spec{Process: &specs.Process{Env: []string{fmt.Sprintf("%s=%s", nvidiaDriverCapsEnv, tc.envCaps)}}}
+			got, err := NVProxyDriverCapsFromEnv(&spec, &conf)
+			if err == nil {
+				t.Fatalf("NVProxyDriverCapsFromEnv() = %v, want an error containing %q", got, tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("NVProxyDriverCapsFromEnv() error = %q, want it to contain %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRootfsUpperTarPath(t *testing.T) {
 	for _, tc := range []struct {
 		name string

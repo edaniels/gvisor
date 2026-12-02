@@ -196,7 +196,13 @@ func NVProxyDriverCapsAllowed(conf *config.Config) (nvconf.DriverCaps, error) {
 }
 
 // NVProxyDriverCapsFromEnv returns the driver capabilities requested by the
-// application via the NVIDIA_DRIVER_CAPABILITIES env var. See
+// application via the NVIDIA_DRIVER_CAPABILITIES env var. A request for
+// display also gets graphics, since nvidia-container-cli --display mounts the
+// graphics libraries too. "all" gets the allowed capabilities, as does a
+// legacy CUDA image with no request. Any other empty or missing request gets
+// the default capabilities within the allowed set. It returns an error if the
+// request does not parse, names a capability that is not allowed, or names
+// display when graphics is not allowed. See
 // nvidia-container-toolkit/cmd/nvidia-container-runtime-hook/container_config.go:getDriverCapabilities().
 func NVProxyDriverCapsFromEnv(spec *specs.Spec, conf *config.Config) (nvconf.DriverCaps, error) {
 	allowedDriverCaps, err := NVProxyDriverCapsAllowed(conf)
@@ -240,6 +246,14 @@ func NVProxyDriverCapsFromEnv(spec *specs.Spec, conf *config.Config) (nvconf.Dri
 	// Intersect what's requested with what's allowed.
 	if driverCaps := allowedDriverCaps & envDriverCaps; driverCaps != envDriverCaps {
 		return 0, fmt.Errorf(`disallowed driver capabilities requested: "%v" (allowed "%v"), update --nvproxy-allowed-driver-capabilities to allow them`, envDriverCaps, driverCaps)
+	}
+	// Request graphics along with display, as nvidia-container-cli --display
+	// also mounts the graphics libraries. See libnvidia-container/src/options.h.
+	if envDriverCaps&nvconf.CapDisplay != 0 {
+		if allowedDriverCaps&nvconf.CapGraphics == 0 {
+			return 0, fmt.Errorf(`driver capability "%v" requires "%v", update --nvproxy-allowed-driver-capabilities to allow it`, nvconf.CapDisplay, nvconf.CapGraphics)
+		}
+		envDriverCaps |= nvconf.CapGraphics
 	}
 	return envDriverCaps, nil
 }

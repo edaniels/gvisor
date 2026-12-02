@@ -104,10 +104,17 @@ func (c DriverCaps) individualString() string {
 // exists. Privileged capabilities (e.g. CapProfiling, CapFabricIMEXManagement)
 // are handled internally by nvproxy and have no nvidia-container-cli flag, so
 // they return ok=false.
+//
+// CapDisplay also returns ok=false. nvidia-container-cli --display mounts the
+// graphics libraries, as --graphics does, plus the host's /dev/nvidia-modeset,
+// which nvproxy never exposes to the sandbox. NVProxyDriverCapsFromEnv in
+// runsc/specutils adds graphics to a request for display, so --graphics still
+// mounts the graphics libraries.
+//
 // See nvidia-container-toolkit/blob/main/cmd/nvidia-container-runtime-hook/capabilities.go:capabilityToCLI
 func (c DriverCaps) individualNVIDIAFlag() (string, bool) {
 	switch c {
-	case CapCompute, CapDisplay, CapGraphics, CapNGX, CapUtility, CapVideo, CapCompat32:
+	case CapCompute, CapGraphics, CapNGX, CapUtility, CapVideo, CapCompat32:
 		return fmt.Sprintf("--%s", c.individualString()), true
 	default:
 		return "", false
@@ -174,9 +181,8 @@ func (c DriverCaps) String() string {
 }
 
 // NVIDIAFlags returns the nvidia-container-cli flags that can be passed to
-// enable the capabilities in the set. Privileged capabilities that nvproxy
-// handles internally (e.g. CapProfiling, CapFabricIMEXManagement) have no
-// nvidia-container-cli flag and are skipped.
+// enable the capabilities in the set. Capabilities without a flag (see
+// individualNVIDIAFlag) are skipped.
 func (c DriverCaps) NVIDIAFlags() []string {
 	if c == 0 {
 		return nil
