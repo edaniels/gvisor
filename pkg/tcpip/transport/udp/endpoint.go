@@ -1385,8 +1385,7 @@ func (e *endpoint) onICMPError(err tcpip.Error, transErr stack.TransportError, p
 			},
 			Offender: tcpip.FullAddress{
 				NIC:  pkt.NICID,
-				Addr: id.LocalAddress,
-				Port: e.localPort,
+				Addr: pkt.Network().SourceAddress(),
 			},
 			NetProto: pkt.NetworkProtocolNumber,
 		})

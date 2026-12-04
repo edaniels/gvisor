@@ -834,7 +834,7 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	// Fast path when no control message nor name buffers are provided.
 	if msg.ControlLen == 0 && msg.NameLen == 0 {
 		n, mflags, _, _, cms, err := s.RecvMsg(t, dst, int(flags), haveDeadline, deadline, false, 0)
-		if !cms.Unix.Empty() {
+		if !cms.Unix.Empty() || cms.IP.SockErr != nil {
 			mflags |= linux.MSG_CTRUNC
 			cms.Release(t)
 		}
@@ -862,11 +862,14 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	}
 
 	controlData := make([]byte, 0, msg.ControlLen)
-	controlData = control.PackControlMessages(t, cms, controlData)
+	controlData, controlFlags, controlLen, controlCopyLen := control.PackControlMessages(t, cms, controlData)
+	mflags |= controlFlags
 
 	if cr, ok := s.(transport.Credentialer); ok && cr.Passcred() {
 		creds, _ := cms.Unix.Credentials.(control.SCMCredentials)
 		controlData, mflags = control.PackCredentials(t, creds, controlData, mflags)
+		controlLen = len(controlData)
+		controlCopyLen = len(controlData)
 	}
 
 	if cms.Unix.Rights != nil {
@@ -876,6 +879,8 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 			mflags |= linux.MSG_CTRUNC
 		}
 		controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
+		controlLen = len(controlData)
+		controlCopyLen = len(controlData)
 	}
 
 	// Copy the address to the caller.
@@ -886,11 +891,11 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	}
 
 	// Copy the control data to the caller.
-	if _, err := primitive.CopyUint64Out(t, msgPtr+controlLenOffset, uint64(len(controlData))); err != nil {
+	if _, err := primitive.CopyUint64Out(t, msgPtr+controlLenOffset, uint64(controlLen)); err != nil {
 		return 0, err
 	}
-	if len(controlData) > 0 {
-		if _, err := t.CopyOutBytes(hostarch.Addr(msg.Control), controlData); err != nil {
+	if controlCopyLen > 0 {
+		if _, err := t.CopyOutBytes(hostarch.Addr(msg.Control), controlData[:controlCopyLen]); err != nil {
 			return 0, err
 		}
 	}

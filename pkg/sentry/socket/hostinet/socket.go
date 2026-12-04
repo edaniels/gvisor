@@ -723,6 +723,14 @@ func (s *Socket) RecvMsg(t *kernel.Task, dst usermem.IOSequence, flags int, have
 	return int(n), msgFlags, senderAddr, uint32(len(senderAddrBuf)), parseUnixControlMessages(unixControlMessages), nil
 }
 
+// parsePartialSockErrCMsg unmarshals available error and offender bytes and
+// zero-pads the missing tail of the fixed-size message.
+func parsePartialSockErrCMsg(errCmsg linux.SockErrCMsg, data []byte) {
+	fullData := make([]byte, errCmsg.SizeBytes())
+	copy(fullData, data)
+	errCmsg.UnmarshalBytes(fullData)
+}
+
 func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) socket.ControlMessages {
 	controlMessages := socket.ControlMessages{}
 	for _, unixCmsg := range unixControlMessages {
@@ -763,7 +771,7 @@ func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) s
 
 			case unix.IP_RECVERR:
 				var errCmsg linux.SockErrCMsgIPv4
-				errCmsg.UnmarshalBytes(unixCmsg.Data)
+				parsePartialSockErrCMsg(&errCmsg, unixCmsg.Data)
 				controlMessages.IP.SockErr = &errCmsg
 			}
 
@@ -794,7 +802,7 @@ func parseUnixControlMessages(unixControlMessages []unix.SocketControlMessage) s
 
 			case unix.IPV6_RECVERR:
 				var errCmsg linux.SockErrCMsgIPv6
-				errCmsg.UnmarshalBytes(unixCmsg.Data)
+				parsePartialSockErrCMsg(&errCmsg, unixCmsg.Data)
 				controlMessages.IP.SockErr = &errCmsg
 			}
 
@@ -867,7 +875,7 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 	}
 	controlBuf := make([]byte, 0, space)
 	// PackControlMessages will append up to space bytes to controlBuf.
-	controlBuf = control.PackControlMessages(t, controlMessages, controlBuf)
+	controlBuf, _, _, _ = control.PackControlMessages(t, controlMessages, controlBuf)
 
 	sendmsgFromBlocks := safemem.WriterFunc(func(srcs safemem.BlockSeq) (uint64, error) {
 		// Refuse to do anything if any part of src.Addrs was unusable.

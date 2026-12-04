@@ -35,6 +35,7 @@ go_test(
     embed = [":socket"],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/tcpip",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

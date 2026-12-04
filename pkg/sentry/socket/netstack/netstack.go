@@ -3424,19 +3424,6 @@ func (s *sock) dequeueErr() *tcpip.SockError {
 	return err
 }
 
-// addrFamilyFromNetProto returns the address family identifier for the given
-// network protocol.
-func addrFamilyFromNetProto(net tcpip.NetworkProtocolNumber) int {
-	switch net {
-	case header.IPv4ProtocolNumber:
-		return linux.AF_INET
-	case header.IPv6ProtocolNumber:
-		return linux.AF_INET6
-	default:
-		panic(fmt.Sprintf("invalid net proto for addr family inference: %d", net))
-	}
-}
-
 // recvErr handles MSG_ERRQUEUE for recvmsg(2).
 // This is analogous to net/ipv4/ip_sockglue.c:ip_recv_error().
 func (s *sock) recvErr(t *kernel.Task, dst usermem.IOSequence) (int, int, linux.SockAddr, uint32, socket.ControlMessages, *syserr.Error) {
@@ -3458,7 +3445,8 @@ func (s *sock) recvErr(t *kernel.Task, dst usermem.IOSequence) (int, int, linux.
 
 	// The original destination address of the datagram that caused the error is
 	// supplied via msg_name.  -- recvmsg(2)
-	dstAddr, dstAddrLen := socket.ConvertAddress(addrFamilyFromNetProto(sockErr.NetProto), sockErr.Dst)
+	// An AF_INET6 socket gets a v4-mapped address for an IPv4 error.
+	dstAddr, dstAddrLen := socket.ConvertAddress(s.family, sockErr.Dst)
 	cmgs := socket.ControlMessages{IP: socket.NewIPControlMessages(s.family, tcpip.ReceivableControlMessages{SockErr: sockErr})}
 	return n, msgFlags, dstAddr, dstAddrLen, cmgs, syserr.FromError(err)
 }
