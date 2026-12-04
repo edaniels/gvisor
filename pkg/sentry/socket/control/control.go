@@ -316,24 +316,42 @@ func PackOriginalDstAddress(t *kernel.Task, originalDstAddress linux.SockAddr, b
 		buf, level, optType, t.Arch().Width(), originalDstAddress)
 }
 
-// PackSockExtendedErr packs an IP*_RECVERR socket control message.
-func PackSockExtendedErr(t *kernel.Task, sockErr linux.SockErrCMsg, buf []byte) []byte {
-	return putCmsgStruct(
-		buf,
-		sockErr.CMsgLevel(),
-		sockErr.CMsgType(),
-		t.Arch().Width(),
-		sockErr,
-	)
+// PackSockExtendedErr packs an IP*_RECVERR socket control message. It returns
+// the packed bytes, whether the data was truncated, the length to report in
+// msg_controllen and the number of bytes to copy to the application.
+func PackSockExtendedErr(t *kernel.Task, sockErr linux.SockErrCMsg, buf []byte) ([]byte, bool, int, int) {
+	startLen := len(buf)
+	data := marshal.Marshal(sockErr)
+	available := cap(buf) - len(buf) - linux.SizeOfControlMessageHeader
+	if available < 0 {
+		return buf, true, startLen, startLen
+	}
+	truncated := len(data) > available
+	if truncated {
+		data = data[:available]
+	}
+	buf = putUint64(buf, uint64(linux.SizeOfControlMessageHeader+len(data)))
+	buf = putUint32(buf, sockErr.CMsgLevel())
+	buf = putUint32(buf, sockErr.CMsgType())
+	buf = append(buf, data...)
+	copyLen := startLen + linux.SizeOfControlMessageHeader + len(data)
+	aligned := alignSlice(buf, t.Arch().Width())
+	reportedLen := len(aligned)
+	if !truncated && bits.AlignUp(len(buf), t.Arch().Width()) > cap(buf) {
+		// A complete control message retains unaligned bytes at the end of the
+		// supplied buffer when no alignment padding fits.
+		reportedLen = cap(buf)
+	}
+	return aligned, truncated, reportedLen, copyLen
 }
 
-// PackControlMessages packs control messages into the given buffer.
+// PackControlMessages packs control messages into the given buffer. It returns
+// the packed bytes, flags, length to report in msg_controllen and bytes to copy
+// to the application. MSG_CTRUNC reports extended-error truncation.
 //
 // We skip control messages specific to Unix domain sockets.
-//
-// Note that some control messages may be truncated if they do not fit under
-// the capacity of buf.
-func PackControlMessages(t *kernel.Task, cmsgs socket.ControlMessages, buf []byte) []byte {
+func PackControlMessages(t *kernel.Task, cmsgs socket.ControlMessages, buf []byte) ([]byte, int, int, int) {
+	flags := 0
 	if cmsgs.IP.HasTimestamp {
 		buf = PackTimestamp(t, cmsgs.IP.Timestamp, buf)
 	}
@@ -371,11 +389,16 @@ func PackControlMessages(t *kernel.Task, cmsgs socket.ControlMessages, buf []byt
 		buf = PackOriginalDstAddress(t, cmsgs.IP.OriginalDstAddress, buf)
 	}
 
+	reportedLen, copyLen := len(buf), len(buf)
 	if cmsgs.IP.SockErr != nil {
-		buf = PackSockExtendedErr(t, cmsgs.IP.SockErr, buf)
+		var truncated bool
+		buf, truncated, reportedLen, copyLen = PackSockExtendedErr(t, cmsgs.IP.SockErr, buf)
+		if truncated {
+			flags |= linux.MSG_CTRUNC
+		}
 	}
 
-	return buf
+	return buf, flags, reportedLen, copyLen
 }
 
 // cmsgSpace is equivalent to CMSG_SPACE in Linux.

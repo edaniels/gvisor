@@ -82,8 +82,10 @@ func errOriginToLinux(origin tcpip.SockErrOrigin) uint8 {
 }
 
 // sockErrCmsgToLinux converts SockError control message from tcpip format to
-// Linux format.
-func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
+// Linux format for a socket of the given family. An AF_INET6 socket gets an
+// IPV6_RECVERR message even for an IPv4 error, with a v4-mapped offender when
+// one is present. The offender port is zero.
+func sockErrCmsgToLinux(family int, sockErr *tcpip.SockError) linux.SockErrCMsg {
 	if sockErr == nil {
 		return nil
 	}
@@ -96,23 +98,27 @@ func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
 		Info:   sockErr.Cause.Info(),
 	}
 
-	switch sockErr.NetProto {
-	case header.IPv4ProtocolNumber:
+	switch family {
+	case linux.AF_INET:
 		errMsg := &linux.SockErrCMsgIPv4{SockExtendedErr: ee}
 		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
-			addr, _ := ConvertAddress(linux.AF_INET, sockErr.Offender)
+			offender := sockErr.Offender
+			offender.Port = 0
+			addr, _ := ConvertAddress(linux.AF_INET, offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet)
 		}
 		return errMsg
-	case header.IPv6ProtocolNumber:
+	case linux.AF_INET6:
 		errMsg := &linux.SockErrCMsgIPv6{SockExtendedErr: ee}
 		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
-			addr, _ := ConvertAddress(linux.AF_INET6, sockErr.Offender)
+			offender := sockErr.Offender
+			offender.Port = 0
+			addr, _ := ConvertAddress(linux.AF_INET6, offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet6)
 		}
 		return errMsg
 	default:
-		panic(fmt.Sprintf("invalid net proto for creating SockErrCMsg: %d", sockErr.NetProto))
+		panic(fmt.Sprintf("invalid family for creating SockErrCMsg: %d", family))
 	}
 }
 
@@ -140,7 +146,7 @@ func NewIPControlMessages(family int, cmgs tcpip.ReceivableControlMessages) IPCo
 		PacketInfo:         packetInfoToLinux(cmgs.PacketInfo),
 		HasIPv6PacketInfo:  cmgs.HasIPv6PacketInfo,
 		OriginalDstAddress: orgDstAddr,
-		SockErr:            sockErrCmsgToLinux(cmgs.SockErr),
+		SockErr:            sockErrCmsgToLinux(family, cmgs.SockErr),
 	}
 
 	if cm.HasIPv6PacketInfo {
@@ -473,7 +479,7 @@ func Htons(v uint16) uint16 {
 // the NICID is relevant for a given IPv6 address.
 func isLinkLocal(addr tcpip.Address) bool {
 	addrBytes := addr.AsSlice()
-	return len(addrBytes) >= 2 && addrBytes[0] == 0xfe && addrBytes[1]&0xc0 == 0x80
+	return len(addrBytes) == header.IPv6AddressSize && addrBytes[0] == 0xfe && addrBytes[1]&0xc0 == 0x80
 }
 
 // ConvertAddress converts the given address to a native format.

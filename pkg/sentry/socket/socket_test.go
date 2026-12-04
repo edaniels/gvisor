@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
 func TestUnmarshalSockAddrLinkShort(t *testing.T) {
@@ -56,6 +57,26 @@ func TestUnmarshalSockAddrLinkShort(t *testing.T) {
 		if n >= ethernetLen && *got != want {
 			t.Errorf("UnmarshalSockAddr(AF_PACKET, %d bytes) = %+v, want %+v", n, *got, want)
 		}
+	}
+}
+
+// TestConvertAddressScopeID checks that only IPv6 link-local addresses carry
+// the NIC into an IPv6 socket address.
+func TestConvertAddressScopeID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		addr tcpip.Address
+		want uint32
+	}{
+		{name: "IPv4 with link-local prefix bytes", addr: tcpip.AddrFromSlice([]byte{254, 128, 0, 1}), want: 0},
+		{name: "IPv6 link-local", addr: tcpip.AddrFromSlice([]byte{254, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}), want: 123},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, _ := ConvertAddress(linux.AF_INET6, tcpip.FullAddress{Addr: tc.addr, NIC: 123})
+			if got := addr.(*linux.SockAddrInet6).Scope_id; got != tc.want {
+				t.Errorf("ConvertAddress() scope ID = %d, want %d", got, tc.want)
+			}
+		})
 	}
 }
 

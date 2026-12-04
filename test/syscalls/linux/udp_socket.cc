@@ -17,6 +17,7 @@
 #include <netinet/icmp6.h>
 #include <netinet/ip_icmp.h>
 #include <sched.h>
+#include <stdlib.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -31,12 +32,19 @@
 #include "gmock/gmock.h"
 
 #ifdef __linux__
+#include <linux/capability.h>
 #include <linux/errqueue.h>
 #include <linux/filter.h>
+#include <linux/if.h>
+#include <linux/netlink.h>
 #include <netinet/ip.h>
 #include <sys/epoll.h>
-#endif  // __linux__
+
+#include "test/syscalls/linux/socket_netlink_route_util.h"
+#include "test/syscalls/linux/socket_netlink_util.h"
+#else
 #include <net/if.h>
+#endif  // __linux__
 #include <netinet/in.h>
 #include <netinet/udp.h>
 #include <poll.h>
@@ -44,6 +52,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "absl/strings/str_format.h"
@@ -57,7 +66,11 @@
 #include "absl/time/time.h"
 #include "test/syscalls/linux/ip_socket_test_util.h"
 #include "test/syscalls/linux/unix_domain_socket_test_util.h"
+#include "test/util/cleanup.h"
 #include "test/util/file_descriptor.h"
+#include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -3261,39 +3274,170 @@ struct QueuedError {
   int level;
   int type;
   sock_extended_err err;
+  // offender is the address that follows err in the control message.
+  sockaddr_storage offender;
   // addr is the address that recvmsg returns in msg_name.
   sockaddr_storage addr;
   // payload is the original datagram returned as ordinary data.
   std::vector<char> payload;
+  int flags;
+  size_t cmsg_len;
 };
 
 // Reads the next error on fd's error queue without blocking and returns it
-// decoded. Returns EAGAIN or EWOULDBLOCK when the queue is empty, and EINVAL
-// when the read carries no error control message.
-PosixErrorOr<QueuedError> ReadQueuedError(int fd) {
+// decoded with at most control_size control bytes. Returns EAGAIN or
+// EWOULDBLOCK when the queue is empty, and EINVAL when the read carries no
+// error control message or less than a complete sock_extended_err.
+PosixErrorOr<QueuedError> ReadQueuedErrorWithControlSize(int fd,
+                                                         size_t control_size) {
   QueuedError q = {};
   char data[512];
   struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
-  char control[CMSG_SPACE(sizeof(sock_extended_err) +
-                          sizeof(struct sockaddr_in6))] = {};
+  std::vector<char> control(control_size);
   struct msghdr msg = {};
   msg.msg_name = &q.addr;
   msg.msg_namelen = sizeof(q.addr);
   msg.msg_iov = &iov;
   msg.msg_iovlen = 1;
-  msg.msg_control = control;
-  msg.msg_controllen = sizeof(control);
+  msg.msg_control = control.data();
+  msg.msg_controllen = control.size();
   const ssize_t n = RetryEINTR(recvmsg)(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT);
   RETURN_ERROR_IF_SYSCALL_FAIL(n);
   q.payload.assign(data, data + n);
   struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg);
   if (cmsg == nullptr || cmsg->cmsg_len < CMSG_LEN(sizeof(q.err))) {
-    return PosixError(EINVAL, "no error control message");
+    return PosixError(EINVAL, "no complete error control message");
   }
   q.level = cmsg->cmsg_level;
   q.type = cmsg->cmsg_type;
   memcpy(&q.err, CMSG_DATA(cmsg), sizeof(q.err));
+  memcpy(
+      &q.offender, CMSG_DATA(cmsg) + sizeof(q.err),
+      std::min(cmsg->cmsg_len - CMSG_LEN(sizeof(q.err)), sizeof(q.offender)));
+  q.flags = msg.msg_flags;
+  q.cmsg_len = cmsg->cmsg_len;
   return q;
+}
+
+PosixErrorOr<QueuedError> ReadQueuedError(int fd) {
+  return ReadQueuedErrorWithControlSize(
+      fd, CMSG_SPACE(sizeof(sock_extended_err) + sizeof(struct sockaddr_in6)));
+}
+
+// RawQueuedError preserves the observable fields and bytes of an error-queue
+// receive, including an incomplete control message.
+struct RawQueuedError {
+  int flags;
+  size_t control_len;
+  int level;
+  int type;
+  size_t cmsg_len;
+  std::vector<char> control;
+};
+
+// Reads an error with control_size control bytes and no name buffer when
+// control_size is zero. The raw result is valid even without a complete cmsg.
+PosixErrorOr<RawQueuedError> ReadRawQueuedError(int fd, size_t control_size) {
+  std::vector<char> control(control_size, 0x5a);
+  RawQueuedError q = {.level = -1, .type = -1, .control = control};
+  sockaddr_storage addr = {};
+  char data[1];
+  struct iovec iov = {.iov_base = data, .iov_len = sizeof(data)};
+  struct msghdr msg = {};
+  if (control_size != 0) {
+    msg.msg_name = &addr;
+    msg.msg_namelen = sizeof(addr);
+  }
+  msg.msg_iov = &iov;
+  msg.msg_iovlen = 1;
+  msg.msg_control = q.control.data();
+  msg.msg_controllen = q.control.size();
+  RETURN_ERROR_IF_SYSCALL_FAIL(
+      RetryEINTR(recvmsg)(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT));
+  q.flags = msg.msg_flags;
+  q.control_len = msg.msg_controllen;
+  if (struct cmsghdr* cmsg = CMSG_FIRSTHDR(&msg); cmsg != nullptr) {
+    q.level = cmsg->cmsg_level;
+    q.type = cmsg->cmsg_type;
+    q.cmsg_len = cmsg->cmsg_len;
+  }
+  return q;
+}
+
+// Creates a socket with a queued ICMP port-unreachable error from its
+// loopback peer. AF_INET6 uses a v4-mapped peer. If address is non-null, it is
+// the peer's IPv4 address and the sender explicitly binds to it. Each attempt
+// uses a newly reserved port because another socket can claim it after its
+// reservation closes.
+PosixErrorOr<FileDescriptor> NewErrorSocket(
+    int family, struct sockaddr_storage* outPeer,
+    const struct in_addr* address = nullptr) {
+  for (int attempt = 0; attempt < 10; attempt++) {
+    struct sockaddr_storage peer = {.ss_family =
+                                        static_cast<sa_family_t>(family)};
+    socklen_t peerlen = 0;
+    if (family == AF_INET) {
+      auto* addr = reinterpret_cast<struct sockaddr_in*>(&peer);
+      addr->sin_addr.s_addr =
+          address == nullptr ? htonl(INADDR_LOOPBACK) : address->s_addr;
+      peerlen = sizeof(*addr);
+    } else if (family == AF_INET6) {
+      auto* addr = reinterpret_cast<struct sockaddr_in6*>(&peer);
+      if (inet_pton(AF_INET6, "::ffff:127.0.0.1", &addr->sin6_addr) != 1) {
+        return PosixError(EINVAL, "invalid v4-mapped loopback address");
+      }
+      if (address != nullptr) {
+        memcpy(&addr->sin6_addr.s6_addr[12], address, sizeof(*address));
+      }
+      peerlen = sizeof(*addr);
+    } else {
+      return PosixError(EINVAL, "unsupported address family");
+    }
+    FileDescriptor reserved;
+    ASSIGN_OR_RETURN_ERRNO(reserved, Socket(family, SOCK_DGRAM, IPPROTO_UDP));
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        bind(reserved.get(), AsSockAddr(&peer), peerlen));
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        getsockname(reserved.get(), AsSockAddr(&peer), &peerlen));
+    FileDescriptor s;
+    ASSIGN_OR_RETURN_ERRNO(s, Socket(family, SOCK_DGRAM, IPPROTO_UDP));
+    RETURN_IF_ERRNO(SetRecvErr(s.get(), AF_INET));
+    if (address != nullptr) {
+      struct sockaddr_storage source = peer;
+      SetPort(&source, 0);
+      RETURN_ERROR_IF_SYSCALL_FAIL(bind(s.get(), AsSockAddr(&source), peerlen));
+    }
+    RETURN_ERROR_IF_SYSCALL_FAIL(connect(s.get(), AsSockAddr(&peer), peerlen));
+    struct sockaddr_storage source = {};
+    socklen_t sourceLen = sizeof(source);
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        getsockname(s.get(), AsSockAddr(&source), &sourceLen));
+    if (*Port(&source) == *Port(&peer)) {
+      continue;
+    }
+    reserved.reset();
+    char data[10] = {};
+    RETURN_ERROR_IF_SYSCALL_FAIL(send(s.get(), data, sizeof(data), 0));
+    struct pollfd pfd = {.fd = s.get(), .events = POLLIN};
+    RETURN_ERROR_IF_SYSCALL_FAIL(
+        RetryEINTR(poll)(&pfd, 1, IcmpTimeoutMillis()));
+    if (pfd.revents & POLLERR) {
+      *outPeer = peer;
+      return s;
+    }
+  }
+  return PosixError(EAGAIN, "no queued ICMP error");
+}
+
+PosixErrorOr<FileDescriptor> NewV4MappedErrorSocket(
+    struct sockaddr_in6* outPeer, const struct in_addr* address = nullptr) {
+  struct sockaddr_storage peer = {};
+  PosixErrorOr<FileDescriptor> s = NewErrorSocket(AF_INET6, &peer, address);
+  if (!s.ok()) {
+    return s.error();
+  }
+  memcpy(outPeer, &peer, sizeof(*outPeer));
+  return s;
 }
 
 // A write too large for one IP packet queues an EMSGSIZE error with
@@ -3414,6 +3558,335 @@ TEST_P(UdpSocketTest, SegmentLoopbackErrorIsAggregate) {
     EXPECT_EQ(q.payload[i], static_cast<char>(i)) << "byte " << i;
   }
   EXPECT_EQ(ReadQueuedError(sock_.get()).error().errno_value(), EAGAIN);
+}
+
+// A local EMSGSIZE error for a v4-mapped destination uses the AF_INET6 ABI,
+// including the socket's IPv6 error control message and mapped sockaddr_in6.
+TEST_P(UdpSocketTest, V4MappedLocalMessageTooLongUsesIPv6Format) {
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "Only AF_INET6 sockets have v4-mapped peers";
+  }
+  struct sockaddr_in6 peer = {.sin6_family = AF_INET6};
+  peer.sin6_port = htons(4242);
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:127.0.0.1", &peer.sin6_addr), 1);
+  FileDescriptor s =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP));
+  ASSERT_NO_ERRNO(SetRecvErr(s.get(), AF_INET));
+  ASSERT_THAT(connect(s.get(), AsSockAddr(&peer), sizeof(peer)),
+              SyscallSucceeds());
+  std::vector<char> data(OversizedWriteLength(AF_INET));
+  EXPECT_THAT(send(s.get(), data.data(), data.size(), 0),
+              SyscallFailsWithErrno(EMSGSIZE));
+
+  QueuedError q = ASSERT_NO_ERRNO_AND_VALUE(ReadQueuedError(s.get()));
+  EXPECT_EQ(q.level, SOL_IPV6);
+  EXPECT_EQ(q.type, IPV6_RECVERR);
+  EXPECT_EQ(q.err.ee_errno, EMSGSIZE);
+  EXPECT_EQ(q.err.ee_origin, SO_EE_ORIGIN_LOCAL);
+  ASSERT_EQ(q.addr.ss_family, AF_INET6);
+  auto* addr = reinterpret_cast<struct sockaddr_in6*>(&q.addr);
+  EXPECT_EQ(memcmp(&addr->sin6_addr, &peer.sin6_addr, sizeof(in6_addr)), 0);
+  EXPECT_EQ(addr->sin6_port, peer.sin6_port);
+  EXPECT_EQ(addr->sin6_scope_id, 0);
+  auto* offender = reinterpret_cast<struct sockaddr_in6*>(&q.offender);
+  EXPECT_EQ(offender->sin6_family, AF_UNSPEC);
+  EXPECT_EQ(offender->sin6_port, 0);
+  EXPECT_EQ(offender->sin6_flowinfo, 0);
+  EXPECT_EQ(memcmp(&offender->sin6_addr, &in6addr_any, sizeof(in6_addr)), 0);
+  EXPECT_EQ(offender->sin6_scope_id, 0);
+}
+
+// An AF_INET6 socket reports the errors of its IPv4 traffic, which IP_RECVERR
+// enables, in IPV6_RECVERR control messages with v4-mapped addresses.
+TEST_P(UdpSocketTest, V4MappedErrorsUseIPv6ControlMessages) {
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "Only AF_INET6 sockets have v4-mapped peers";
+  }
+  struct sockaddr_in6 peer = {.sin6_family = AF_INET6};
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:127.0.0.1", &peer.sin6_addr), 1);
+
+  struct Case {
+    const char* name;
+    int want_offender_family;
+    size_t control_size;
+    bool want_truncated;
+  };
+  const Case cases[] = {
+      {"port unreachable", AF_INET6, 64, false},
+      {"truncated port unreachable", AF_INET6, 48, true},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    peer.sin6_port = 0;
+    FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(NewV4MappedErrorSocket(&peer));
+    QueuedError q = ASSERT_NO_ERRNO_AND_VALUE(
+        ReadQueuedErrorWithControlSize(s.get(), c.control_size));
+    EXPECT_EQ(q.level, SOL_IPV6);
+    EXPECT_EQ(q.type, IPV6_RECVERR);
+    EXPECT_EQ(q.err.ee_errno, ECONNREFUSED);
+    EXPECT_EQ(q.err.ee_origin, SO_EE_ORIGIN_ICMP);
+    EXPECT_EQ(q.offender.ss_family, c.want_offender_family);
+    EXPECT_EQ((q.flags & MSG_CTRUNC) != 0, c.want_truncated);
+    if (!c.want_truncated && c.want_offender_family == AF_INET6) {
+      auto* offender = reinterpret_cast<struct sockaddr_in6*>(&q.offender);
+      EXPECT_EQ(memcmp(&offender->sin6_addr, &peer.sin6_addr, sizeof(in6_addr)),
+                0);
+      EXPECT_EQ(offender->sin6_scope_id, 0);
+    }
+    ASSERT_EQ(q.addr.ss_family, AF_INET6);
+    auto* addr = reinterpret_cast<struct sockaddr_in6*>(&q.addr);
+    EXPECT_EQ(memcmp(&addr->sin6_addr, &peer.sin6_addr, sizeof(in6_addr)), 0);
+    EXPECT_EQ(addr->sin6_port, peer.sin6_port);
+    EXPECT_EQ(addr->sin6_scope_id, 0);
+  }
+}
+
+// Checks an ICMP error sent between mapped AF_INET6 sockets bound to
+// 254.128.0.1. Returns EINVAL if an address or scope ID differs from Linux.
+PosixError CheckV4MappedErrorScopeIDsIgnoreIPv4AddressBytes() {
+  // Don't do cooperative save/restore because netstack state is not restored.
+  const DisableSave ds;
+  FileDescriptor nlsk;
+  ASSIGN_OR_RETURN_ERRNO(nlsk, NetlinkBoundSocket(NETLINK_ROUTE));
+  Link loopback;
+  ASSIGN_OR_RETURN_ERRNO(loopback, LoopbackLink());
+  RETURN_IF_ERRNO(LinkChangeFlags(loopback.index, IFF_UP, IFF_UP));
+  struct in_addr address = {};
+  if (inet_pton(AF_INET, "254.128.0.1", &address) != 1) {
+    return PosixError(EINVAL, "invalid IPv4 address");
+  }
+  RETURN_IF_ERRNO(LinkAddLocalAddr(nlsk, loopback.index, AF_INET,
+                                   /*prefixlen=*/32, &address,
+                                   sizeof(address)));
+  Cleanup remove_address = Cleanup([&] {
+    TEST_CHECK_NO_ERRNO(LinkDelLocalAddr(nlsk, loopback.index, AF_INET,
+                                         /*prefixlen=*/32, &address,
+                                         sizeof(address)));
+  });
+
+  struct sockaddr_in6 peer = {};
+  FileDescriptor s;
+  ASSIGN_OR_RETURN_ERRNO(s, NewV4MappedErrorSocket(&peer, &address));
+  QueuedError q;
+  ASSIGN_OR_RETURN_ERRNO(q, ReadQueuedError(s.get()));
+  if (q.addr.ss_family != AF_INET6 || q.offender.ss_family != AF_INET6) {
+    return PosixError(EINVAL, "error address is not AF_INET6");
+  }
+  auto* destination = reinterpret_cast<struct sockaddr_in6*>(&q.addr);
+  auto* offender = reinterpret_cast<struct sockaddr_in6*>(&q.offender);
+  if (memcmp(&destination->sin6_addr, &peer.sin6_addr, sizeof(in6_addr)) != 0 ||
+      memcmp(&offender->sin6_addr, &peer.sin6_addr, sizeof(in6_addr)) != 0) {
+    return PosixError(EINVAL, "error address differs from the peer");
+  }
+  if (destination->sin6_scope_id != 0 || offender->sin6_scope_id != 0) {
+    return PosixError(
+        EINVAL,
+        absl::StrFormat("destination scope ID = %u and offender scope ID = %u, "
+                        "want both 0",
+                        destination->sin6_scope_id, offender->sin6_scope_id));
+  }
+  return NoError();
+}
+
+constexpr char kScopeIDChildEnv[] = "GVISOR_AF_INET6_SCOPE_COMPLETION";
+constexpr char kScopeIDCompletionByte = 0x5a;
+
+// WriteScopeIDCompletion writes the byte that proves the isolated child ran the
+// scope-ID checks.
+PosixError WriteScopeIDCompletion(int fd) {
+  const ssize_t n = RetryEINTR(write)(fd, &kScopeIDCompletionByte,
+                                      sizeof(kScopeIDCompletionByte));
+  if (n == sizeof(kScopeIDCompletionByte)) {
+    return NoError();
+  }
+  if (n < 0) {
+    return PosixError(errno, "completion write failed");
+  }
+  return PosixError(EIO, "short completion write");
+}
+
+// CheckV4MappedErrorScopeIDsInIsolatedChild runs in a new process, opens the
+// completion file before entering a new user namespace and checks the error in
+// new user and network namespaces.
+PosixError CheckV4MappedErrorScopeIDsInIsolatedChild(
+    const char* completionPath) {
+  FileDescriptor completion;
+  ASSIGN_OR_RETURN_ERRNO(completion, Open(completionPath, O_WRONLY | O_TRUNC));
+  if (unshare(CLONE_NEWUSER | CLONE_NEWNET) != 0) {
+    return PosixError(errno, "unshare user and network namespaces failed");
+  }
+  RETURN_IF_ERRNO(CheckV4MappedErrorScopeIDsIgnoreIPv4AddressBytes());
+  return WriteScopeIDCompletion(completion.get());
+}
+
+// IPv4 destination and offender addresses have no IPv6 scope ID, including
+// when their first bytes resemble an IPv6 link-local prefix.
+TEST_P(UdpSocketTest, V4MappedErrorScopeIDsIgnoreIPv4AddressBytes) {
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "Only AF_INET6 sockets have v4-mapped peers";
+  }
+  if (const char* completionPath = getenv(kScopeIDChildEnv)) {
+    EXPECT_NO_ERRNO(CheckV4MappedErrorScopeIDsInIsolatedChild(completionPath));
+    return;
+  }
+  if (GvisorPlatform() == Platform::kNative) {
+    char completionPath[] = "/tmp/gvisor-af-inet6-scope-XXXXXX";
+    FileDescriptor completion(mkstemp(completionPath));
+    ASSERT_GE(completion.get(), 0) << strerror(errno);
+    Cleanup removeCompletion = Cleanup(
+        [&] { EXPECT_THAT(unlink(completionPath), SyscallSucceeds()); });
+
+    const auto* testInfo =
+        ::testing::UnitTest::GetInstance()->current_test_info();
+    ASSERT_NE(testInfo, nullptr);
+    const std::string filter = absl::StrFormat(
+        "--gtest_filter=%s.%s", testInfo->test_suite_name(), testInfo->name());
+    const std::string childEnv =
+        absl::StrFormat("%s=%s", kScopeIDChildEnv, completionPath);
+    pid_t child = -1;
+    int execveErrno = 0;
+    Cleanup killChild = ASSERT_NO_ERRNO_AND_VALUE(
+        ForkAndExec("/proc/self/exe", {"/proc/self/exe", filter}, {childEnv},
+                    &child, &execveErrno));
+    ASSERT_GT(child, 0);
+    ASSERT_EQ(execveErrno, 0);
+
+    int status = 0;
+    ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+                SyscallSucceedsWithValue(child));
+    killChild.Release();
+    ASSERT_EQ(status, 0);
+
+    char result[2];
+    ASSERT_THAT(RetryEINTR(pread)(completion.get(), result, sizeof(result), 0),
+                SyscallSucceedsWithValue(1));
+    EXPECT_EQ(result[0], kScopeIDCompletionByte);
+    return;
+  }
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  EXPECT_NO_ERRNO(CheckV4MappedErrorScopeIDsIgnoreIPv4AddressBytes());
+}
+
+// AF_INET6 error messages retain their metadata prefix and exact ancillary
+// lengths at control-buffer boundaries, including no name or control buffer.
+TEST_P(UdpSocketTest, V4MappedErrorControlBufferBoundaries) {
+  if (GetParam() != AF_INET6) {
+    GTEST_SKIP() << "Only AF_INET6 sockets have v4-mapped peers";
+  }
+  struct sockaddr_in6 peer = {};
+  FileDescriptor referenceSocket =
+      ASSERT_NO_ERRNO_AND_VALUE(NewV4MappedErrorSocket(&peer));
+  RawQueuedError reference =
+      ASSERT_NO_ERRNO_AND_VALUE(ReadRawQueuedError(referenceSocket.get(), 64));
+  ASSERT_EQ(reference.control_len, 64);
+  ASSERT_EQ(reference.cmsg_len, 60);
+  for (size_t i = 60; i < reference.control.size(); i++) {
+    EXPECT_EQ(reference.control[i], 0x5a) << "offset " << i;
+  }
+
+  for (size_t size = 0; size <= 65; size++) {
+    SCOPED_TRACE(size);
+    FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(NewV4MappedErrorSocket(&peer));
+    RawQueuedError q =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadRawQueuedError(s.get(), size));
+    const size_t wantControlLen =
+        size < CMSG_LEN(0) ? 0 : std::min(size, size_t{64});
+    const size_t wantCmsgLen =
+        size < CMSG_LEN(0) ? 0 : std::min(size, size_t{60});
+    EXPECT_EQ(q.control_len, wantControlLen);
+    EXPECT_EQ(q.cmsg_len, wantCmsgLen);
+    EXPECT_NE(q.flags & MSG_ERRQUEUE, 0);
+    EXPECT_NE(q.flags & MSG_TRUNC, 0);
+    EXPECT_EQ((q.flags & MSG_CTRUNC) != 0, size < 60);
+    if (size < CMSG_LEN(0)) {
+      EXPECT_EQ(q.level, -1);
+      EXPECT_EQ(q.type, -1);
+      continue;
+    }
+    EXPECT_EQ(q.level, reference.level);
+    EXPECT_EQ(q.type, reference.type);
+    const size_t errorSize =
+        std::min(size - CMSG_LEN(0), sizeof(sock_extended_err));
+    ASSERT_LE(CMSG_LEN(0) + errorSize, q.control.size());
+    EXPECT_EQ(memcmp(q.control.data() + CMSG_LEN(0),
+                     reference.control.data() + CMSG_LEN(0), errorSize),
+              0);
+    const size_t offenderOffset = CMSG_LEN(0) + sizeof(sock_extended_err);
+    const size_t offenderSize =
+        size > offenderOffset
+            ? std::min(size - offenderOffset, sizeof(sockaddr_in6))
+            : 0;
+    const size_t familySize = std::min(offenderSize, sizeof(sa_family_t));
+    if (familySize != 0) {
+      EXPECT_EQ(memcmp(q.control.data() + offenderOffset,
+                       reference.control.data() + offenderOffset, familySize),
+                0);
+    }
+    if (offenderSize > sizeof(sa_family_t)) {
+      const size_t portOffset = offenderOffset + sizeof(sa_family_t);
+      const size_t portSize =
+          std::min(offenderSize - sizeof(sa_family_t), sizeof(peer.sin6_port));
+      if (portSize == sizeof(peer.sin6_port)) {
+        uint16_t offenderPort = 0;
+        memcpy(&offenderPort, q.control.data() + portOffset,
+               sizeof(offenderPort));
+        EXPECT_EQ(offenderPort, 0);
+      }
+      EXPECT_EQ(memcmp(q.control.data() + portOffset,
+                       reference.control.data() + portOffset, portSize),
+                0);
+    }
+    if (offenderSize > sizeof(sa_family_t) + sizeof(peer.sin6_port)) {
+      const size_t remainderOffset =
+          offenderOffset + sizeof(sa_family_t) + sizeof(peer.sin6_port);
+      const size_t remainderSize =
+          offenderSize - sizeof(sa_family_t) - sizeof(peer.sin6_port);
+      EXPECT_EQ(
+          memcmp(q.control.data() + remainderOffset,
+                 reference.control.data() + remainderOffset, remainderSize),
+          0);
+    }
+    for (size_t i = 60; i < std::min(size, size_t{64}); i++) {
+      EXPECT_EQ(q.control[i], 0x5a) << "offset " << i;
+    }
+  }
+}
+
+TEST_P(UdpSocketTest, IPv4ICMPClearsOffenderPort) {
+  if (GetParam() != AF_INET) {
+    GTEST_SKIP() << "This checks the AF_INET ICMP offender";
+  }
+  struct sockaddr_storage peer = {};
+  FileDescriptor s = ASSERT_NO_ERRNO_AND_VALUE(NewErrorSocket(AF_INET, &peer));
+  QueuedError q = ASSERT_NO_ERRNO_AND_VALUE(ReadQueuedError(s.get()));
+  EXPECT_EQ(q.level, SOL_IP);
+  EXPECT_EQ(q.type, IP_RECVERR);
+  ASSERT_EQ(q.offender.ss_family, AF_INET);
+  auto* offender = reinterpret_cast<struct sockaddr_in*>(&q.offender);
+  EXPECT_EQ(offender->sin_port, 0);
+}
+
+// A complete AF_INET error control message is already aligned and does not
+// grow into unused control-buffer capacity.
+TEST_P(UdpSocketTest, IPv4ErrorControlBufferRetainsAlignedLength) {
+  if (GetParam() != AF_INET) {
+    GTEST_SKIP() << "This checks the AF_INET error layout";
+  }
+  ASSERT_NO_ERRNO(BindLoopback());
+  ASSERT_THAT(connect(sock_.get(), bind_addr_, addrlen_), SyscallSucceeds());
+  ASSERT_NO_ERRNO(SetRecvErr(sock_.get(), AF_INET));
+  std::vector<char> data(OversizedWriteLength(AF_INET));
+  for (size_t controlSize :
+       {size_t{48}, size_t{49}, size_t{50}, size_t{64}, size_t{65}}) {
+    SCOPED_TRACE(controlSize);
+    EXPECT_THAT(send(sock_.get(), data.data(), data.size(), 0),
+                SyscallFailsWithErrno(EMSGSIZE));
+    RawQueuedError q =
+        ASSERT_NO_ERRNO_AND_VALUE(ReadRawQueuedError(sock_.get(), controlSize));
+    EXPECT_EQ(q.control_len, 48);
+    EXPECT_EQ(q.cmsg_len, 48);
+    EXPECT_EQ(q.flags & MSG_CTRUNC, 0);
+  }
 }
 
 #endif  // __linux__
