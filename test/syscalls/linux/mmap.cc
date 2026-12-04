@@ -687,6 +687,15 @@ TEST_F(MMapTest, MprotectProtNone) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI
+#if defined(__clang__) && !defined(__apple_build_version__) && \
+    __clang_major__ >= 16
+__attribute__((no_sanitize("kcfi")))
+#endif
+uint32_t CallFunc(uint32_t (*func)(void)) {
+  return func();
+}
+
 enum class Access { kRead, kWrite, kExecute };
 
 // Returns the si_code of the SIGSEGV raised by accessing addr, or 0 if the
@@ -708,7 +717,7 @@ int SigsegvCode(void* addr, Access access) {
         *static_cast<volatile char*>(addr) = 1;
         break;
       case Access::kExecute:
-        reinterpret_cast<void (*)()>(addr)();
+        CallFunc(reinterpret_cast<uint32_t (*)()>(addr));
         break;
     }
   }
@@ -768,10 +777,6 @@ const uint8_t machine_code[] = {
     0x82, 0x80               // ret
 };
 #endif
-
-ABSL_ATTRIBUTE_NO_SANITIZE_CFI uint32_t CallFunc(uint32_t (*func)(void)) {
-  return func();
-}
 
 // PROT_EXEC allows code execution
 TEST_F(MMapTest, ProtExec) {
