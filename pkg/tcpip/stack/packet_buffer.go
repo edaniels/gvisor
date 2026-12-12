@@ -135,6 +135,14 @@ type PacketBuffer struct {
 	// indicates no valid hash has been set.
 	Hash uint32
 
+	// GROSegmentSize is the payload size of the TCP segments that GRO
+	// coalesced into an incoming packet, or zero.
+	GROSegmentSize uint16
+
+	// GRODatagramSize is the payload size of the UDP datagrams that GRO
+	// coalesced behind an incoming packet's own UDP header, or zero.
+	GRODatagramSize uint16
+
 	// Owner is implemented by task to get the uid and gid.
 	// Only set for locally generated packets.
 	Owner tcpip.PacketOwner
@@ -166,10 +174,6 @@ type PacketBuffer struct {
 	// RXChecksumValidated indicates that checksum verification may be
 	// safely skipped.
 	RXChecksumValidated bool
-
-	// GROSegmentSize is the payload size of the TCP segments that GRO
-	// coalesced into an incoming packet, or zero.
-	GROSegmentSize uint16
 
 	// NetworkPacketInfo holds an incoming packet's network-layer information.
 	NetworkPacketInfo NetworkPacketInfo
@@ -409,6 +413,7 @@ func (pk *PacketBuffer) Clone() *PacketBuffer {
 	newPk.InputNICID = pk.InputNICID
 	newPk.RXChecksumValidated = pk.RXChecksumValidated
 	newPk.GROSegmentSize = pk.GROSegmentSize
+	newPk.GRODatagramSize = pk.GRODatagramSize
 	newPk.NetworkPacketInfo = pk.NetworkPacketInfo
 	newPk.tuple = pk.tuple
 	newPk.InitRefs()

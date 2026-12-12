@@ -20,6 +20,7 @@ package fdbased
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -834,6 +835,337 @@ func TestDispatchPacketFormat(t *testing.T) {
 				t.Errorf("pkt.GROSegmentSize = %d, want %d", pkt.GROSegmentSize, wantGROSegmentSize)
 			}
 		})
+	}
+}
+
+// hostGSOFrame returns an Ethernet frame with an IP header of the given version
+// and transport protocol, followed by payloadSize zero bytes. An IPv4 header
+// carries ipv4Options.
+func hostGSOFrame(version int, protocol tcpip.TransportProtocolNumber, payloadSize int, ipv4Options ...header.IPv4SerializableOption) []byte {
+	eth := []byte{1, 2, 3, 4, 5, 60, 1, 2, 3, 4, 5, 61, 0x08, 0x00}
+	var ip []byte
+	switch version {
+	case header.IPv4Version:
+		opts := header.IPv4OptionsSerializer(ipv4Options)
+		ip = make([]byte, header.IPv4MinimumSize+int(opts.Length()))
+		header.IPv4(ip).Encode(&header.IPv4Fields{
+			TotalLength: uint16(len(ip) + payloadSize),
+			TTL:         64,
+			Protocol:    uint8(protocol),
+			SrcAddr:     netip.MustParseAddr("10.0.0.1"),
+			DstAddr:     netip.MustParseAddr("10.0.0.2"),
+			Options:     opts,
+		})
+	case header.IPv6Version:
+		eth[12], eth[13] = 0x86, 0xdd
+		ip = make([]byte, header.IPv6MinimumSize)
+		header.IPv6(ip).Encode(&header.IPv6Fields{
+			PayloadLength:     uint16(payloadSize),
+			TransportProtocol: protocol,
+			HopLimit:          64,
+			SrcAddr:           netip.MustParseAddr("fd00::1"),
+			DstAddr:           netip.MustParseAddr("fd00::2"),
+		})
+	}
+	return slices.Concat(eth, ip, make([]byte, payloadSize))
+}
+
+type ipv6ExtHdrSpec struct {
+	id   header.IPv6ExtensionHeaderIdentifier
+	size int
+}
+
+// hostGSOFrameWithIPv6ExtHdrs returns an Ethernet frame carrying an IPv6 header
+// followed by extHdrs, then payloadSize zero bytes for protocol.
+func hostGSOFrameWithIPv6ExtHdrs(protocol tcpip.TransportProtocolNumber, payloadSize int, extHdrs ...ipv6ExtHdrSpec) []byte {
+	extTotal := 0
+	for _, eh := range extHdrs {
+		extTotal += eh.size
+	}
+	firstNext := protocol
+	if len(extHdrs) > 0 {
+		firstNext = tcpip.TransportProtocolNumber(extHdrs[0].id)
+	}
+	frame := hostGSOFrame(header.IPv6Version, firstNext, extTotal+payloadSize)
+	offset := header.EthernetMinimumSize + header.IPv6MinimumSize
+	for i, eh := range extHdrs {
+		next := protocol
+		if i+1 < len(extHdrs) {
+			next = tcpip.TransportProtocolNumber(extHdrs[i+1].id)
+		}
+		buf := frame[offset : offset+eh.size]
+		buf[0] = uint8(next)
+		if eh.id != header.IPv6FragmentExtHdrIdentifier {
+			buf[1] = uint8(eh.size/8 - 1)
+		}
+		offset += eh.size
+	}
+	return frame
+}
+
+// hostGSOIPv4Fragment returns an Ethernet frame carrying an IPv4 UDP fragment
+// with the given flags and fragment offset.
+func hostGSOIPv4Fragment(flags uint8, fragmentOffset uint16, payloadSize int) []byte {
+	eth := []byte{1, 2, 3, 4, 5, 60, 1, 2, 3, 4, 5, 61, 0x08, 0x00}
+	ip := make([]byte, header.IPv4MinimumSize)
+	header.IPv4(ip).Encode(&header.IPv4Fields{
+		TotalLength:    uint16(len(ip) + payloadSize),
+		ID:             1,
+		Flags:          flags,
+		FragmentOffset: fragmentOffset,
+		TTL:            64,
+		Protocol:       uint8(header.UDPProtocolNumber),
+		SrcAddr:        netip.MustParseAddr("10.0.0.1"),
+		DstAddr:        netip.MustParseAddr("10.0.0.2"),
+	})
+	return slices.Concat(eth, ip, make([]byte, payloadSize))
+}
+
+// TestDispatchHostGRODatagramSize checks the TCP segment and UDP datagram sizes
+// that dispatchers record for packets that the host coalesced, as Linux
+// describes them in the virtioNetHdr of a packet socket.
+func TestDispatchHostGRODatagramSize(t *testing.T) {
+	// Offsets of headers in an Ethernet frame with an IPv4 header. A VXLAN
+	// packet carries an Ethernet frame behind its UDP and VXLAN headers.
+	const (
+		udpV4     = header.EthernetMinimumSize + header.IPv4MinimumSize
+		udpV6     = header.EthernetMinimumSize + header.IPv6MinimumSize
+		innerIPv4 = udpV4 + header.UDPMinimumSize + 8 + header.EthernetMinimumSize
+		innerL4   = innerIPv4 + header.IPv4MinimumSize
+	)
+	// An extension header sized so csumStart fits in BufConfig[0] while
+	// csumStart+header.UDPMinimumSize crosses into the next view.
+	extHdrAtFirstViewBoundary := (BufConfig[0] - udpV6) &^ 7
+	// Two chained extension headers whose second header starts past BufConfig[0],
+	// so pulling up the second header merges views unless rejected beforehand.
+	chainedExtPastFirstView := []ipv6ExtHdrSpec{
+		{id: header.IPv6DestinationOptionsExtHdrIdentifier, size: 80},
+		{id: header.IPv6DestinationOptionsExtHdrIdentifier, size: 8},
+	}
+	malformedIHL4 := hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000)
+	malformedIHL4[header.EthernetMinimumSize] = 0x44
+	truncatedExtHdr := hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, ipv6ExtHdrSpec{
+		id:   header.IPv6DestinationOptionsExtHdrIdentifier,
+		size: 16,
+	})
+	for _, test := range []struct {
+		name          string
+		vnetHdr       virtioNetHdr
+		frame         []byte
+		noLinkHeader  bool
+		wantSegment   uint16
+		wantDatagram  uint16
+		wantFirstView int
+	}{
+		{
+			name:          "UDPv4",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4, csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			// IP_OPTIONS with a Router Alert option makes the IPv4 header 24 bytes.
+			name:          "UDPv4 with options",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4 + 4, csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000, &header.IPv4SerializableRouterAlertOption{}),
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv4 without link header",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: header.IPv4MinimumSize, csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000)[header.EthernetMinimumSize:],
+			noLinkHeader:  true,
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6, csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv6Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6 with hop-by-hop options",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 8, csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, ipv6ExtHdrSpec{id: header.IPv6HopByHopOptionsExtHdrIdentifier, size: 8}),
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6 with routing header",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 16, csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, ipv6ExtHdrSpec{id: header.IPv6RoutingExtHdrIdentifier, size: 16}),
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6 with destination options at first view boundary",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: uint16(udpV6 + extHdrAtFirstViewBoundary), csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, ipv6ExtHdrSpec{id: header.IPv6DestinationOptionsExtHdrIdentifier, size: extHdrAtFirstViewBoundary}),
+			wantDatagram:  1000,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:    "UDPv6 with chained extension headers past first view",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 104, csumOffset: 6},
+			frame: hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000,
+				ipv6ExtHdrSpec{id: header.IPv6HopByHopOptionsExtHdrIdentifier, size: 80},
+				ipv6ExtHdrSpec{id: header.IPv6RoutingExtHdrIdentifier, size: 16},
+				ipv6ExtHdrSpec{id: header.IPv6DestinationOptionsExtHdrIdentifier, size: 8},
+			),
+			wantDatagram: 1000,
+		},
+		{
+			name:          "UDPv6 with fragment header",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 8, csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, ipv6ExtHdrSpec{id: header.IPv6FragmentExtHdrIdentifier, size: 8}),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6 with truncated extension header",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 8, csumOffset: 6},
+			frame:         truncatedExtHdr,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6 with destination options and checksum start past first view",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: uint16(BufConfig[0] + 64), csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, ipv6ExtHdrSpec{id: header.IPv6DestinationOptionsExtHdrIdentifier, size: 8}),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDPv6 tunnel with csumStart past first view",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: uint16(BufConfig[0] + 4), csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv6Version, header.UDPProtocolNumber, header.UDPMinimumSize+3200),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDP in VXLAN",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: uint16(BufConfig[0] + 64), csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, innerL4-udpV4+header.UDPMinimumSize+3000),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:        "TCP in VXLAN",
+			vnetHdr:     virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_TCPV4, gsoSize: 1448, csumStart: innerL4, csumOffset: 16},
+			frame:       hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, innerL4-udpV4+header.TCPMinimumSize+3*1448),
+			wantSegment: 1448,
+		},
+		{
+			name:          "UDP without checksum to complete",
+			vnetHdr:       virtioNetHdr{flags: 2 /* VIRTIO_NET_HDR_F_DATA_VALID */, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 88, csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, chainedExtPastFirstView...),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDP with the checksum offset of TCP",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 88, csumOffset: 16},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, chainedExtPastFirstView...),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "UDP with zero gsoSize",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 0, csumStart: udpV6 + 88, csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize+3000, chainedExtPastFirstView...),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:    "UDP GSO type on TCP",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4, csumOffset: 6},
+			frame:   hostGSOFrame(header.IPv4Version, header.TCPProtocolNumber, header.UDPMinimumSize+3000),
+		},
+		{
+			name:          "IPv4 first fragment",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 500, csumStart: udpV4, csumOffset: 6},
+			frame:         hostGSOIPv4Fragment(header.IPv4FlagMoreFragments, 0, header.UDPMinimumSize+1000),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "IPv4 non-first fragment",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 500, csumStart: udpV4, csumOffset: 6},
+			frame:         hostGSOIPv4Fragment(0, 1008, 1000),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "IPv4 header shorter than minimum",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: header.EthernetMinimumSize + 16, csumOffset: 6},
+			frame:         malformedIHL4,
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "truncated UDP header",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 88, csumOffset: 6},
+			frame:         hostGSOFrameWithIPv6ExtHdrs(header.UDPProtocolNumber, header.UDPMinimumSize-1, chainedExtPastFirstView...),
+			wantFirstView: BufConfig[0],
+		},
+		{
+			name:          "csumStart inside link header",
+			vnetHdr:       virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: header.EthernetMinimumSize - 1, csumOffset: 6},
+			frame:         hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+			wantFirstView: BufConfig[0],
+		},
+	} {
+		for _, dispatcher := range []struct {
+			name string
+			new  func(fd int, e *endpoint, opts *Options) (linkDispatcher, error)
+		}{
+			{name: "readV", new: newReadVDispatcher},
+			{name: "recvMMsg", new: newRecvMMsgDispatcher},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", test.name, dispatcher.name), func(t *testing.T) {
+				fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(fds[0])
+				defer unix.Close(fds[1])
+				if err := unix.Sendmsg(fds[1], slices.Concat(test.vnetHdr.marshal(), test.frame), nil, nil, 0); err != nil {
+					t.Fatal(err)
+				}
+
+				sink := &fakeNetworkDispatcher{}
+				ep := &endpoint{
+					dispatcher: sink,
+					gsoKind:    stack.HostGSOSupported,
+				}
+				if !test.noLinkHeader {
+					ep.addr = tcpip.LinkAddress(test.frame[:header.EthernetAddressSize])
+					ep.hdrSize = header.EthernetMinimumSize
+				}
+				d, err := dispatcher.new(fds[0], ep, &Options{ProcessorsPerChannel: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.close()
+				defer d.release()
+				if ok, err := d.dispatch(); !ok || err != nil {
+					t.Fatalf("d.dispatch() = %v, %v", ok, err)
+				}
+				if got := len(sink.pkts); got != 1 {
+					t.Fatalf("len(sink.pkts) = %d, want 1", got)
+				}
+				pkt := sink.pkts[0]
+				defer pkt.DecRef()
+				if pkt.GROSegmentSize != test.wantSegment {
+					t.Errorf("pkt.GROSegmentSize = %d, want %d", pkt.GROSegmentSize, test.wantSegment)
+				}
+				if pkt.GRODatagramSize != test.wantDatagram {
+					t.Errorf("pkt.GRODatagramSize = %d, want %d", pkt.GRODatagramSize, test.wantDatagram)
+				}
+				if test.wantFirstView > 0 {
+					vl, _ := pkt.AsViewList()
+					if vl.Empty() {
+						t.Fatalf("empty view list, want first view size %d", test.wantFirstView)
+					}
+					if got := vl.Front().Size(); got != test.wantFirstView {
+						t.Errorf("first view size = %d, want %d", got, test.wantFirstView)
+					}
+				}
+			})
+		}
 	}
 }
 

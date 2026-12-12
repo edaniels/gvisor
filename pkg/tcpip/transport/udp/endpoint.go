@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -47,7 +48,14 @@ type udpPacket struct {
 	tosOrTClass uint8
 	// ttlOrHopLimit stores either the TTL for IPv4 or the HopLimit for IPv6
 	ttlOrHopLimit uint8
+	// experimentOptionValue stores the IP experiment option value from the
+	// network header, or zero if none was present.
+	experimentOptionValue uint16
 }
+
+// udpMaxSegments matches Linux's UDP_MAX_SEGMENTS, the maximum number of
+// datagrams in a single coalesced UDP packet.
+const udpMaxSegments = 128
 
 // endpoint represents a UDP endpoint. This struct serves as the interface
 // between users of the endpoint and the protocol implementation; it is legal to
@@ -330,8 +338,11 @@ func (e *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResult
 		res.RemoteAddr = p.senderAddress
 	}
 	if opts.NeedReceivedExperimentOption {
-		expOptVal, _ := p.pkt.ExperimentOptionValue()
-		res.ReceivedExperimentOption = expOptVal
+		if p.pkt.HeaderSize() > 0 {
+			res.ReceivedExperimentOption, _ = p.pkt.ExperimentOptionValue()
+		} else {
+			res.ReceivedExperimentOption = p.experimentOptionValue
+		}
 	}
 
 	n, err := p.pkt.Data().ReadTo(dst, opts.Peek)
@@ -976,13 +987,15 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	// Get the header then trim it from the view.
 	hdr := header.UDP(pkt.TransportHeader().Slice())
 	netHdr := pkt.Network()
+	payloadSize := pkt.Data().Size()
+	dstAddr := netHdr.DestinationAddress()
 	lengthValid, csumValid := header.UDPValid(
 		hdr,
 		func() uint16 { return pkt.Data().Checksum() },
-		uint16(pkt.Data().Size()),
+		uint16(payloadSize),
 		pkt.NetworkProtocolNumber,
 		netHdr.SourceAddress(),
-		netHdr.DestinationAddress(),
+		dstAddr,
 		pkt.RXChecksumValidated)
 	if !lengthValid {
 		// Malformed packet.
@@ -997,31 +1010,52 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 		return
 	}
 
-	e.stack.Stats().UDP.PacketsReceived.Increment()
-	e.stats.PacketsReceived.Increment()
+	// A packet that GRO coalesced from at most udpMaxSegments datagrams of
+	// pkt.GRODatagramSize payload bytes is delivered as those datagrams, the
+	// last of which may be shorter, as Linux does for sockets that did not
+	// enable UDP_GRO.
+	datagramSize := int(pkt.GRODatagramSize)
+	coalesced := false
+	count := uint64(1)
+	if datagramSize > 0 && datagramSize < payloadSize {
+		if n := (payloadSize + datagramSize - 1) / datagramSize; n <= udpMaxSegments {
+			coalesced = true
+			count = uint64(n)
+		}
+	}
+
+	var expOptVal uint16
+	if coalesced {
+		if ip, ok := netHdr.(header.IPv4); ok && len(ip) > header.IPv4MinimumSize {
+			expOptVal, _ = pkt.ExperimentOptionValue()
+		}
+	}
+
+	e.stack.Stats().UDP.PacketsReceived.IncrementBy(count)
+	e.stats.PacketsReceived.IncrementBy(count)
 
 	e.rcvMu.Lock()
 	// Drop the packet if our buffer is not ready to receive packets.
 	if !e.rcvReady || e.rcvClosed {
 		e.rcvMu.Unlock()
-		e.stack.Stats().UDP.ReceiveBufferErrors.Increment()
-		e.stats.ReceiveErrors.ClosedReceiver.Increment()
+		e.stack.Stats().UDP.ReceiveBufferErrors.IncrementBy(count)
+		e.stats.ReceiveErrors.ClosedReceiver.IncrementBy(count)
 		return
 	}
 
-	rcvBufSize := e.ops.GetReceiveBufferSize()
+	rcvBufSize := int(e.ops.GetReceiveBufferSize())
 	// Drop the packet if our buffer is currently full.
-	if e.frozen || e.rcvBufSize >= int(rcvBufSize) {
+	if e.frozen || e.rcvBufSize >= rcvBufSize {
 		e.rcvMu.Unlock()
-		e.stack.Stats().UDP.ReceiveBufferErrors.Increment()
-		e.stats.ReceiveErrors.ReceiveBufferOverflow.Increment()
+		e.stack.Stats().UDP.ReceiveBufferErrors.IncrementBy(count)
+		e.stats.ReceiveErrors.ReceiveBufferOverflow.IncrementBy(count)
 		return
 	}
 
-	wasEmpty := e.rcvBufSize == 0
-
-	// Push new packet into receive list and increment the buffer size.
-	packet := &udpPacket{
+	// Fill in what the datagrams that pkt carries have in common before cloning
+	// pkt, so reading the network header does not copy a shared buffer chunk.
+	tosOrTClass, _ := netHdr.TOS()
+	template := udpPacket{
 		netProto: pkt.NetworkProtocolNumber,
 		senderAddress: tcpip.FullAddress{
 			NIC:  pkt.NICID,
@@ -1033,37 +1067,108 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 			Addr: id.Local.Addr(),
 			Port: hdr.DestinationPort(),
 		},
+		// TODO(gvisor.dev/issue/3556): r.LocalAddress may be a multicast or broadcast
+		// address. packetInfo.LocalAddr should hold a unicast address that can be
+		// used to respond to the incoming packet.
+		packetInfo: tcpip.IPPacketInfo{
+			LocalAddr:       dstAddr,
+			DestinationAddr: dstAddr,
+			NIC:             pkt.NICID,
+		},
+		receivedAt:            e.stack.Clock().Now(),
+		tosOrTClass:           tosOrTClass,
+		experimentOptionValue: expOptVal,
+	}
+	switch netHdr := netHdr.(type) {
+	case header.IPv4:
+		template.ttlOrHopLimit = netHdr.TTL()
+	case header.IPv6:
+		template.ttlOrHopLimit = netHdr.HopLimit()
+	}
+
+	wasEmpty := e.rcvBufSize == 0
+	var dropped uint64
+	if !coalesced {
+		// Push new packet into receive list and increment the buffer size.
+		packet := new(udpPacket)
+		*packet = template
 		// We need to clone the packet because ReadTo modifies the write index of
 		// the underlying buffer. Clone does not copy the data, just the metadata.
-		pkt: pkt.Clone(),
+		packet.pkt = pkt.Clone()
+		e.rcvList.PushBack(packet)
+		e.rcvBufSize += packet.pkt.MemSize()
+	} else {
+		dropped = e.enqueueCoalescedLocked(&template, pkt, payloadSize, datagramSize, rcvBufSize)
 	}
-	e.rcvList.PushBack(packet)
-	e.rcvBufSize += packet.pkt.MemSize()
-
-	// Save any useful information from the network header to the packet.
-	packet.tosOrTClass, _ = pkt.Network().TOS()
-	switch pkt.NetworkProtocolNumber {
-	case header.IPv4ProtocolNumber:
-		packet.ttlOrHopLimit = header.IPv4(pkt.NetworkHeader().Slice()).TTL()
-	case header.IPv6ProtocolNumber:
-		packet.ttlOrHopLimit = header.IPv6(pkt.NetworkHeader().Slice()).HopLimit()
-	}
-
-	// TODO(gvisor.dev/issue/3556): r.LocalAddress may be a multicast or broadcast
-	// address. packetInfo.LocalAddr should hold a unicast address that can be
-	// used to respond to the incoming packet.
-	localAddr := pkt.Network().DestinationAddress()
-	packet.packetInfo.LocalAddr = localAddr
-	packet.packetInfo.DestinationAddr = localAddr
-	packet.packetInfo.NIC = pkt.NICID
-	packet.receivedAt = e.stack.Clock().Now()
-
 	e.rcvMu.Unlock()
+
+	if dropped > 0 {
+		e.stack.Stats().UDP.ReceiveBufferErrors.IncrementBy(dropped)
+		e.stats.ReceiveErrors.ReceiveBufferOverflow.IncrementBy(dropped)
+	}
 
 	// Notify any waiters that there's data to be read now.
 	if wasEmpty {
 		e.waiterQueue.Notify(waiter.ReadableEvents)
 	}
+}
+
+// enqueueCoalescedLocked splits pkt into datagrams of at most datagramSize
+// payload bytes and appends them to e.rcvList until e.rcvBufSize reaches
+// rcvBufSize. It returns the number of datagrams that did not fit.
+//
+// +checklocks:e.rcvMu
+func (e *endpoint) enqueueCoalescedLocked(template *udpPacket, pkt *stack.PacketBuffer, payloadSize, datagramSize, rcvBufSize int) uint64 {
+	views, viewOff := pkt.AsViewList()
+	viewOff += pkt.HeaderSize()
+	view := views.Front()
+	for view != nil && viewOff >= view.Size() {
+		viewOff -= view.Size()
+		view = view.Next()
+	}
+	for offset := 0; offset < payloadSize; offset += datagramSize {
+		if e.rcvBufSize >= rcvBufSize {
+			remaining := payloadSize - offset
+			return uint64((remaining + datagramSize - 1) / datagramSize)
+		}
+		size := min(datagramSize, payloadSize-offset)
+		var datagram *stack.PacketBuffer
+		datagram, view, viewOff = copyDatagram(view, viewOff, size)
+		packet := new(udpPacket)
+		*packet = *template
+		packet.pkt = datagram
+		e.rcvList.PushBack(packet)
+		e.rcvBufSize += datagram.MemSize()
+	}
+	return 0
+}
+
+// copyDatagram copies size bytes of payload starting at viewOff in view into a
+// new single-view PacketBuffer and returns it with the advanced view position.
+//
+// A split datagram holds only its payload in its own view so that while it is
+// queued it keeps alive only the memory it is charged for, not the buffer of
+// the whole coalesced packet or copies of its headers. The endpoint takes every
+// other field that Read needs from the coalesced packet via the shared
+// udpPacket template, so no PacketBuffer headers or metadata are copied.
+func copyDatagram(view *buffer.View, viewOff, size int) (*stack.PacketBuffer, *buffer.View, int) {
+	v := buffer.NewView(size)
+	for rem := size; rem > 0; {
+		chunk := view.AsSlice()[viewOff:]
+		if len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		v.Write(chunk)
+		rem -= len(chunk)
+		viewOff += len(chunk)
+		if viewOff == view.Size() {
+			view = view.Next()
+			viewOff = 0
+		}
+	}
+	return stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithView(v),
+	}), view, viewOff
 }
 
 // +checklocksexclude:e.mu

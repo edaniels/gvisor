@@ -25,6 +25,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -467,6 +468,480 @@ func TestV4ReadBroadcastOnBoundToWildcard(t *testing.T) {
 			// Check that we receive both broadcast and unicast packets.
 			testRead(c, flow)
 			testRead(c, context.UnicastV4)
+		})
+	}
+}
+
+// injectCoalescedPacket injects a UDP packet for flow whose payload GRO
+// coalesced, with the given TCP segment and UDP datagram sizes.
+func injectCoalescedPacket(c *context.Context, flow context.TestFlow, payload []byte, segmentSize, datagramSize uint16) {
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+		Payload: buffer.MakeWithData(context.BuildUDPPacket(payload, flow, context.Incoming, testTOS, testTTL, false)),
+	})
+	defer pkt.DecRef()
+	pkt.GROSegmentSize = segmentSize
+	pkt.GRODatagramSize = datagramSize
+	c.LinkEP.InjectInbound(flow.NetProto(), pkt)
+}
+
+// readAll reads datagrams from ep until none is left and returns them.
+func readAll(t *testing.T, ep tcpip.Endpoint) [][]byte {
+	t.Helper()
+	var datagrams [][]byte
+	for {
+		var b bytes.Buffer
+		_, err := ep.Read(&b, tcpip.ReadOptions{})
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			return datagrams
+		}
+		if err != nil {
+			t.Fatalf("Read: %s", err)
+		}
+		datagrams = append(datagrams, b.Bytes())
+	}
+}
+
+// TestReadCoalescedDatagrams checks that a packet that GRO coalesced from UDP
+// datagrams is read as those datagrams.
+func TestReadCoalescedDatagrams(t *testing.T) {
+	maxSegmentsSizes := make([]int, 128)
+	for i := range maxSegmentsSizes {
+		maxSegmentsSizes[i] = 64
+	}
+	for _, test := range []struct {
+		name         string
+		segmentSize  uint16
+		datagramSize uint16
+		payloadSize  int
+		wantSizes    []int
+	}{
+		{name: "full datagrams", datagramSize: 1472, payloadSize: 3 * 1472, wantSizes: []int{1472, 1472, 1472}},
+		{name: "shorter last datagram", datagramSize: 1472, payloadSize: 3*1472 + 420, wantSizes: []int{1472, 1472, 1472, 420}},
+		{name: "one full datagram", datagramSize: 1200, payloadSize: 1200, wantSizes: []int{1200}},
+		{name: "one short datagram", datagramSize: 1200, payloadSize: 1000, wantSizes: []int{1000}},
+		{name: "at max segment count", datagramSize: 64, payloadSize: 128 * 64, wantSizes: maxSegmentsSizes},
+		{name: "above max segment count", datagramSize: 64, payloadSize: 128*64 + 1, wantSizes: []int{128*64 + 1}},
+		{name: "not coalesced", payloadSize: 2400, wantSizes: []int{2400}},
+		{name: "TCP segments in a tunnel", segmentSize: 1448, payloadSize: 3 * 1448, wantSizes: []int{3 * 1448}},
+	} {
+		for _, flow := range []context.TestFlow{context.UnicastV4, context.UnicastV4in6, context.UnicastV6, context.Broadcast} {
+			t.Run(fmt.Sprintf("%s/%s", test.name, flow), func(t *testing.T) {
+				c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+				defer c.Cleanup()
+
+				c.CreateEndpointForFlow(flow, udp.ProtocolNumber)
+				if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+					t.Fatalf("Bind: %s", err)
+				}
+				we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+				c.WQ.EventRegister(&we)
+				defer c.WQ.EventUnregister(&we)
+
+				payload := newRandomPayload(test.payloadSize)
+				injectCoalescedPacket(c, flow, payload, test.segmentSize, test.datagramSize)
+
+				select {
+				case <-ch:
+				default:
+					t.Fatal("endpoint not readable after the packet arrived")
+				}
+				want := uint64(len(test.wantSizes))
+				if got := c.Stack.Stats().UDP.PacketsReceived.Value(); got != want {
+					t.Errorf("got stats.UDP.PacketsReceived.Value() = %d, want = %d", got, want)
+				}
+				if got := c.EP.Stats().(*tcpip.TransportEndpointStats).PacketsReceived.Value(); got != want {
+					t.Errorf("got EP Stats.PacketsReceived.Value() = %d, want = %d", got, want)
+				}
+				for _, size := range test.wantSizes {
+					c.ReadFromEndpointExpectSuccess(payload[:size], flow)
+					payload = payload[size:]
+				}
+				c.ReadFromEndpointExpectNoPacket()
+			})
+		}
+	}
+}
+
+// TestReadCoalescedDatagramsOnEachSocket checks that every socket that receives
+// a coalesced broadcast packet reads the datagrams it was coalesced from.
+func TestReadCoalescedDatagramsOnEachSocket(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+
+	var eps []tcpip.Endpoint
+	for range 2 {
+		var wq waiter.Queue
+		ep, err := c.Stack.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+		if err != nil {
+			t.Fatalf("NewEndpoint: %s", err)
+		}
+		defer ep.Close()
+		ep.SocketOptions().SetReuseAddress(true)
+		if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+			t.Fatalf("Bind: %s", err)
+		}
+		eps = append(eps, ep)
+	}
+
+	payload := newRandomPayload(2*1200 + 100)
+	injectCoalescedPacket(c, context.Broadcast, payload, 0, 1200)
+
+	want := [][]byte{payload[:1200], payload[1200:2400], payload[2400:]}
+	for i, ep := range eps {
+		got := readAll(t, ep)
+		if len(got) != len(want) {
+			t.Fatalf("endpoint %d read %d datagrams, want %d", i, len(got), len(want))
+		}
+		for j := range want {
+			if !bytes.Equal(got[j], want[j]) {
+				t.Errorf("endpoint %d datagram %d = %x, want %x", i, j, got[j], want[j])
+			}
+		}
+	}
+}
+
+// TestReadCoalescedDatagramsReceiveBufferFull checks that the receive buffer
+// admits the datagrams of a coalesced packet one at a time and releases each
+// one's charge when it is read.
+func TestReadCoalescedDatagramsReceiveBufferFull(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+
+	c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+	c.EP.SocketOptions().SetReceiveBufferSize(udp.MinBufferSize, true /* notify */)
+
+	const (
+		datagramSize = 500
+		datagrams    = 40
+	)
+	payload := newRandomPayload(datagramSize * datagrams)
+	var admitted int
+	for round := range 2 {
+		injectCoalescedPacket(c, context.UnicastV4, payload, 0, datagramSize)
+		got := readAll(t, c.EP)
+		if len(got) == 0 || len(got) >= datagrams {
+			t.Fatalf("round %d read %d datagrams, want between 1 and %d", round, len(got), datagrams-1)
+		}
+		// Reading every datagram releases the buffer, so each round admits
+		// as many datagrams as the first.
+		if round == 0 {
+			admitted = len(got)
+		} else if len(got) != admitted {
+			t.Errorf("round %d read %d datagrams, want %d as in round 0", round, len(got), admitted)
+		}
+		for i, d := range got {
+			if want := payload[i*datagramSize : (i+1)*datagramSize]; !bytes.Equal(d, want) {
+				t.Errorf("round %d datagram %d = %x, want %x", round, i, d, want)
+			}
+		}
+	}
+	// Fill the buffer, then inject another coalesced packet while it is full
+	// so every datagram in that batch is dropped up front.
+	injectCoalescedPacket(c, context.UnicastV4, payload, 0, datagramSize)
+	injectCoalescedPacket(c, context.UnicastV4, payload, 0, datagramSize)
+	if got := readAll(t, c.EP); len(got) != admitted {
+		t.Errorf("full-buffer round read %d datagrams, want %d", len(got), admitted)
+	}
+
+	received := uint64(4 * datagrams)
+	if got := c.Stack.Stats().UDP.PacketsReceived.Value(); got != received {
+		t.Errorf("got stats.UDP.PacketsReceived.Value() = %d, want = %d", got, received)
+	}
+	if got := c.EP.Stats().(*tcpip.TransportEndpointStats).PacketsReceived.Value(); got != received {
+		t.Errorf("got EP Stats.PacketsReceived.Value() = %d, want = %d", got, received)
+	}
+	dropped := uint64(3*(datagrams-admitted) + datagrams)
+	if got := c.Stack.Stats().UDP.ReceiveBufferErrors.Value(); got != dropped {
+		t.Errorf("got stats.UDP.ReceiveBufferErrors.Value() = %d, want = %d", got, dropped)
+	}
+	if got := c.EP.Stats().(*tcpip.TransportEndpointStats).ReceiveErrors.ReceiveBufferOverflow.Value(); got != dropped {
+		t.Errorf("got EP Stats.ReceiveErrors.ReceiveBufferOverflow = %d, want = %d", got, dropped)
+	}
+}
+
+// TestReadCoalescedDatagramsSingleWakeup checks that a coalesced packet
+// enqueues all of its datagrams before waking waiters once.
+func TestReadCoalescedDatagramsSingleWakeup(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+
+	c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+
+	var (
+		wakeups int
+		got     [][]byte
+	)
+	we := waiter.NewFunctionEntry(waiter.ReadableEvents, func(waiter.EventMask) {
+		wakeups++
+		got = append(got, readAll(t, c.EP)...)
+	})
+	c.WQ.EventRegister(&we)
+	defer c.WQ.EventUnregister(&we)
+
+	payload := newRandomPayload(2*1200 + 100)
+	injectCoalescedPacket(c, context.UnicastV4, payload, 0, 1200)
+
+	if wakeups != 1 {
+		t.Errorf("got %d wakeups, want 1", wakeups)
+	}
+	want := [][]byte{payload[:1200], payload[1200:2400], payload[2400:]}
+	if len(got) != len(want) {
+		t.Fatalf("read %d datagrams on wakeup, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if !bytes.Equal(got[i], want[i]) {
+			t.Errorf("datagram %d = %x, want %x", i, got[i], want[i])
+		}
+	}
+}
+
+// TestReadCoalescedDatagramsClosedReceiver checks that a coalesced packet
+// arriving on a read-shut-down endpoint counts every datagram as received and
+// dropped for a closed receiver.
+func TestReadCoalescedDatagramsClosedReceiver(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4})
+	defer c.Cleanup()
+
+	c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+	if err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort}); err != nil {
+		t.Fatalf("Connect: %s", err)
+	}
+	if err := c.EP.Shutdown(tcpip.ShutdownRead); err != nil {
+		t.Fatalf("Shutdown: %s", err)
+	}
+
+	payload := newRandomPayload(2*1200 + 100)
+	injectCoalescedPacket(c, context.UnicastV4, payload, 0, 1200)
+
+	const want = uint64(3)
+	if got := c.Stack.Stats().UDP.PacketsReceived.Value(); got != want {
+		t.Errorf("got stats.UDP.PacketsReceived.Value() = %d, want = %d", got, want)
+	}
+	if got := c.EP.Stats().(*tcpip.TransportEndpointStats).PacketsReceived.Value(); got != want {
+		t.Errorf("got EP Stats.PacketsReceived.Value() = %d, want = %d", got, want)
+	}
+	if got := c.Stack.Stats().UDP.ReceiveBufferErrors.Value(); got != want {
+		t.Errorf("got stats.UDP.ReceiveBufferErrors.Value() = %d, want = %d", got, want)
+	}
+	if got := c.EP.Stats().(*tcpip.TransportEndpointStats).ReceiveErrors.ClosedReceiver.Value(); got != want {
+		t.Errorf("got EP Stats.ReceiveErrors.ClosedReceiver = %d, want = %d", got, want)
+	}
+	_, err := c.EP.Read(io.Discard, tcpip.ReadOptions{})
+	if _, ok := err.(*tcpip.ErrClosedForReceive); !ok {
+		t.Errorf("got Read error = %v, want ErrClosedForReceive", err)
+	}
+}
+
+// tickingClock is a clock whose time advances by a nanosecond on every read.
+type tickingClock struct {
+	faketime.NullClock
+	mu  sync.Mutex
+	now time.Time
+}
+
+// Now implements tcpip.Clock.Now.
+func (c *tickingClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(time.Nanosecond)
+	return c.now
+}
+
+// TestReadCoalescedDatagramsReceiveTime checks that the datagrams of a
+// coalesced packet share the packet's receive time.
+func TestReadCoalescedDatagramsReceiveTime(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+		Clock:              &tickingClock{},
+	})
+	defer func() {
+		s.Close()
+		s.Wait()
+	}()
+	linkEP := channel.New(16, context.DefaultMTU, "")
+	if err := s.CreateNIC(context.NICID, linkEP); err != nil {
+		t.Fatalf("CreateNIC: %s", err)
+	}
+	addr := tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.FullPrefix(netip.Addr(context.StackAddr)),
+	}
+	if err := s.AddProtocolAddress(context.NICID, addr, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress: %s", err)
+	}
+	var wq waiter.Queue
+	ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+	if err != nil {
+		t.Fatalf("NewEndpoint: %s", err)
+	}
+	defer ep.Close()
+	if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+
+	raw := context.BuildV4UDPPacket(newRandomPayload(3*1000), context.UnicastV4.MakeHeader4Tuple(context.Incoming), testTOS, testTTL, false)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
+	pkt.GRODatagramSize = 1000
+	linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+	pkt.DecRef()
+
+	var times []time.Time
+	for {
+		res, err := ep.Read(io.Discard, tcpip.ReadOptions{})
+		if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+			break
+		}
+		if err != nil {
+			t.Fatalf("Read: %s", err)
+		}
+		times = append(times, res.ControlMessages.Timestamp)
+	}
+	if len(times) != 3 {
+		t.Fatalf("read %d datagrams, want 3", len(times))
+	}
+	if times[0].IsZero() {
+		t.Fatal("datagram 0 has zero receive time")
+	}
+	for i, got := range times {
+		if !got.Equal(times[0]) {
+			t.Errorf("datagram %d received at %v, want %v as datagram 0", i, got, times[0])
+		}
+	}
+}
+
+// TestReadCoalescedDatagramsExperimentOption checks that every datagram of a
+// coalesced or uncoalesced packet reports the packet's IPv4 experiment option.
+func TestReadCoalescedDatagramsExperimentOption(t *testing.T) {
+	const tag = 0x1234
+	for _, test := range []struct {
+		name         string
+		datagramSize uint16
+		wantCount    int
+	}{
+		{name: "coalesced", datagramSize: 1000, wantCount: 3},
+		{name: "uncoalesced", datagramSize: 0, wantCount: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := context.NewWithOptions(t, []stack.TransportProtocolFactory{udp.NewProtocol, icmp.NewProtocol6, icmp.NewProtocol4}, context.Options{
+				MTU:                      context.DefaultMTU,
+				HandleLocal:              true,
+				EnableExperimentIPOption: true,
+			})
+			defer c.Cleanup()
+
+			c.CreateEndpoint(ipv4.ProtocolNumber, udp.ProtocolNumber)
+			if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatalf("Bind: %s", err)
+			}
+
+			payload := newRandomPayload(3 * 1000)
+			h := context.UnicastV4.MakeHeader4Tuple(context.Incoming)
+			opts := header.IPv4OptionsSerializer{&header.IPv4SerializableExperimentOption{Tag: tag}}
+			ipHdrLen := header.IPv4MinimumSize + int(opts.Length())
+			raw := make([]byte, ipHdrLen+header.UDPMinimumSize+len(payload))
+			copy(raw[ipHdrLen+header.UDPMinimumSize:], payload)
+			ip := header.IPv4(raw)
+			ip.Encode(&header.IPv4Fields{
+				TotalLength: uint16(len(raw)),
+				TTL:         testTTL,
+				Protocol:    uint8(udp.ProtocolNumber),
+				SrcAddr:     h.Src.Addr,
+				DstAddr:     h.Dst.Addr,
+				Options:     opts,
+			})
+			ip.SetChecksum(^ip.CalculateChecksum())
+			u := header.UDP(raw[ipHdrLen:])
+			u.Encode(&header.UDPFields{
+				SrcPort: h.Src.Port,
+				DstPort: h.Dst.Port,
+				Length:  uint16(header.UDPMinimumSize + len(payload)),
+			})
+			xsum := header.PseudoHeaderChecksum(udp.ProtocolNumber, h.Src.Addr, h.Dst.Addr, uint16(len(u)))
+			u.SetChecksum(^u.CalculateChecksum(checksum.Checksum(payload, xsum)))
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
+			pkt.GRODatagramSize = test.datagramSize
+			c.LinkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+			pkt.DecRef()
+
+			chunkSize := len(payload) / test.wantCount
+			for i := range test.wantCount {
+				var b bytes.Buffer
+				res, err := c.EP.Read(&b, tcpip.ReadOptions{NeedReceivedExperimentOption: true})
+				if err != nil {
+					t.Fatalf("Read datagram %d: %s", i, err)
+				}
+				if res.ReceivedExperimentOption != tag {
+					t.Errorf("datagram %d experiment option = %#x, want %#x", i, res.ReceivedExperimentOption, tag)
+				}
+				if want := payload[i*chunkSize : (i+1)*chunkSize]; !bytes.Equal(b.Bytes(), want) {
+					t.Errorf("datagram %d = %x, want %x", i, b.Bytes(), want)
+				}
+			}
+		})
+	}
+}
+
+// BenchmarkUDPReceive measures delivering one UDP packet to a bound endpoint
+// and reading it.
+func BenchmarkUDPReceive(b *testing.B) {
+	for _, bc := range []struct {
+		name        string
+		payloadSize int
+	}{
+		{name: "datagram=64", payloadSize: 64},
+		{name: "datagram=1472", payloadSize: 1472},
+		{name: "datagram=8192", payloadSize: 8192},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+			})
+			defer func() {
+				s.Close()
+				s.Wait()
+			}()
+			linkEP := channel.New(16, context.DefaultMTU, "")
+			if err := s.CreateNIC(context.NICID, linkEP); err != nil {
+				b.Fatalf("CreateNIC: %s", err)
+			}
+			addr := tcpip.ProtocolAddress{
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: tcpip.FullPrefix(netip.Addr(context.StackAddr)),
+			}
+			if err := s.AddProtocolAddress(context.NICID, addr, stack.AddressProperties{}); err != nil {
+				b.Fatalf("AddProtocolAddress: %s", err)
+			}
+			var wq waiter.Queue
+			ep, err := s.NewEndpoint(udp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+			if err != nil {
+				b.Fatalf("NewEndpoint: %s", err)
+			}
+			defer ep.Close()
+			if err := ep.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				b.Fatalf("Bind: %s", err)
+			}
+			raw := context.BuildV4UDPPacket(make([]byte, bc.payloadSize), context.UnicastV4.MakeHeader4Tuple(context.Incoming), testTOS, testTTL, false)
+			b.ReportAllocs()
+			b.SetBytes(int64(bc.payloadSize))
+			for b.Loop() {
+				pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(raw)})
+				linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+				pkt.DecRef()
+				if _, err := ep.Read(io.Discard, tcpip.ReadOptions{}); err != nil {
+					b.Fatalf("Read: %s", err)
+				}
+			}
 		})
 	}
 }

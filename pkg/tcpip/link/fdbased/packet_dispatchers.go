@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rawfile"
 	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/stopfd"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
@@ -119,6 +120,116 @@ func groSegmentSize(vnetHdr []byte) uint16 {
 	default:
 		return 0
 	}
+}
+
+// udpChecksumOffset is the offset of the checksum in a UDP header.
+const udpChecksumOffset = 6
+
+// groDatagramSize returns the payload size of the UDP datagrams that the host
+// coalesced behind the UDP header of pkt, the last packet read, or zero.
+func (b *iovecBuffer) groDatagramSize(pkt *stack.PacketBuffer, linkHdrSize int) uint16 {
+	if !b.skipsVnetHdr {
+		return 0
+	}
+	return udpGRODatagramSize(b.vnetHdr[:], linkHdrSize, pkt.Data().Size(), pkt.Data().PullUp)
+}
+
+// groDatagramSize returns the payload size of the UDP datagrams that the host
+// coalesced behind the UDP header of frame, a packet with the given
+// virtioNetHdr and a link header of linkHdrSize bytes, or zero.
+func groDatagramSize(vnetHdr, frame []byte, linkHdrSize int) uint16 {
+	return udpGRODatagramSize(vnetHdr, linkHdrSize, len(frame), func(n int) ([]byte, bool) {
+		if n > len(frame) {
+			return nil, false
+		}
+		return frame, true
+	})
+}
+
+// udpGRODatagramSize returns the payload size of the UDP datagrams that the
+// host coalesced behind the outer UDP header of a frame of frameLen bytes
+// starting with linkHdrSize bytes of link header, or zero. pullUp returns at
+// least n contiguous bytes from the start of the frame and is called only as
+// far as each header inspected, so ordinary and tunnel packets do not merge
+// buffer views past the outer UDP header.
+//
+// The virtioNetHdr of a tunnel packet whose inner datagrams the host coalesced
+// has the same GSO type and the inner datagram size. Its checksum to complete
+// is the inner one, so a size is returned only when the checksum to complete
+// is that of the outer UDP header, which follows the IP header and any allowed
+// IPv6 extension headers.
+func udpGRODatagramSize(vnetHdr []byte, linkHdrSize, frameLen int, pullUp func(int) ([]byte, bool)) uint16 {
+	if vnetHdr[1] != _VIRTIO_NET_HDR_GSO_UDP_L4 || vnetHdr[0]&_VIRTIO_NET_HDR_F_NEEDS_CSUM == 0 {
+		return 0
+	}
+	// virtioNetHdr.gsoSize, csumStart and csumOffset, in little-endian byte order.
+	gsoSize := uint16(vnetHdr[4]) | uint16(vnetHdr[5])<<8
+	csumStart := int(vnetHdr[6]) | int(vnetHdr[7])<<8
+	csumOffset := int(vnetHdr[8]) | int(vnetHdr[9])<<8
+	if gsoSize == 0 || csumOffset != udpChecksumOffset {
+		return 0
+	}
+	if csumStart+header.UDPMinimumSize > frameLen {
+		return 0
+	}
+	frame, ok := pullUp(linkHdrSize + header.IPv4MinimumSize)
+	if !ok {
+		return 0
+	}
+	var udpOffset int
+	switch header.IPVersion(frame[linkHdrSize:]) {
+	case header.IPv4Version:
+		hdr := header.IPv4(frame[linkHdrSize:])
+		hdrLen := int(hdr.HeaderLength())
+		if hdrLen < header.IPv4MinimumSize || hdr.Protocol() != uint8(header.UDPProtocolNumber) {
+			return 0
+		}
+		if hdr.More() || hdr.FragmentOffset() != 0 {
+			return 0
+		}
+		udpOffset = linkHdrSize + hdrLen
+	case header.IPv6Version:
+		if csumStart < linkHdrSize+header.IPv6MinimumSize {
+			return 0
+		}
+		if len(frame) < linkHdrSize+header.IPv6MinimumSize {
+			frame, ok = pullUp(linkHdrSize + header.IPv6MinimumSize)
+			if !ok {
+				return 0
+			}
+		}
+		next := header.IPv6ExtensionHeaderIdentifier(header.IPv6(frame[linkHdrSize:]).NextHeader())
+		udpOffset = linkHdrSize + header.IPv6MinimumSize
+		for next != header.IPv6ExtensionHeaderIdentifier(header.UDPProtocolNumber) {
+			switch next {
+			case header.IPv6HopByHopOptionsExtHdrIdentifier,
+				header.IPv6DestinationOptionsExtHdrIdentifier,
+				header.IPv6RoutingExtHdrIdentifier:
+			default:
+				return 0
+			}
+			if udpOffset+2 > csumStart {
+				return 0
+			}
+			if len(frame) < udpOffset+2 {
+				frame, ok = pullUp(udpOffset + 2)
+				if !ok {
+					return 0
+				}
+			}
+			next = header.IPv6ExtensionHeaderIdentifier(frame[udpOffset])
+			udpOffset += (int(frame[udpOffset+1]) + 1) * 8
+			if udpOffset > csumStart {
+				return 0
+			}
+		}
+	default:
+		return 0
+	}
+	if csumStart != udpOffset {
+		return 0
+	}
+	return gsoSize
 }
 
 // pullBuffer removes received payload views and returns them as a Buffer.
@@ -221,6 +332,7 @@ func (d *readVDispatcher) dispatch() (bool, tcpip.Error) {
 	})
 	defer pkt.DecRef()
 	pkt.GROSegmentSize = d.buf.groSegmentSize()
+	pkt.GRODatagramSize = d.buf.groDatagramSize(pkt, d.e.hdrSize)
 
 	d.e.mu.RLock()
 	addr := d.e.addr
@@ -360,6 +472,7 @@ func (d *recvMMsgDispatcher) dispatch() (bool, tcpip.Error) {
 			Payload: d.bufs[k].pullBuffer(n),
 		})
 		pkt.GROSegmentSize = d.bufs[k].groSegmentSize()
+		pkt.GRODatagramSize = d.bufs[k].groDatagramSize(pkt, d.e.hdrSize)
 		d.pkts.PushBack(pkt)
 
 		// Mark that this iovec has been processed.
