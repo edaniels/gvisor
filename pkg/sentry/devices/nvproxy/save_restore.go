@@ -182,6 +182,18 @@ func (nvp *nvproxy) beforeSave() {
 				panic(fmt.Sprintf("nvproxy: object handle %v:%v (class %v, type %T) is not restorable", client.handle, obj.handle, obj.class, obj.impl))
 			}
 		}
+		// Restore allocates the client through the file it was allocated
+		// through, whose new host file has no registered control file, so
+		// the driver would give it a different owner.
+		if client.owner != client.params.fd {
+			panic(fmt.Sprintf("nvproxy: client handle %v is owned by the control file registered on the file it was allocated through, which is not restorable", client.handle))
+		}
+	}
+	// Export slots and UVM external mappings can keep an OS descriptor's
+	// pages pinned after the descriptor is freed, and the driver's copies
+	// they track are not restored.
+	if n := nvp.pinnedOSDescs.Load(); n != 0 {
+		panic(fmt.Sprintf("nvproxy: %d OS descriptors are pinned, which is not restorable", n))
 	}
 }
 

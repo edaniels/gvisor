@@ -19,9 +19,12 @@
 //
 // Lock ordering:
 //
+// - frontendFDMemmapFile.registerMu
 // - nvproxy.fdsMu
 // - rootClient.objsMu
 //   - nvproxy.clientsMu
+//   - frontendFDMemmapFile.exportMu
+//   - uvmFDMemmapFile.osDescMu
 package nvproxy
 
 import (
@@ -31,6 +34,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/devutil"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -252,6 +256,10 @@ type nvproxy struct {
 	clients   map[nvgpu.Handle]*rootClient
 
 	capSetsUsed capSetUsage `state:"nosave"`
+
+	// pinnedOSDescs is the number of OS descriptors whose pages are pinned
+	// (osDescMem.pinRefs > 0).
+	pinnedOSDescs atomicbitops.Int64 `state:"nosave"`
 }
 
 func nvproxyFromVFS(vfsObj *vfs.VirtualFilesystem) *nvproxy {

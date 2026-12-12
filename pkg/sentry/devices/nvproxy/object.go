@@ -16,6 +16,7 @@ package nvproxy
 
 import (
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/marshal"
@@ -157,7 +158,11 @@ func (nvp *nvproxy) objDup(ctx context.Context, clientDst, clientSrc *rootClient
 	if oSrc == nil {
 		return
 	}
-	oDst := &miscObject{}
+	var oDst objectImpl = &miscObject{}
+	if desc := osDescOf(oSrc); desc != nil && dstH.Val != nvgpu.NV01_NULL_OBJECT {
+		desc.incPinRef()
+		oDst = &osDescCopy{desc: desc}
+	}
 	nvp.objAdd(ctx, clientDst, dstH, oSrc.class, oDst, parentDstH)
 }
 
@@ -371,10 +376,16 @@ type rootClient struct {
 	released     bool
 
 	params capturedRmAllocParams
+
+	// owner is the file that owns the client (frontendFD.clients).
+	owner *frontendFD
 }
 
-func newRootClient[Params any](fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params) *rootClient {
+// newRootClient returns a root client owned by owner, allocated through fd
+// with ioctlParams, rightsRequested and allocParams.
+func newRootClient[Params any](owner, fd *frontendFD, ioctlParams *nvgpu.NVOS64_PARAMETERS, rightsRequested nvgpu.RS_ACCESS_MASK, allocParams *Params) *rootClient {
 	return &rootClient{
+		owner:     owner,
 		resources: make(map[nvgpu.Handle]*object),
 		params:    captureRmAllocParams(fd, ioctlParams, rightsRequested, allocParams),
 	}
@@ -385,7 +396,7 @@ func (c *rootClient) Release(ctx context.Context) func() {
 	c.released = true
 	c.nvp.clientsMu.Lock()
 	defer c.nvp.clientsMu.Unlock()
-	delete(c.params.fd.clients, c)
+	delete(c.owner.clients, c)
 	delete(c.nvp.clients, c.handle)
 	return nil
 }
@@ -406,19 +417,98 @@ type osDescMem struct {
 
 	// pinnedWritable records whether the backing pages were pinned for writing.
 	pinnedWritable bool
+
+	// pinRefs is the number of holders of the pin, which are the descriptor
+	// until it is freed and each copy of its memory that the driver keeps
+	// (osDescCopy, export slots and UVM external mappings). The driver keeps
+	// the pages pinned until the descriptor and all of its copies are freed,
+	// so the pages are unpinned when pinRefs reaches zero.
+	pinRefs atomicbitops.Int64
+
+	// nvp is the nvproxy that counts o in nvproxy.pinnedOSDescs while its
+	// pages are pinned.
+	nvp *nvproxy
+}
+
+// newOSDescMem returns an osDescMem of nvp owning the pin of am, which pinned
+// the pages for writing if pinnedWritable.
+func newOSDescMem(nvp *nvproxy, am appMirror, pinnedWritable bool) *osDescMem {
+	nvp.pinnedOSDescs.Add(1)
+	return &osDescMem{
+		appMirror:      am,
+		pinnedWritable: pinnedWritable,
+		pinRefs:        atomicbitops.FromInt64(1),
+		nvp:            nvp,
+	}
 }
 
 // Release implements objectImpl.Release.
 func (o *osDescMem) Release(ctx context.Context) func() {
 	// Unpin pages (which takes MM locks) without holding nvproxy locks.
 	return func() {
-		o.appMirror.release(ctx)
-		if ctx.IsLogging(log.Debug) {
-			total := uint64(0)
-			for _, pr := range o.pinnedRanges {
-				total += uint64(pr.Source.Length())
-			}
-			ctx.Debugf("nvproxy: unpinned %d bytes for released OS descriptor", total)
-		}
+		o.decPinRef(ctx)
 	}
+}
+
+// incPinRef adds a holder of o's pin.
+//
+// Precondition: o.pinRefs > 0.
+func (o *osDescMem) incPinRef() {
+	if o.pinRefs.Add(1) <= 1 {
+		panic("nvproxy: osDescMem.incPinRef on an unpinned OS descriptor")
+	}
+}
+
+// decPinRef removes a holder of o's pin, and unpins o's pages if it was the
+// last.
+//
+// Precondition: No nvproxy locks are held.
+func (o *osDescMem) decPinRef(ctx context.Context) {
+	refs := o.pinRefs.Add(-1)
+	if refs > 0 {
+		return
+	}
+	if refs < 0 {
+		panic("nvproxy: osDescMem.decPinRef on an unpinned OS descriptor")
+	}
+	o.appMirror.release(ctx)
+	o.nvp.pinnedOSDescs.Add(-1)
+	if ctx.IsLogging(log.Debug) {
+		total := uint64(0)
+		for _, pr := range o.pinnedRanges {
+			total += uint64(pr.Source.Length())
+		}
+		ctx.Debugf("nvproxy: unpinned %d bytes for released OS descriptor", total)
+	}
+}
+
+// osDescCopy is an objectImpl tracking a copy of a
+// NV01_MEMORY_SYSTEM_OS_DESCRIPTOR's memory, created by NV_ESC_RM_DUP_OBJECT
+// or by importing an exported descriptor. The copy holds the descriptor's pin.
+type osDescCopy struct {
+	object
+
+	desc *osDescMem
+}
+
+// Release implements objectImpl.Release.
+func (o *osDescCopy) Release(ctx context.Context) func() {
+	return func() {
+		o.desc.decPinRef(ctx)
+	}
+}
+
+// osDescOf returns the OS descriptor whose memory o is or copies, or nil if o
+// is neither.
+func osDescOf(o *object) *osDescMem {
+	if o == nil {
+		return nil
+	}
+	switch impl := o.impl.(type) {
+	case *osDescMem:
+		return impl
+	case *osDescCopy:
+		return impl.desc
+	}
+	return nil
 }

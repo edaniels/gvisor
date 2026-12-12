@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsutil"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // ConfigureMMap implements vfs.FileDescriptionImpl.ConfigureMMap.
@@ -70,6 +71,74 @@ type frontendFDMemmapFile struct {
 	mmapLength   uint64              `state:"nosave"`
 	mmapInternal uintptr             `state:"nosave"`
 	memType      hostarch.MemoryType `state:"nosave"`
+
+	// exportMu protects exportSlots. ctrlExportFile holds it across the
+	// driver's control, so that exportSlots matches the driver's slots.
+	exportMu sync.Mutex `state:"nosave"`
+	// exportSlots are the OS descriptors whose memory the driver keeps a copy
+	// of in this file's export slots, by slot. Each holds its descriptor's
+	// pin until the slot is exported to again or hostFD is closed.
+	exportSlots map[uint32]*osDescMem `state:"nosave"`
+
+	// registerMu protects registeredCtlFile and ctlFileRefs.
+	// NV_ESC_REGISTER_FD and the allocation of root clients through this file
+	// hold it across the ioctl.
+	registerMu sync.Mutex `state:"nosave"`
+	// registeredCtlFile is the control file that NV_ESC_REGISTER_FD
+	// registered on hostFD, or nil. A restored host file has no registration.
+	registeredCtlFile *vfs.FileDescription `state:"nosave"`
+	// ctlFileRefs are the control files registered on this file, each holding
+	// a reference until hostFD is closed. The driver keeps the registered
+	// file's host file open until then. A file registered before restore
+	// keeps its reference, which is saved, though the restored host file has
+	// no registration.
+	ctlFileRefs []*vfs.FileDescription
+}
+
+// exportLocked records that the driver exported client's objects hs to mf's
+// slots from first on, and returns the OS descriptors whose pin the replaced
+// slots held, for the caller to unpin (osDescMem.decPinRef) once it holds no
+// nvproxy locks.
+//
+// Preconditions:
+//   - client.objsMu is locked.
+//   - mf.exportMu is locked.
+func (mf *frontendFDMemmapFile) exportLocked(client *rootClient, first uint32, hs []nvgpu.Handle) []*osDescMem {
+	var unheld []*osDescMem
+	for i, h := range hs {
+		slot := first + uint32(i)
+		if desc, ok := mf.exportSlots[slot]; ok {
+			unheld = append(unheld, desc)
+			delete(mf.exportSlots, slot)
+		}
+		desc := osDescOf(client.resources[h])
+		if desc == nil {
+			continue
+		}
+		desc.incPinRef()
+		if mf.exportSlots == nil {
+			mf.exportSlots = make(map[uint32]*osDescMem)
+		}
+		mf.exportSlots[slot] = desc
+	}
+	return unheld
+}
+
+// importLocked records that the driver imported mf's slots from first on as
+// client's objects hs under hParent.
+//
+// Preconditions:
+//   - client.objsMu is locked.
+//   - mf.exportMu is locked.
+func (mf *frontendFDMemmapFile) importLocked(ctx context.Context, client *rootClient, hParent nvgpu.Handle, first uint32, hs []nvgpu.Handle) {
+	for i, h := range hs {
+		desc, ok := mf.exportSlots[first+uint32(i)]
+		if !ok || h.Val == nvgpu.NV01_NULL_OBJECT {
+			continue
+		}
+		desc.incPinRef()
+		client.nvp.objAdd(ctx, client, h, desc.class, &osDescCopy{desc: desc}, hParent)
+	}
 }
 
 // SetFD implements fsutil.MmapFile.SetFD.
@@ -92,9 +161,26 @@ func (mf *frontendFDMemmapFile) Close() error {
 		}
 		mf.hostFD = -1
 	}
+	ctx := context.Background()
+	// src/nvidia/arch/nvalloc/unix/src/osapi.c:rm_cleanup_file_private()
+	// frees the driver's copies of objects exported to the file.
+	mf.exportMu.Lock()
+	exportSlots := mf.exportSlots
+	mf.exportSlots = nil
+	mf.exportMu.Unlock()
+	mf.registerMu.Lock()
+	ctlFileRefs := mf.ctlFileRefs
+	mf.ctlFileRefs = nil
+	mf.registeredCtlFile = nil
+	mf.registerMu.Unlock()
+	for _, desc := range exportSlots {
+		desc.decPinRef(ctx)
+	}
+	for _, ctlFile := range ctlFileRefs {
+		ctlFile.DecRef(ctx)
+	}
 	// src/nvidia/arch/nvalloc/unix/src/osapi.c:rm_cleanup_file_private() =>
 	// RmFreeUnusedClients()
-	ctx := context.Background()
 	for client := range mf.clients {
 		client.objsMu.Lock()
 		deferReleases := mf.nvp.objFree(ctx, client, client.handle)

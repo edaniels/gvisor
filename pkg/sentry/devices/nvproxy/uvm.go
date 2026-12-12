@@ -16,6 +16,7 @@ package nvproxy
 
 import (
 	"fmt"
+	"math"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/nvgpu"
@@ -97,6 +98,7 @@ type uvmFD struct {
 func (fd *uvmFD) Release(context.Context) {
 	fdnotifier.RemoveFD(fd.hostFD)
 	fd.queue.Notify(waiter.EventHUp)
+	fd.memmapFile.hostFDRefs.Closer = &fd.memmapFile
 	fd.memmapFile.MappableRelease()
 }
 
@@ -301,6 +303,160 @@ func uvmIoctlHasFrontendFD[Params any, PtrParams hasFrontendFDAndStatusPtr[Param
 	ioctlParams.SetFrontendFD(ctlFile.hostFD)
 	n, err := uvmIoctlInvoke(ui, ioctlParams)
 	ioctlParams.SetFrontendFD(origFD)
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// uvmMapExternalAllocation implements UVM_MAP_EXTERNAL_ALLOCATION, which
+// unmaps the external mappings in its range on each of its GPUs and maps
+// client hClient's memory hMemory there. A mapping of an OS descriptor's
+// memory holds the descriptor's pin (uvmFDMemmapFile.osDescMaps).
+func uvmMapExternalAllocation[Params any, PtrParams hasFrontendFDAndStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+	if ui.fd == nil {
+		return uvmIoctlHasFrontendFD[Params, PtrParams](ui)
+	}
+	var ioctlParamsValue Params
+	ioctlParams := PtrParams(&ioctlParamsValue)
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	var base, length uint64
+	var hClient, hMemory nvgpu.Handle
+	var gpus []nvgpu.UvmGpuMappingAttributes
+	switch p := any(ioctlParams).(type) {
+	case *nvgpu.UVM_MAP_EXTERNAL_ALLOCATION_PARAMS:
+		base, length, hClient, hMemory = p.Base, p.Length, nvgpu.Handle{Val: p.HClient}, nvgpu.Handle{Val: p.HMemory}
+		gpus = p.PerGPUAttributes[:min(p.GPUAttributesCount, uint64(len(p.PerGPUAttributes)))]
+	case *nvgpu.UVM_MAP_EXTERNAL_ALLOCATION_PARAMS_V550:
+		base, length, hClient, hMemory = p.Base, p.Length, nvgpu.Handle{Val: p.HClient}, nvgpu.Handle{Val: p.HMemory}
+		gpus = p.PerGPUAttributes[:min(p.GPUAttributesCount, uint64(len(p.PerGPUAttributes)))]
+	}
+
+	origFD := ioctlParams.GetFrontendFD()
+	if origFD >= 0 {
+		ctlFileGeneric, _ := ui.t.FDTable().Get(origFD)
+		if ctlFileGeneric == nil {
+			return 0, linuxerr.EINVAL
+		}
+		// Deferred before the client is locked so that it runs after the
+		// client is unlocked, since releasing a control file locks clients.
+		defer ctlFileGeneric.DecRef(ui.ctx)
+		ctlFile, ok := ctlFileGeneric.Impl().(*frontendFD)
+		if !ok {
+			return 0, linuxerr.EINVAL
+		}
+		ioctlParams.SetFrontendFD(ctlFile.hostFD)
+	}
+
+	// Hold the client's lock across the ioctl, so that hMemory names the same
+	// object for nvproxy and the driver. The driver looks the client up among
+	// all of its clients, so a client that is not nvproxy's could name memory
+	// whose pin nvproxy does not track.
+	client, unlock := ui.nvp.getClientWithLock(ui.ctx, hClient)
+	if client == nil {
+		ioctlParams.SetFrontendFD(origFD)
+		return 0, uvmFailWithStatus(ui, ioctlParams, nvgpu.NV_ERR_INVALID_CLIENT)
+	}
+	desc := osDescOf(client.resources[hMemory])
+	mf := &ui.fd.memmapFile
+	mf.osDescMu.Lock()
+	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	ioctlParams.SetFrontendFD(origFD)
+	var unheld []*osDescMem
+	if err == nil && ioctlParams.GetStatus() == nvgpu.NV_OK {
+		for i := range gpus {
+			unheld = append(unheld, mf.unmapOSDescsLocked(gpus[i].GPUUUID, base, base+length)...)
+			if desc != nil {
+				mf.mapOSDescLocked(gpus[i].GPUUUID, base, base+length, desc)
+			}
+		}
+	}
+	mf.osDescMu.Unlock()
+	unlock()
+	for _, desc := range unheld {
+		desc.decPinRef(ui.ctx)
+	}
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// uvmCreateExternalRange implements UVM_CREATE_EXTERNAL_RANGE.
+func uvmCreateExternalRange(ui *uvmIoctlState) (uintptr, error) {
+	if ui.fd == nil {
+		return uvmIoctlSimple[nvgpu.UVM_CREATE_EXTERNAL_RANGE_PARAMS](ui)
+	}
+	var ioctlParams nvgpu.UVM_CREATE_EXTERNAL_RANGE_PARAMS
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	mf := &ui.fd.memmapFile
+	mf.osDescMu.Lock()
+	n, err := uvmIoctlInvoke(ui, &ioctlParams)
+	if err == nil && ioctlParams.RMStatus == nvgpu.NV_OK {
+		if mf.externalRanges == nil {
+			mf.externalRanges = make(map[uint64]uint64)
+		}
+		mf.externalRanges[ioctlParams.Base] = ioctlParams.Base + ioctlParams.Length
+	}
+	mf.osDescMu.Unlock()
+	if err != nil {
+		return n, err
+	}
+	if _, err := ioctlParams.CopyOut(ui.t, ui.ioctlParamsAddr); err != nil {
+		return n, err
+	}
+	return n, nil
+}
+
+// uvmUnmapExternal implements UVM_FREE, UVM_UNMAP_EXTERNAL,
+// UVM_MAP_EXTERNAL_SPARSE, UVM_UNREGISTER_GPU and UVM_UNREGISTER_GPU_VASPACE,
+// which unmap external mappings when they succeed. Freeing an external range
+// unmaps its mappings on every GPU, unmapping and sparsely mapping a range
+// unmap the range's mappings on one GPU, and unregistering a GPU or its VA
+// space unmaps every mapping on the GPU.
+func uvmUnmapExternal[Params any, PtrParams hasStatusPtr[Params]](ui *uvmIoctlState) (uintptr, error) {
+	if ui.fd == nil {
+		return uvmIoctlSimple[Params, PtrParams](ui)
+	}
+	var ioctlParamsValue Params
+	ioctlParams := PtrParams(&ioctlParamsValue)
+	if _, err := ioctlParams.CopyIn(ui.t, ui.ioctlParamsAddr); err != nil {
+		return 0, err
+	}
+	mf := &ui.fd.memmapFile
+	mf.osDescMu.Lock()
+	n, err := uvmIoctlInvoke(ui, ioctlParams)
+	var unheld []*osDescMem
+	if err == nil && ioctlParams.GetStatus() == nvgpu.NV_OK {
+		switch p := any(ioctlParams).(type) {
+		case *nvgpu.UVM_FREE_PARAMS:
+			unheld = mf.freeExternalRangeLocked(p.Base)
+		case *nvgpu.UVM_FREE_PARAMS_V590:
+			unheld = mf.freeExternalRangeLocked(p.Base)
+		case *nvgpu.UVM_UNMAP_EXTERNAL_PARAMS:
+			unheld = mf.unmapOSDescsLocked(p.GPUUUID, p.Base, p.Base+p.Length)
+		case *nvgpu.UVM_MAP_EXTERNAL_SPARSE_PARAMS:
+			unheld = mf.unmapOSDescsLocked(p.GPUUUID, p.Base, p.Base+p.Length)
+		case *nvgpu.UVM_UNREGISTER_GPU_PARAMS:
+			unheld = mf.unmapOSDescsLocked(p.GPUUUID, 0, math.MaxUint64)
+		case *nvgpu.UVM_UNREGISTER_GPU_VASPACE_PARAMS:
+			unheld = mf.unmapOSDescsLocked(p.GPUUUID, 0, math.MaxUint64)
+		}
+	}
+	mf.osDescMu.Unlock()
+	for _, desc := range unheld {
+		desc.decPinRef(ui.ctx)
+	}
 	if err != nil {
 		return n, err
 	}

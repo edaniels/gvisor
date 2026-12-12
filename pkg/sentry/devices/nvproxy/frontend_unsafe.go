@@ -55,11 +55,7 @@ func rmGetEventDataInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS41_PARA
 }
 
 func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
-	defer runtime.KeepAlive(ctrlParams) // since we convert to non-pointer-typed P64
-	origParams := ioctlParams.Params
-	ioctlParams.Params = p64FromPtr(unsafe.Pointer(ctrlParams))
-	n, err := frontendIoctlInvoke(fi, ioctlParams)
-	ioctlParams.Params = origParams
+	n, err := rmControlInvokeNoCopyOut(fi, ioctlParams, ctrlParams)
 	if err != nil {
 		return n, err
 	}
@@ -67,6 +63,17 @@ func rmControlInvoke[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS
 		return n, err
 	}
 	return n, nil
+}
+
+// rmControlInvokeNoCopyOut is rmControlInvoke without copying ioctlParams out
+// to the application.
+func rmControlInvokeNoCopyOut[Params any](fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *Params) (uintptr, error) {
+	defer runtime.KeepAlive(ctrlParams) // since we convert to non-pointer-typed P64
+	origParams := ioctlParams.Params
+	ioctlParams.Params = p64FromPtr(unsafe.Pointer(ctrlParams))
+	n, err := frontendIoctlInvoke(fi, ioctlParams)
+	ioctlParams.Params = origParams
+	return n, err
 }
 
 func ctrlClientSystemGetBuildVersionInvoke(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARAMETERS, ctrlParams *nvgpu.NV0000_CTRL_SYSTEM_GET_BUILD_VERSION_PARAMS, driverVersionBuf, versionBuf, titleBuf *byte) (uintptr, error) {
@@ -320,8 +327,9 @@ func ctrlDebugWriteMemory(fi *frontendIoctlState, ioctlParams *nvgpu.NVOS54_PARA
 		return 0, frontendFailWithStatus(fi, ioctlParams, nvgpu.NV_ERR_INVALID_OBJECT_HANDLE)
 	}
 	// The driver's kernel mapping can bypass the pin's write permissions.
-	// OS descriptor duplicates retain their class but do not own the pin, so
-	// only the original osDescMem can permit writes to application memory.
+	// OS descriptor duplicates retain their class, but only the original
+	// osDescMem records whether the pin permits writes, so only it can permit
+	// writes to application memory.
 	writable := false
 	if mem, ok := memory.impl.(*osDescMem); ok {
 		writable = mem.pinnedWritable

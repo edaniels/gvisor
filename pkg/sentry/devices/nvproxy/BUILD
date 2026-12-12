@@ -39,6 +39,31 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "uvm_va_range",
+    out = "uvm_va_range.go",
+    package = "nvproxy",
+    prefix = "uvmVA",
+    template = "//pkg/segment:generic_range",
+    types = {
+        "T": "uint64",
+    },
+)
+
+go_template_instance(
+    name = "uvm_os_desc_set",
+    out = "uvm_os_desc_set.go",
+    package = "nvproxy",
+    prefix = "uvmOSDesc",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "uvmVARange",
+        "Value": "*uvmOSDescDup",
+        "Functions": "uvmOSDescSetFunctions",
+    },
+)
+
 go_library(
     name = "nvproxy",
     srcs = [
@@ -62,8 +87,10 @@ go_library(
         "seccomp_filters.go",
         "uvm.go",
         "uvm_mmap.go",
+        "uvm_os_desc_set.go",
         "uvm_tools.go",
         "uvm_unsafe.go",
+        "uvm_va_range.go",
         "version.go",
     ],
     visibility = [
@@ -104,13 +131,33 @@ go_library(
 
 go_test(
     name = "nvproxy_test",
-    srcs = ["nvproxy_test.go"],
+    srcs = [
+        "nvproxy_test.go",
+        "osdesc_test.go",
+    ],
     embed = [":nvproxy"],
     deps = [
+        "//pkg/abi/linux",
         "//pkg/abi/nvgpu",
+        "//pkg/errors/linuxerr",
+        "//pkg/fdnotifier",
+        "//pkg/hostarch",
         "//pkg/log",
+        "//pkg/marshal",
+        "//pkg/safemem",
         "//pkg/seccomp",
+        "//pkg/sentry/arch",
         "//pkg/sentry/devices/nvproxy/nvconf",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/limits",
+        "//pkg/sentry/memmap",
+        "//pkg/sentry/mm",
+        "//pkg/sentry/vfs",
+        "//pkg/sync",
+        "//pkg/usermem",
+        "//pkg/waiter",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

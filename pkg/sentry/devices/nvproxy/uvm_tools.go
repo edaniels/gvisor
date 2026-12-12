@@ -86,6 +86,10 @@ type uvmToolsFD struct {
 	// The host driver keeps them pinned until hostFD is closed.
 	mirrorsMu sync.Mutex  `state:"nosave"`
 	mirrors   []appMirror `state:"nosave"`
+	// vaSpaceFiles are the UVM files whose VA spaces the host event
+	// trackers track, each holding a reference. They are protected by
+	// mirrorsMu.
+	vaSpaceFiles []*vfs.FileDescription
 }
 
 // Release implements vfs.FileDescriptionImpl.Release.
@@ -95,11 +99,16 @@ func (fd *uvmToolsFD) Release(ctx context.Context) {
 	// Closing hostFD makes the host driver unpin its view of the mirrors.
 	unix.Close(int(fd.hostFD))
 	fd.mirrorsMu.Lock()
-	defer fd.mirrorsMu.Unlock()
 	for i := range fd.mirrors {
 		fd.mirrors[i].release(ctx)
 	}
 	fd.mirrors = nil
+	vaSpaceFiles := fd.vaSpaceFiles
+	fd.vaSpaceFiles = nil
+	fd.mirrorsMu.Unlock()
+	for _, file := range vaSpaceFiles {
+		file.DecRef(ctx)
+	}
 }
 
 // EventRegister implements waiter.Waitable.EventRegister.
@@ -232,6 +241,11 @@ func uvmToolsInitEventTracker(ui *uvmIoctlState) (uintptr, error) {
 	if hostParams.RMStatus == nvgpu.NV_OK {
 		ui.toolsFD.mirrorsMu.Lock()
 		ui.toolsFD.mirrors = append(ui.toolsFD.mirrors, mirrors...)
+		// The tracker keeps the VA space's file open until hostFD is
+		// closed (uvm_tools.c:create_event_tracker()), and with it the VA
+		// space's external mappings, so this file keeps the VA space's FD.
+		uvmFileGeneric.IncRef()
+		ui.toolsFD.vaSpaceFiles = append(ui.toolsFD.vaSpaceFiles, uvmFileGeneric)
 		ui.toolsFD.mirrorsMu.Unlock()
 		releaseMirrors.Release()
 	}
