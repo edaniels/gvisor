@@ -175,7 +175,9 @@ func (d *packetMMapDispatcher) readMMappedPackets() (stack.PacketBufferList, boo
 		})
 		if d.e.gsoKind == stack.HostGSOSupported {
 			// The kernel writes virtioNetHdr just before the packet.
-			pkt.GROSegmentSize = groSegmentSize(hdr[int(hdr.tpMac())-virtioNetHdrSize:])
+			vnetHdr := hdr[int(hdr.tpMac())-virtioNetHdrSize:]
+			pkt.GROSegmentSize = groSegmentSize(vnetHdr)
+			pkt.GRODatagramSize = groDatagramSize(vnetHdr, hdr.Payload(), d.e.hdrSize)
 		}
 		pkts.PushBack(pkt)
 		// Release packet to kernel.

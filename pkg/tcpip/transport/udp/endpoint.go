@@ -22,6 +22,7 @@ import (
 	"net/netip"
 	"time"
 
+	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checksum"
@@ -997,6 +998,58 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 		return
 	}
 
+	// Fill in what the datagrams that pkt carries have in common.
+	template := udpPacket{
+		netProto: pkt.NetworkProtocolNumber,
+		senderAddress: tcpip.FullAddress{
+			NIC:  pkt.NICID,
+			Addr: id.Remote.Addr(),
+			Port: hdr.SourcePort(),
+		},
+		destinationAddress: tcpip.FullAddress{
+			NIC:  pkt.NICID,
+			Addr: id.Local.Addr(),
+			Port: hdr.DestinationPort(),
+		},
+		receivedAt: e.stack.Clock().Now(),
+	}
+
+	// Save any useful information from the network header to the packet.
+	template.tosOrTClass, _ = pkt.Network().TOS()
+	switch pkt.NetworkProtocolNumber {
+	case header.IPv4ProtocolNumber:
+		template.ttlOrHopLimit = header.IPv4(pkt.NetworkHeader().Slice()).TTL()
+	case header.IPv6ProtocolNumber:
+		template.ttlOrHopLimit = header.IPv6(pkt.NetworkHeader().Slice()).HopLimit()
+	}
+
+	// TODO(gvisor.dev/issue/3556): r.LocalAddress may be a multicast or broadcast
+	// address. packetInfo.LocalAddr should hold a unicast address that can be
+	// used to respond to the incoming packet.
+	localAddr := pkt.Network().DestinationAddress()
+	template.packetInfo.LocalAddr = localAddr
+	template.packetInfo.DestinationAddr = localAddr
+	template.packetInfo.NIC = pkt.NICID
+
+	// A packet that GRO coalesced from datagrams of pkt.GRODatagramSize payload
+	// bytes is delivered as those datagrams, the last of which may be shorter,
+	// as Linux does for sockets that did not enable UDP_GRO.
+	payloadSize := pkt.Data().Size()
+	datagramSize := int(pkt.GRODatagramSize)
+	if datagramSize == 0 || datagramSize >= payloadSize {
+		e.deliverDatagram(&template, pkt, 0, payloadSize)
+		return
+	}
+	for offset := 0; offset < payloadSize; offset += datagramSize {
+		e.deliverDatagram(&template, pkt, offset, min(datagramSize, payloadSize-offset))
+	}
+}
+
+// deliverDatagram queues a copy of template for reading that holds the size
+// bytes of pkt's payload starting at offset.
+//
+// +checklocksexclude:e.rcvMu
+func (e *endpoint) deliverDatagram(template *udpPacket, pkt *stack.PacketBuffer, offset, size int) {
 	e.stack.Stats().UDP.PacketsReceived.Increment()
 	e.stats.PacketsReceived.Increment()
 
@@ -1021,42 +1074,11 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	wasEmpty := e.rcvBufSize == 0
 
 	// Push new packet into receive list and increment the buffer size.
-	packet := &udpPacket{
-		netProto: pkt.NetworkProtocolNumber,
-		senderAddress: tcpip.FullAddress{
-			NIC:  pkt.NICID,
-			Addr: id.Remote.Addr(),
-			Port: hdr.SourcePort(),
-		},
-		destinationAddress: tcpip.FullAddress{
-			NIC:  pkt.NICID,
-			Addr: id.Local.Addr(),
-			Port: hdr.DestinationPort(),
-		},
-		// We need to clone the packet because ReadTo modifies the write index of
-		// the underlying buffer. Clone does not copy the data, just the metadata.
-		pkt: pkt.Clone(),
-	}
+	packet := new(udpPacket)
+	*packet = *template
+	packet.pkt = datagramBuffer(pkt, offset, size)
 	e.rcvList.PushBack(packet)
 	e.rcvBufSize += packet.pkt.MemSize()
-
-	// Save any useful information from the network header to the packet.
-	packet.tosOrTClass, _ = pkt.Network().TOS()
-	switch pkt.NetworkProtocolNumber {
-	case header.IPv4ProtocolNumber:
-		packet.ttlOrHopLimit = header.IPv4(pkt.NetworkHeader().Slice()).TTL()
-	case header.IPv6ProtocolNumber:
-		packet.ttlOrHopLimit = header.IPv6(pkt.NetworkHeader().Slice()).HopLimit()
-	}
-
-	// TODO(gvisor.dev/issue/3556): r.LocalAddress may be a multicast or broadcast
-	// address. packetInfo.LocalAddr should hold a unicast address that can be
-	// used to respond to the incoming packet.
-	localAddr := pkt.Network().DestinationAddress()
-	packet.packetInfo.LocalAddr = localAddr
-	packet.packetInfo.DestinationAddr = localAddr
-	packet.packetInfo.NIC = pkt.NICID
-	packet.receivedAt = e.stack.Clock().Now()
 
 	e.rcvMu.Unlock()
 
@@ -1064,6 +1086,32 @@ func (e *endpoint) HandlePacket(id stack.TransportEndpointID, pkt *stack.PacketB
 	if wasEmpty {
 		e.waiterQueue.Notify(waiter.ReadableEvents)
 	}
+}
+
+// datagramBuffer returns a packet buffer to read the size bytes of pkt's
+// payload that start at offset from.
+func datagramBuffer(pkt *stack.PacketBuffer, offset, size int) *stack.PacketBuffer {
+	if size == pkt.Data().Size() {
+		// We need to clone the packet because ReadTo modifies the write index of
+		// the underlying buffer. Clone does not copy the data, just the metadata.
+		return pkt.Clone()
+	}
+	// A datagram split from a coalesced packet is copied with its headers, so
+	// that while it is queued it keeps alive only the memory it is charged for,
+	// not the buffer of the whole coalesced packet.
+	netHdr := pkt.NetworkHeader().Slice()
+	udpHdr := pkt.TransportHeader().Slice()
+	hdrs := buffer.NewView(len(netHdr) + len(udpHdr))
+	hdrs.Write(netHdr)
+	hdrs.Write(udpHdr)
+	buf := buffer.MakeWithView(hdrs)
+	buf.Append(pkt.Data().AsRange().SubRange(offset).Capped(size).ToView())
+	datagram := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+	datagram.NetworkProtocolNumber = pkt.NetworkProtocolNumber
+	datagram.TransportProtocolNumber = pkt.TransportProtocolNumber
+	datagram.NetworkHeader().Consume(len(netHdr))
+	datagram.TransportHeader().Consume(len(udpHdr))
+	return datagram
 }
 
 // +checklocksexclude:e.mu

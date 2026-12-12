@@ -20,6 +20,7 @@ package fdbased
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -834,6 +835,183 @@ func TestDispatchPacketFormat(t *testing.T) {
 				t.Errorf("pkt.GROSegmentSize = %d, want %d", pkt.GROSegmentSize, wantGROSegmentSize)
 			}
 		})
+	}
+}
+
+// hostGSOFrame returns an Ethernet frame with an IP header of the given version
+// and transport protocol, followed by payloadSize zero bytes. An IPv4 header
+// carries ipv4Options.
+func hostGSOFrame(version int, protocol tcpip.TransportProtocolNumber, payloadSize int, ipv4Options ...header.IPv4SerializableOption) []byte {
+	eth := []byte{1, 2, 3, 4, 5, 60, 1, 2, 3, 4, 5, 61, 0x08, 0x00}
+	var ip []byte
+	switch version {
+	case header.IPv4Version:
+		opts := header.IPv4OptionsSerializer(ipv4Options)
+		ip = make([]byte, header.IPv4MinimumSize+int(opts.Length()))
+		header.IPv4(ip).Encode(&header.IPv4Fields{
+			TotalLength: uint16(len(ip) + payloadSize),
+			TTL:         64,
+			Protocol:    uint8(protocol),
+			SrcAddr:     netip.MustParseAddr("10.0.0.1"),
+			DstAddr:     netip.MustParseAddr("10.0.0.2"),
+			Options:     opts,
+		})
+	case header.IPv6Version:
+		eth[12], eth[13] = 0x86, 0xdd
+		ip = make([]byte, header.IPv6MinimumSize)
+		header.IPv6(ip).Encode(&header.IPv6Fields{
+			PayloadLength:     uint16(payloadSize),
+			TransportProtocol: protocol,
+			HopLimit:          64,
+			SrcAddr:           netip.MustParseAddr("fd00::1"),
+			DstAddr:           netip.MustParseAddr("fd00::2"),
+		})
+	}
+	return slices.Concat(eth, ip, make([]byte, payloadSize))
+}
+
+// hostGSOFrameWithDestinationOptions returns a frame like hostGSOFrame with an
+// IPv6 protocol and a destination options header of extHdrSize bytes behind
+// the IPv6 header.
+func hostGSOFrameWithDestinationOptions(protocol tcpip.TransportProtocolNumber, payloadSize, extHdrSize int) []byte {
+	frame := hostGSOFrame(header.IPv6Version, tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier), payloadSize)
+	extHdr := make([]byte, extHdrSize)
+	extHdr[0] = uint8(protocol)
+	extHdr[1] = uint8(extHdrSize/8 - 1)
+	// The remaining bytes are a PadN option.
+	extHdr[2] = 1
+	extHdr[3] = uint8(extHdrSize - 4)
+	const udpOffset = header.EthernetMinimumSize + header.IPv6MinimumSize
+	return slices.Concat(frame[:udpOffset], extHdr, frame[udpOffset:])
+}
+
+// TestDispatchHostGRODatagramSize checks the TCP segment and UDP datagram sizes
+// that dispatchers record for packets that the host coalesced, as Linux
+// describes them in the virtioNetHdr of a packet socket.
+func TestDispatchHostGRODatagramSize(t *testing.T) {
+	// Offsets of headers in an Ethernet frame with an IPv4 header. A VXLAN
+	// packet carries an Ethernet frame behind its UDP and VXLAN headers.
+	const (
+		udpV4     = header.EthernetMinimumSize + header.IPv4MinimumSize
+		udpV6     = header.EthernetMinimumSize + header.IPv6MinimumSize
+		innerIPv4 = udpV4 + header.UDPMinimumSize + 8 + header.EthernetMinimumSize
+		innerL4   = innerIPv4 + header.IPv4MinimumSize
+	)
+	for _, test := range []struct {
+		name         string
+		vnetHdr      virtioNetHdr
+		frame        []byte
+		wantSegment  uint16
+		wantDatagram uint16
+	}{
+		{
+			name:         "UDPv4",
+			vnetHdr:      virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4, csumOffset: 6},
+			frame:        hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+			wantDatagram: 1000,
+		},
+		{
+			// IP_OPTIONS with a Router Alert option makes the IPv4 header 24 bytes.
+			name:         "UDPv4 with options",
+			vnetHdr:      virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4 + 4, csumOffset: 6},
+			frame:        hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000, &header.IPv4SerializableRouterAlertOption{}),
+			wantDatagram: 1000,
+		},
+		{
+			name:         "UDPv6",
+			vnetHdr:      virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6, csumOffset: 6},
+			frame:        hostGSOFrame(header.IPv6Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+			wantDatagram: 1000,
+		},
+		{
+			name:         "UDPv6 with destination options",
+			vnetHdr:      virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 8, csumOffset: 6},
+			frame:        hostGSOFrameWithDestinationOptions(header.UDPProtocolNumber, header.UDPMinimumSize+3000, 8),
+			wantDatagram: 1000,
+		},
+		{
+			name:    "UDPv6 with destination options and checksum start past the UDP header",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + 8 + header.UDPMinimumSize + 8, csumOffset: 6},
+			frame:   hostGSOFrameWithDestinationOptions(header.UDPProtocolNumber, header.UDPMinimumSize+3000, 8),
+		},
+		{
+			name:    "UDPv6 checksum start past the UDP header",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV6 + header.UDPMinimumSize + 8, csumOffset: 6},
+			frame:   hostGSOFrame(header.IPv6Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+		},
+		{
+			name:    "UDP in VXLAN",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: innerL4, csumOffset: 6},
+			frame:   hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, innerL4-udpV4+header.UDPMinimumSize+3000),
+		},
+		{
+			name:        "TCP in VXLAN",
+			vnetHdr:     virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_TCPV4, gsoSize: 1448, csumStart: innerL4, csumOffset: 16},
+			frame:       hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, innerL4-udpV4+header.TCPMinimumSize+3*1448),
+			wantSegment: 1448,
+		},
+		{
+			name:    "UDP without checksum to complete",
+			vnetHdr: virtioNetHdr{flags: 2 /* VIRTIO_NET_HDR_F_DATA_VALID */, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4, csumOffset: 6},
+			frame:   hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+		},
+		{
+			name:    "UDP with the checksum offset of TCP",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4, csumOffset: 16},
+			frame:   hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000),
+		},
+		{
+			name:    "UDP GSO type on TCP",
+			vnetHdr: virtioNetHdr{flags: _VIRTIO_NET_HDR_F_NEEDS_CSUM, gsoType: _VIRTIO_NET_HDR_GSO_UDP_L4, gsoSize: 1000, csumStart: udpV4, csumOffset: 6},
+			frame:   hostGSOFrame(header.IPv4Version, header.TCPProtocolNumber, header.UDPMinimumSize+3000),
+		},
+	} {
+		for _, dispatcher := range []struct {
+			name string
+			new  func(fd int, e *endpoint, opts *Options) (linkDispatcher, error)
+		}{
+			{name: "readV", new: newReadVDispatcher},
+			{name: "recvMMsg", new: newRecvMMsgDispatcher},
+		} {
+			t.Run(fmt.Sprintf("%s/%s", test.name, dispatcher.name), func(t *testing.T) {
+				fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Close(fds[0])
+				defer unix.Close(fds[1])
+				if err := unix.Sendmsg(fds[1], slices.Concat(test.vnetHdr.marshal(), test.frame), nil, nil, 0); err != nil {
+					t.Fatal(err)
+				}
+
+				sink := &fakeNetworkDispatcher{}
+				d, err := dispatcher.new(fds[0], &endpoint{
+					addr:       tcpip.LinkAddress(test.frame[:header.EthernetAddressSize]),
+					hdrSize:    header.EthernetMinimumSize,
+					dispatcher: sink,
+					gsoKind:    stack.HostGSOSupported,
+				}, &Options{ProcessorsPerChannel: 1})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer d.close()
+				defer d.release()
+				if ok, err := d.dispatch(); !ok || err != nil {
+					t.Fatalf("d.dispatch() = %v, %v", ok, err)
+				}
+				if got := len(sink.pkts); got != 1 {
+					t.Fatalf("len(sink.pkts) = %d, want 1", got)
+				}
+				pkt := sink.pkts[0]
+				defer pkt.DecRef()
+				if pkt.GROSegmentSize != test.wantSegment {
+					t.Errorf("pkt.GROSegmentSize = %d, want %d", pkt.GROSegmentSize, test.wantSegment)
+				}
+				if pkt.GRODatagramSize != test.wantDatagram {
+					t.Errorf("pkt.GRODatagramSize = %d, want %d", pkt.GRODatagramSize, test.wantDatagram)
+				}
+			})
+		}
 	}
 }
 

@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"testing"
 
+	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
@@ -55,5 +56,42 @@ func TestPacketMMapHostGRO(t *testing.T) {
 	}
 	if got := pkt.GROSegmentSize; got != 1448 {
 		t.Errorf("pkt.GROSegmentSize = %d, want 1448", got)
+	}
+}
+
+func TestPacketMMapHostUDPGRO(t *testing.T) {
+	// A ring with one UDP packet that the host coalesced from datagrams of
+	// 1000 bytes, preceded by its virtioNetHdr.
+	ring := make([]byte, 2*tpFrameSize)
+	frame := tPacketHdr(ring)
+	const mac = 64
+	payload := hostGSOFrame(header.IPv4Version, header.UDPProtocolNumber, header.UDPMinimumSize+3000)
+	vnetHdr := virtioNetHdr{
+		flags:      _VIRTIO_NET_HDR_F_NEEDS_CSUM,
+		gsoType:    _VIRTIO_NET_HDR_GSO_UDP_L4,
+		gsoSize:    1000,
+		csumStart:  header.EthernetMinimumSize + header.IPv4MinimumSize,
+		csumOffset: 6,
+	}
+	copy(frame[mac-virtioNetHdrSize:], vnetHdr.marshal())
+	copy(frame[mac:], payload)
+	binary.LittleEndian.PutUint16(frame[tpMacOffset:], mac)
+	binary.LittleEndian.PutUint32(frame[tpSnapLenOffset:], uint32(len(payload)))
+	frame.setTPStatus(tpStatusUser)
+
+	d := &packetMMapDispatcher{
+		e:          &endpoint{gsoKind: stack.HostGSOSupported, hdrSize: header.EthernetMinimumSize},
+		ringBuffer: ring,
+	}
+	pkts, _, err := d.readMMappedPackets()
+	if err != nil {
+		t.Fatalf("readMMappedPackets: %s", err)
+	}
+	defer pkts.DecRef()
+	if got := pkts.Len(); got != 1 {
+		t.Fatalf("got %d packets, want 1", got)
+	}
+	if got := pkts.AsSlice()[0].GRODatagramSize; got != 1000 {
+		t.Errorf("pkt.GRODatagramSize = %d, want 1000", got)
 	}
 }
