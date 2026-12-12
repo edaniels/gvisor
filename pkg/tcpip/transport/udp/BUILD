@@ -74,7 +74,10 @@ go_test(
 go_test(
     name = "udp_test",
     size = "small",
-    srcs = ["codec_queue_benchmark_test.go"],
+    srcs = [
+        "codec_queue_benchmark_test.go",
+        "endpoint_test.go",
+    ],
     embed = [":udp"],
     deps = [
         "//pkg/buffer",
@@ -83,5 +86,6 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/header",
         "//pkg/tcpip/stack",
+        "//pkg/waiter",
     ],
 )
