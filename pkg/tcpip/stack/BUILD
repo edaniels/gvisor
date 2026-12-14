@@ -370,3 +370,18 @@ go_test(
         "//pkg/tcpip/stack",
     ],
 )
+
+go_test(
+    name = "experiment_option_test",
+    size = "small",
+    srcs = [
+        "experiment_option_test.go",
+    ],
+    deps = [
+        ":stack",
+        "//pkg/buffer",
+        "//pkg/refs",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+    ],
+)

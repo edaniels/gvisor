@@ -920,6 +920,7 @@ func (pk *PacketBuffer) ExperimentOptionValue() (uint16, bool) {
 		dataBuf := pk.Data().ToBuffer()
 		buf.Merge(&dataBuf)
 		it := header.MakeIPv6PayloadIterator(header.IPv6ExtensionHeaderIdentifier(h.NextHeader()), buf)
+		defer it.Release()
 
 		for {
 			hdr, done, err := it.Next()
