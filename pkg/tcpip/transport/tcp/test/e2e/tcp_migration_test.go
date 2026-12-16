@@ -814,7 +814,7 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 				b.Release()
 			}
 
-			restoredStack, ep := saveAndRestore(t, c)
+			restoredStack, ep := saveAndRestore(t, c, false /* spoofing */)
 			iss := seqnum.Value(testcontext.TestInitialSequenceNumber)
 			if tc.want != sendsNothing {
 				checkRestoreProbe(t, ep, c.IRS.Add(1), iss.Add(1))
@@ -932,9 +932,278 @@ func TestRestoreRetransmitTimer(t *testing.T) {
 	}
 }
 
+// TestRestoreFinWait2RemotePeer checks how a connection with a peer outside the
+// stack, carried across restore in FIN-WAIT-2, answers the peer's next segment.
+// That is a new SYN for its address pair that reuses the peer's initial
+// sequence number, or a FIN the stack received before save.
+func TestRestoreFinWait2RemotePeer(t *testing.T) {
+	rcvNxt := seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1)
+	for _, tc := range []struct {
+		name string
+		// closeEndpoint is set if the application closes the endpoint rather
+		// than shutting down its write side.
+		closeEndpoint bool
+		// finQueuedAtSave is set if the peer's FIN is queued on the endpoint
+		// at save, in place of the SYN after restore.
+		finQueuedAtSave bool
+		// spoofing is set if the restored NIC spoofs, which makes every
+		// address local to the stack but keeps the peer outside it.
+		spoofing bool
+		// wantFlags and wantAck are the flags and acknowledgement number of
+		// the answer. A closed endpoint is closed at restore, so the listener
+		// answers the SYN with a SYN-ACK. An endpoint the application still
+		// holds answers with a challenge ACK. An endpoint with a FIN queued
+		// is kept and acknowledges the FIN.
+		wantFlags header.TCPFlags
+		wantAck   seqnum.Value
+	}{
+		{name: "Closed", closeEndpoint: true, wantFlags: header.TCPFlagSyn | header.TCPFlagAck, wantAck: rcvNxt},
+		{name: "ClosedSpoofing", closeEndpoint: true, spoofing: true, wantFlags: header.TCPFlagSyn | header.TCPFlagAck, wantAck: rcvNxt},
+		{name: "WriteShutdown", wantFlags: header.TCPFlagAck, wantAck: rcvNxt},
+		{name: "ClosedFINQueuedAtSave", closeEndpoint: true, finQueuedAtSave: true, wantFlags: header.TCPFlagAck, wantAck: rcvNxt.Add(1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testcontext.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+			c.Stack().SetAllowLiveTCPMigration(true)
+			c.Stack().SetRemoveConf(true)
+
+			c.Create(-1)
+			if err := c.EP.Bind(tcpip.FullAddress{Port: testcontext.StackPort}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := c.EP.Listen(10); err != nil {
+				t.Fatalf("Listen failed: %v", err)
+			}
+			c.PassiveConnect(100, -1, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS})
+			var server tcpip.Endpoint
+			if err := testutil.Poll(func() error {
+				ep, _, err := c.EP.Accept(nil)
+				if err != nil {
+					return fmt.Errorf("accept failed: %v", err)
+				}
+				server = ep
+				return nil
+			}, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+
+			// The stack sends its FIN and the peer acknowledges it.
+			if tc.closeEndpoint {
+				server.Close()
+			} else if err := server.Shutdown(tcpip.ShutdownWrite); err != nil {
+				t.Fatalf("Shutdown failed: %v", err)
+			}
+			c.GetPacket().Release()
+			peerSegment := &testcontext.Headers{
+				SrcPort: testcontext.TestPort,
+				DstPort: testcontext.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  rcvNxt,
+				AckNum:  c.IRS.Add(2),
+				RcvWnd:  30000,
+			}
+			c.SendPacket(nil, peerSegment)
+			if err := testutil.Poll(func() error {
+				if got, want := tcp.EndpointState(server.State()), tcp.StateFinWait2; got != want {
+					return fmt.Errorf("got endpoint state %v, want %v", got, want)
+				}
+				return nil
+			}, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+
+			if tc.finQueuedAtSave {
+				// The paused stack queues the FIN on the endpoint without
+				// processing it.
+				c.Stack().Pause()
+				defer c.Stack().Resume()
+				peerSegment.Flags |= header.TCPFlagFin
+				c.SendPacket(nil, peerSegment)
+			}
+			_, ep := saveAndRestore(t, c, tc.spoofing)
+			tcpip.AsyncLoading.Wait()
+			if !tc.finQueuedAtSave {
+				syn := stack.NewPacketBuffer(stack.PacketBufferOptions{
+					Payload: c.BuildSegment(nil, &testcontext.Headers{
+						SrcPort: testcontext.TestPort,
+						DstPort: testcontext.StackPort,
+						Flags:   header.TCPFlagSyn,
+						SeqNum:  seqnum.Value(testcontext.TestInitialSequenceNumber),
+						RcvWnd:  30000,
+					}),
+				})
+				ep.InjectInbound(ipv4.ProtocolNumber, syn)
+				syn.DecRef()
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			pkt := ep.ReadContext(ctx)
+			if pkt == nil {
+				t.Fatal("no answer to the peer's segment")
+			}
+			defer pkt.DecRef()
+			v := pkt.ToView()
+			defer v.Release()
+			checker.IPv4(t, v, checker.TCP(
+				checker.DstPort(testcontext.TestPort),
+				checker.TCPAckNum(uint32(tc.wantAck)),
+				checker.TCPFlags(tc.wantFlags),
+			))
+		})
+	}
+}
+
+// TestRestoreFinWait2PeerInStack checks how the peer of a closed endpoint
+// carried across restore in FIN-WAIT-2 ends its connection when both are
+// endpoints of the same stack, over a loopback NIC or over another NIC that
+// loops back packets to its own address.
+func TestRestoreFinWait2PeerInStack(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		newLink     func() stack.LinkEndpoint
+		addr        netip.Prefix
+		handleLocal bool
+		// lingerTimeout is set if the FIN-WAIT-2 timeout passes after restore
+		// before the peer closes.
+		lingerTimeout bool
+		// wantState is the peer's state after it closes. The endpoint is kept
+		// at restore, so the peer's FIN completes the close, unless the
+		// endpoint's FIN-WAIT-2 timer closed it first and the FIN draws a
+		// reset.
+		wantState tcp.EndpointState
+	}{
+		{name: "LoopbackNIC", newLink: loopback.New, addr: loopbackAddr, wantState: tcp.StateClose},
+		{
+			name:        "OwnAddressOnNIC",
+			newLink:     func() stack.LinkEndpoint { return channel.New(10, e2e.DefaultMTU, "") },
+			addr:        testcontext.StackAddrWithPrefix,
+			handleLocal: true,
+			wantState:   tcp.StateClose,
+		},
+		{name: "LoopbackNICAfterLingerTimeout", newLink: loopback.New, addr: loopbackAddr, lingerTimeout: true, wantState: tcp.StateError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The restored stack keeps HandleLocal from the saved one.
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+				Clock:              faketime.NewManualClock(),
+				HandleLocal:        tc.handleLocal,
+			})
+			defer s.Destroy()
+			s.SetAllowLiveTCPMigration(true)
+			s.SetRemoveConf(true)
+			configureNIC(t, s, tc.newLink(), tc.addr)
+
+			var wq waiter.Queue
+			listener, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &wq)
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %v", err)
+			}
+			defer listener.Close()
+			if err := listener.Bind(tcpip.FullAddress{Port: 1234}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := listener.Listen(1); err != nil {
+				t.Fatalf("Listen failed: %v", err)
+			}
+			client, err := s.NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &waiter.Queue{})
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %v", err)
+			}
+			defer client.Close()
+			if err := client.Connect(tcpip.FullAddress{Addr: tc.addr.Addr(), Port: 1234}); err != nil {
+				if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+					t.Fatalf("Connect failed: %v", err)
+				}
+			}
+			var server tcpip.Endpoint
+			if err := testutil.Poll(func() error {
+				ep, _, err := listener.Accept(nil)
+				if err != nil {
+					return fmt.Errorf("accept failed: %v", err)
+				}
+				server = ep
+				return nil
+			}, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+			server.Close()
+			if err := testutil.Poll(func() error {
+				if got, want := tcp.EndpointState(server.State()), tcp.StateFinWait2; got != want {
+					return fmt.Errorf("got endpoint state %v, want %v", got, want)
+				}
+				return nil
+			}, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+
+			s.Pause()
+			var buf bytes.Buffer
+			_, saveErr := state.Save(t.Context(), &buf, s)
+			s.Resume()
+			if saveErr != nil {
+				t.Fatalf("Save failed: %v", saveErr)
+			}
+			restoredStack := stack.New(stack.Options{AllowLiveTCPMigration: true})
+			defer restoredStack.Destroy()
+			if _, err := state.Load(t.Context(), &buf, restoredStack); err != nil {
+				t.Fatalf("Load failed: %v", err)
+			}
+			configureNIC(t, restoredStack, tc.newLink(), tc.addr)
+			restoredStack.Restore()
+			tcpip.AsyncLoading.Wait()
+			if tc.lingerTimeout {
+				// The restored stack uses the saved clock.
+				restoredStack.Clock().(*faketime.ManualClock).Advance(tcp.DefaultTCPLingerTimeout)
+			}
+
+			var restoredClient *tcp.Endpoint
+			for _, ep := range restoredStack.RegisteredEndpoints() {
+				if ep, ok := ep.(*tcp.Endpoint); ok && ep.TransportEndpointInfo.ID.Local.Port() != 1234 {
+					restoredClient = ep
+				}
+			}
+			if restoredClient == nil {
+				t.Fatal("no restored client endpoint")
+			}
+			restoredClient.Close()
+			if err := testutil.Poll(func() error {
+				if got := tcp.EndpointState(restoredClient.State()); got != tc.wantState {
+					return fmt.Errorf("got peer state %v, want %v", got, tc.wantState)
+				}
+				return nil
+			}, 5*time.Second); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+// loopbackAddr is the address of the loopback NICs these tests create.
+var loopbackAddr = netip.MustParsePrefix("127.0.0.1/8")
+
+// configureNIC gives s NIC 1 on link with address addr and a default route
+// through it.
+func configureNIC(t *testing.T, s *stack.Stack, link stack.LinkEndpoint, addr netip.Prefix) {
+	t.Helper()
+	if err := s.CreateNIC(1, link); err != nil {
+		t.Fatalf("CreateNIC failed: %v", err)
+	}
+	if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: addr,
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatalf("AddProtocolAddress failed: %v", err)
+	}
+	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
+}
+
 // saveAndRestore saves c's stack and restores it on a new stack with one NIC
-// that has the same address and a default route.
-func saveAndRestore(t *testing.T, c *testcontext.Context) (*stack.Stack, *channel.Endpoint) {
+// that has the same address, spoofing as given, and a default route.
+func saveAndRestore(t *testing.T, c *testcontext.Context, spoofing bool) (*stack.Stack, *channel.Endpoint) {
 	t.Helper()
 	var buf bytes.Buffer
 	if _, err := state.Save(t.Context(), &buf, c.Stack()); err != nil {
@@ -954,6 +1223,9 @@ func saveAndRestore(t *testing.T, c *testcontext.Context) (*stack.Stack, *channe
 		AddressWithPrefix: testcontext.StackAddrWithPrefix,
 	}, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress failed: %v", err)
+	}
+	if err := restoredStack.SetSpoofing(1, spoofing); err != nil {
+		t.Fatalf("SetSpoofing failed: %v", err)
 	}
 	restoredStack.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
 	restoredStack.Restore()
@@ -1026,7 +1298,7 @@ func TestRestoreProbe(t *testing.T) {
 				b.Release()
 			}
 
-			_, ep := saveAndRestore(t, c)
+			_, ep := saveAndRestore(t, c, false /* spoofing */)
 			checkRestoreProbe(t, ep, c.IRS.Add(1), seqnum.Value(testcontext.TestInitialSequenceNumber).Add(1))
 
 			ack := stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -1068,20 +1340,6 @@ func TestRestoreProbe(t *testing.T) {
 // TestRestoreProbeLoopback checks that two connected endpoints in the same
 // stack probe each other at restore without drawing a reset or a drop.
 func TestRestoreProbeLoopback(t *testing.T) {
-	addr := netip.MustParsePrefix("127.0.0.1/8")
-	configure := func(s *stack.Stack) {
-		t.Helper()
-		if err := s.CreateNIC(1, loopback.New()); err != nil {
-			t.Fatalf("CreateNIC failed: %v", err)
-		}
-		if err := s.AddProtocolAddress(1, tcpip.ProtocolAddress{
-			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: addr,
-		}, stack.AddressProperties{}); err != nil {
-			t.Fatalf("AddProtocolAddress failed: %v", err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: 1}})
-	}
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
@@ -1090,7 +1348,7 @@ func TestRestoreProbeLoopback(t *testing.T) {
 	defer s.Destroy()
 	s.SetAllowLiveTCPMigration(true)
 	s.SetRemoveConf(true)
-	configure(s)
+	configureNIC(t, s, loopback.New(), loopbackAddr)
 
 	newEndpoint := func(wq *waiter.Queue) tcpip.Endpoint {
 		t.Helper()
@@ -1113,7 +1371,7 @@ func TestRestoreProbeLoopback(t *testing.T) {
 	}
 	client := newEndpoint(&waiter.Queue{})
 	defer client.Close()
-	if err := client.Connect(tcpip.FullAddress{Addr: addr.Addr(), Port: 1234}); err != nil {
+	if err := client.Connect(tcpip.FullAddress{Addr: loopbackAddr.Addr(), Port: 1234}); err != nil {
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 			t.Fatalf("Connect failed: %v", err)
 		}
@@ -1166,7 +1424,7 @@ func TestRestoreProbeLoopback(t *testing.T) {
 	if _, err := state.Load(t.Context(), &buf, restoredStack); err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
-	configure(restoredStack)
+	configureNIC(t, restoredStack, loopback.New(), loopbackAddr)
 	resetsSent := restoredStack.Stats().TCP.ResetsSent.Value()
 	received := restoredStack.Stats().TCP.ValidSegmentsReceived.Value()
 	dropped := restoredStack.Stats().DroppedPackets.Value()
@@ -1247,7 +1505,7 @@ func TestRestoreProbeKeepsDelayedACK(t *testing.T) {
 		t.Fatal("ACK sent without delay")
 	}
 
-	restoredStack, ep := saveAndRestore(t, c)
+	restoredStack, ep := saveAndRestore(t, c, false /* spoofing */)
 	// The probe keeps the right edge of the window that the endpoint
 	// advertised before the peer's byte.
 	checkRestoreProbe(t, ep, c.IRS.Add(1), iss.Add(2), checker.TCPWindow(wnd))
@@ -1337,7 +1595,7 @@ func TestRestoreProbeKeepsCongestionWindow(t *testing.T) {
 	// the last send older than one RTO when the restored endpoint sends.
 	c.Stack().Clock().(*faketime.ManualClock).Advance(rto / 2)
 
-	restoredStack, ep := saveAndRestore(t, c)
+	restoredStack, ep := saveAndRestore(t, c, false /* spoofing */)
 	checkRestoreProbe(t, ep, c.IRS.Add(1).Add(first), iss.Add(1))
 
 	// Open the peer's window without acknowledging new data, so that the

@@ -264,11 +264,26 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		}
 		e.state.Store(e.origEndpointState)
 		log.Infof("connect success: %+v", e.TransportEndpointInfo.ID)
-		// For FIN-WAIT-2 and TIME-WAIT we need to start the appropriate timers so
-		// that the socket is closed correctly.
+		// Close an orphaned FIN-WAIT-2 endpoint or start the timer of the
+		// endpoint's state so that the socket is closed correctly.
 		switch epState {
 		case StateFinWait2:
-			e.maybeStartFinWait2TimerLocked()
+			if e.closed && !e.peerInStack() && e.segmentQueue.empty() {
+				// The application has closed the endpoint, so nothing waits
+				// on it, and the peer has acknowledged everything the endpoint
+				// sent, so all that is left is the peer's FIN. After a restore
+				// the host at the peer's address may not hold this connection,
+				// and a new SYN it sends for the same address pair would get a
+				// challenge ACK until the FIN-WAIT-2 timer fires. Close the
+				// endpoint now, as that timer would.
+				e.transitionToStateCloseLocked()
+			} else {
+				// The application still holds the endpoint, the peer is an
+				// endpoint of this stack that is restored with it, or a
+				// segment from the peer queued at save is still to be
+				// processed. A closed endpoint runs its FIN-WAIT-2 timer.
+				e.maybeStartFinWait2TimerLocked()
+			}
 		case StateTimeWait:
 			e.timeWaitTimer = e.stack.Clock().AfterFunc(e.getTimeWaitDuration(), e.timeWaitTimerExpired)
 		}
@@ -388,6 +403,19 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		e.stack.CompleteTransportEndpointCleanup(e)
 		tcpip.DeleteDanglingEndpoint(e)
 	}
+}
+
+// peerInStack returns whether the endpoint's route keeps its packets within
+// its stack, through a loopback NIC or by looping them back on another NIC,
+// so that both ends of the connection are endpoints of the stack.
+//
+// +checklocks:e.mu
+func (e *Endpoint) peerInStack() bool {
+	if e.route.Loop() == stack.PacketLoop {
+		return true
+	}
+	info, ok := e.stack.SingleNICInfo(e.route.OutgoingNIC())
+	return ok && info.Flags.Loopback
 }
 
 // Resume implements tcpip.ResumableEndpoint.Resume.
