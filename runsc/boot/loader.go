@@ -1089,11 +1089,13 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 	}
 
 	if eps, ok := s.(*netstack.Stack); ok {
-		// A stack restored from a checkpoint has the setting it was saved
-		// with.
+		// A stack restored from a checkpoint has the delayed ACK setting it
+		// was saved with and live TCP migration off. Both follow this
+		// sandbox's config before its TCP endpoints restore.
 		if err := setTCPDelayedACK(eps.Stack, l.root.conf.TCPDelayedACK); err != nil {
 			return err
 		}
+		eps.Stack.SetAllowLiveTCPMigration(l.root.conf.AllowLiveTCPMigration)
 	}
 
 	if l.networkArgs == nil {

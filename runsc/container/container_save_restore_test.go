@@ -30,6 +30,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -37,6 +38,7 @@ import (
 	"time"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
@@ -1200,6 +1202,192 @@ func TestCheckpointHostinetRestoreNetworkMismatch(t *testing.T) {
 	}
 	if loaded.Status != Stopped {
 		t.Errorf("got status %v after failed restore, want %v", loaded.Status, Stopped)
+	}
+}
+
+// TestCheckpointRestoreLiveTCPMigration opens a TCP connection from a peer to a
+// sandbox started with -allow-live-tcp-migration, sends data on it, moves the
+// sandbox by checkpoint and restore, and sends more data after each move. The
+// connection survives every move only if the restoring sandboxes allow live
+// TCP migration.
+func TestCheckpointRestoreLiveTCPMigration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// Whether each checkpoint leaves the sandbox running.
+		leaveRunning bool
+		moves        int
+		// The restoring sandboxes' -allow-live-tcp-migration.
+		allowOnRestore bool
+	}{
+		{name: "leave-running-once", leaveRunning: true, moves: 1, allowOnRestore: true},
+		{name: "terminal-twice", leaveRunning: false, moves: 2, allowOnRestore: true},
+		{name: "leave-running-once-restore-disallows", leaveRunning: true, moves: 1, allowOnRestore: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkpointRestoreLiveTCPMigration(t, tc.leaveRunning, tc.moves, tc.allowOnRestore)
+		})
+	}
+}
+
+func checkpointRestoreLiveTCPMigration(t *testing.T, leaveRunning bool, moves int, allowOnRestore bool) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	// The sandboxes use a new network namespace of this thread and the peer
+	// dials from another new one, so no other run can reach either. The
+	// threads end with their goroutines and take the namespaces with them.
+	runtime.LockOSThread()
+	if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+		t.Fatalf("cannot create network namespace: %v", err)
+	}
+	netNSPath := fmt.Sprintf("/proc/%d/task/%d/ns/net", os.Getpid(), unix.Gettid())
+	peerFuncs := make(chan func())
+	defer close(peerFuncs)
+	go func() {
+		runtime.LockOSThread()
+		for f := range peerFuncs {
+			f()
+		}
+	}()
+	// inPeerNS runs f in the peer's network namespace and returns its error.
+	inPeerNS := func(f func() error) error {
+		errs := make(chan error)
+		peerFuncs <- func() { errs <- f() }
+		return <-errs
+	}
+	var peerNS *os.File
+	if err := inPeerNS(func() error {
+		if err := unix.Unshare(unix.CLONE_NEWNET); err != nil {
+			return err
+		}
+		peerNS, err = os.Open(fmt.Sprintf("/proc/self/task/%d/ns/net", unix.Gettid()))
+		return err
+	}); err != nil {
+		t.Fatalf("cannot create the peer's network namespace: %v", err)
+	}
+	defer peerNS.Close()
+	const sandboxIP = "192.0.2.2"
+	sandboxAddr, err := netlink.ParseAddr(sandboxIP + "/24")
+	if err != nil {
+		t.Fatalf("cannot parse address: %v", err)
+	}
+	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: "ltm0"}, PeerName: "ltm1"}
+	if err := netlink.LinkAdd(veth); err != nil {
+		t.Fatalf("cannot create veth pair: %v", err)
+	}
+	if err := netlink.AddrAdd(veth, sandboxAddr); err != nil {
+		t.Fatalf("cannot add address: %v", err)
+	}
+	if err := netlink.LinkSetUp(veth); err != nil {
+		t.Fatalf("cannot set link up: %v", err)
+	}
+	peer, err := netlink.LinkByName(veth.PeerName)
+	if err != nil {
+		t.Fatalf("cannot find veth peer: %v", err)
+	}
+	if err := netlink.LinkSetNsFd(peer, int(peerNS.Fd())); err != nil {
+		t.Fatalf("cannot move veth peer: %v", err)
+	}
+	if err := inPeerNS(func() error {
+		peer, err := netlink.LinkByName(veth.PeerName)
+		if err != nil {
+			return err
+		}
+		addr, err := netlink.ParseAddr("192.0.2.1/24")
+		if err != nil {
+			return err
+		}
+		if err := netlink.AddrAdd(peer, addr); err != nil {
+			return err
+		}
+		return netlink.LinkSetUp(peer)
+	}); err != nil {
+		t.Fatalf("cannot set up the peer's link: %v", err)
+	}
+
+	conf := testutil.TestConfig(t)
+	conf.Network = config.NetworkSandbox
+	conf.AllowLiveTCPMigration = true
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "live-tcp")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	output := filepath.Join(dir, "output")
+	spec := testutil.NewSpecWithArgs(app, "tcp-reader", "--port", "8000", "--file", output)
+	spec.Linux = &specs.Linux{Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: netNSPath}}}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	restoreConf := *conf
+	restoreConf.AllowLiveTCPMigration = allowOnRestore
+	cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer func() { cont.Destroy() }()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	if err := waitForHostinetSRLog(output, "LISTENING"); err != nil {
+		t.Fatalf("waiting for the listener: %v", err)
+	}
+
+	var conn net.Conn
+	if err := inPeerNS(func() error {
+		conn, err = net.DialTimeout("tcp4", net.JoinHostPort(sandboxIP, "8000"), 2*time.Second)
+		return err
+	}); err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer conn.Close()
+	want := "0"
+	if _, err := conn.Write([]byte(want)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	for move := 1; move <= moves; move++ {
+		image := filepath.Join(dir, fmt.Sprintf("image%d", move))
+		if err := os.Mkdir(image, 0755); err != nil {
+			t.Fatalf("Mkdir: %v", err)
+		}
+		if err := cont.Checkpoint(conf, image, sandbox.CheckpointOpts{Resume: leaveRunning}); err != nil {
+			t.Fatalf("move %d: checkpoint: %v", move, err)
+		}
+		cont.Destroy()
+		// The sandbox's network stack took the address off its interface.
+		if err := netlink.AddrReplace(veth, sandboxAddr); err != nil {
+			t.Fatalf("move %d: cannot add address: %v", move, err)
+		}
+		cont, err = New(&restoreConf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+		if err != nil {
+			t.Fatalf("move %d: creating container: %v", move, err)
+		}
+		if err := cont.Restore(&restoreConf, image, sandbox.DirectIOOff, false /* background */, nil /* networkArgs */); err != nil {
+			t.Fatalf("move %d: restore: %v", move, err)
+		}
+		data := strconv.Itoa(move)
+		if _, err := conn.Write([]byte(data)); err != nil && allowOnRestore {
+			t.Errorf("move %d: write after the restore: %v", move, err)
+		}
+		want += data
+		time.Sleep(500 * time.Millisecond)
+	}
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil && allowOnRestore {
+		t.Errorf("CloseWrite: %v", err)
+	}
+	var got string
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+		b, _ := os.ReadFile(output)
+		got = string(b)
+		if strings.Contains(got, "DATA") || strings.Contains(got, "ERROR") {
+			break
+		}
+	}
+	if kept := strings.Contains(got, "DATA "+want+"\n"); kept != allowOnRestore {
+		t.Errorf("the restored sandbox's app read %q, so the connection carried all of %q = %t, want %t", got, want, kept, allowOnRestore)
 	}
 }
 
