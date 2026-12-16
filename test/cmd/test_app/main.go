@@ -62,6 +62,7 @@ func main() {
 	subcommands.Register(new(syscall), "")
 	subcommands.Register(new(taskTree), "")
 	subcommands.Register(new(taskTreePGID), "")
+	subcommands.Register(new(tcpReader), "")
 	subcommands.Register(new(uds), "")
 	subcommands.Register(new(zombieTest), "")
 	subcommands.Register(new(fsCheckpoint), "")
@@ -512,6 +513,63 @@ func (*echo) SetFlags(*flag.FlagSet) {}
 // Execute implements subcommands.Command.Execute.
 func (*echo) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
 	fmt.Println(strings.Join(f.Args(), " "))
+	return subcommands.ExitSuccess
+}
+
+// tcpReader is a TCP server that reads one connection to its end.
+type tcpReader struct {
+	port int
+	file string
+}
+
+// Name implements subcommands.Command.Name.
+func (*tcpReader) Name() string {
+	return "tcp-reader"
+}
+
+// Synopsis implements subcommands.Command.Synopsis.
+func (*tcpReader) Synopsis() string {
+	return "accepts one TCP connection and reads it to its end"
+}
+
+// Usage implements subcommands.Command.Usage.
+func (*tcpReader) Usage() string {
+	return "tcp-reader --port=<port> --file=<path>"
+}
+
+// SetFlags implements subcommands.Command.SetFlags.
+func (r *tcpReader) SetFlags(f *flag.FlagSet) {
+	f.IntVar(&r.port, "port", 0, "TCP port to listen on")
+	f.StringVar(&r.file, "file", "", "file for test output")
+}
+
+// Execute implements subcommands.Command.Execute. It writes LISTENING to the
+// output file once it listens, accepts one connection, and writes a line DATA
+// <data> with the data the connection carries up to its end of stream.
+func (r *tcpReader) Execute(ctx context.Context, f *flag.FlagSet, args ...any) subcommands.ExitStatus {
+	out, err := os.OpenFile(r.file, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0644)
+	if err != nil {
+		log.Fatalf("OpenFile(%q): %v", r.file, err)
+	}
+	defer out.Close()
+	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", r.port))
+	if err != nil {
+		log.Fatalf("Listen: %v", err)
+	}
+	defer listener.Close()
+	fmt.Fprintln(out, "LISTENING")
+	conn, err := listener.Accept()
+	if err != nil {
+		fmt.Fprintf(out, "ERROR accept: %v\n", err)
+		return subcommands.ExitFailure
+	}
+	defer conn.Close()
+	data, err := io.ReadAll(conn)
+	if err != nil {
+		fmt.Fprintf(out, "ERROR read: %v\n", err)
+		return subcommands.ExitFailure
+	}
+	fmt.Fprintf(out, "DATA %s\n", data)
 	return subcommands.ExitSuccess
 }
 
