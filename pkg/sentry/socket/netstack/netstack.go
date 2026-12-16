@@ -1519,6 +1519,15 @@ func (s *sock) getSockOptIPv6(t *kernel.Task, ep commonEndpoint, name int, outPt
 	case linux.IPV6_PATHMTU:
 		// Not supported.
 
+	case linux.IPV6_MTU:
+		v, err := ep.GetSockOptInt(tcpip.PathMTUOption)
+		if err != nil {
+			return nil, syserr.TranslateNetstackError(err)
+		}
+
+		vP := primitive.Int32(v)
+		return &vP, nil
+
 	case linux.IPV6_TCLASS:
 		// Length handling for parity with Linux.
 		if outLen == 0 {
@@ -1923,6 +1932,15 @@ func (s *sock) getSockOptIP(t *kernel.Task, ep commonEndpoint, name int, outPtr 
 		default:
 			panic(fmt.Errorf("unknown PMTUD option: %d", v))
 		}
+		vP := primitive.Int32(v)
+		return &vP, nil
+
+	case linux.IP_MTU:
+		v, err := ep.GetSockOptInt(tcpip.PathMTUOption)
+		if err != nil {
+			return nil, syserr.TranslateNetstackError(err)
+		}
+
 		vP := primitive.Int32(v)
 		return &vP, nil
 	}

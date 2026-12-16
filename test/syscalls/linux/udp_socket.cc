@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <iterator>
@@ -33,6 +34,7 @@
 #ifdef __linux__
 #include <linux/errqueue.h>
 #include <linux/filter.h>
+#include <net/if.h>
 #include <netinet/ip.h>
 #endif  // __linux__
 #include <netinet/in.h>
@@ -2087,6 +2089,103 @@ TEST_P(UdpSocketTest, SetPMTUD) {
       setsockopt(bind_.get(), SOL_IP, IP_MTU_DISCOVER, &invalid, length),
       SyscallFails());
 }
+
+#ifdef __linux__
+TEST_P(UdpSocketTest, GetPathMTU) {
+  // Hostinet does not pass IP_MTU or IPV6_MTU to the host.
+  SKIP_IF(IsRunningWithHostinet());
+
+  // A route to loopback has the loopback device's MTU, which Linux caps at
+  // 65535 for IPv4.
+  struct ifreq ifr = {};
+  snprintf(ifr.ifr_name, IFNAMSIZ, "lo");
+  ASSERT_THAT(ioctl(sock_.get(), SIOCGIFMTU, &ifr), SyscallSucceeds());
+  const int ipv4_mtu = std::min(ifr.ifr_mtu, 65535);
+
+  // A loopback destination and its route's MTU, by socket family. An IPv6
+  // socket reaches an IPv4-mapped destination over an IPv4 route.
+  struct Destination {
+    int family;
+    const char* addr;
+    int want_mtu;
+  };
+  const Destination destinations[] = {
+      {AF_INET, "127.0.0.1", ipv4_mtu},
+      {AF_INET6, "::1", ifr.ifr_mtu},
+      {AF_INET6, "::ffff:127.0.0.1", ipv4_mtu},
+  };
+
+  // An option that reads the path MTU of the socket's route, by socket family.
+  struct PathMTUOption {
+    int family;
+    int level;
+    int name;
+  };
+  const PathMTUOption options[] = {
+      {AF_INET, SOL_IP, IP_MTU},
+      {AF_INET6, SOL_IP, IP_MTU},
+      {AF_INET6, SOL_IPV6, IPV6_MTU},
+  };
+
+  // expect_not_connected checks that each option fails on socket fd, which
+  // has no route.
+  auto expect_not_connected = [&](int fd) {
+    for (const PathMTUOption& option : options) {
+      if (option.family != GetParam()) {
+        continue;
+      }
+      SCOPED_TRACE(
+          absl::StrFormat("level %d name %d", option.level, option.name));
+      int got = 0;
+      socklen_t got_len = sizeof(got);
+      EXPECT_THAT(getsockopt(fd, option.level, option.name, &got, &got_len),
+                  SyscallFailsWithErrno(ENOTCONN));
+    }
+  };
+
+  // expect_mtu checks that each option returns want_mtu on socket fd.
+  auto expect_mtu = [&](int fd, int want_mtu) {
+    for (const PathMTUOption& option : options) {
+      if (option.family != GetParam()) {
+        continue;
+      }
+      SCOPED_TRACE(
+          absl::StrFormat("level %d name %d", option.level, option.name));
+      int got = 0;
+      socklen_t got_len = sizeof(got);
+      ASSERT_THAT(getsockopt(fd, option.level, option.name, &got, &got_len),
+                  SyscallSucceeds());
+      EXPECT_EQ(got_len, sizeof(got));
+      EXPECT_EQ(got, want_mtu);
+    }
+  };
+
+  // The destination port is bind_'s.
+  ASSERT_NO_ERRNO(BindLoopback());
+  for (const Destination& destination : destinations) {
+    if (destination.family != GetParam()) {
+      continue;
+    }
+    SCOPED_TRACE(destination.addr);
+    sockaddr_storage addr = bind_addr_storage_;
+    void* ip = GetParam() == AF_INET
+                   ? static_cast<void*>(
+                         &reinterpret_cast<sockaddr_in*>(&addr)->sin_addr)
+                   : static_cast<void*>(
+                         &reinterpret_cast<sockaddr_in6*>(&addr)->sin6_addr);
+    ASSERT_EQ(inet_pton(GetParam(), destination.addr, ip), 1);
+
+    FileDescriptor sock =
+        ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_DGRAM, IPPROTO_UDP));
+    expect_not_connected(sock.get());
+    ASSERT_THAT(connect(sock.get(), AsSockAddr(&addr), addrlen_),
+                SyscallSucceeds());
+    expect_mtu(sock.get(), destination.want_mtu);
+    Disconnect(sock.get());
+    expect_not_connected(sock.get());
+  }
+}
+#endif  // __linux__
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, UdpSocketTest,
                          ::testing::Values(AF_INET, AF_INET6));

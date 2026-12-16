@@ -784,6 +784,10 @@ const (
 	// IPv6MulticastInterfaceOption is used to set/get the NIC used for
 	// IPv6 multicast Tx.
 	IPv6MulticastInterfaceOption
+
+	// PathMTUOption is used by GetSockOptInt to get the MTU of a connected
+	// endpoint's route, including the network header.
+	PathMTUOption
 )
 
 const (

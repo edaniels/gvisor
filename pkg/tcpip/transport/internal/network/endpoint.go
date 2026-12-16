@@ -979,6 +979,24 @@ func (e *Endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 		e.mu.RUnlock()
 		return v, nil
 
+	case tcpip.PathMTUOption:
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		if e.State() != transport.DatagramEndpointStateConnected {
+			return -1, &tcpip.ErrNotConnected{}
+		}
+		// A route whose NIC MTU is below the protocol's minimum has no MTU.
+		mtu := e.connectedRoute.MTU()
+		if mtu == 0 {
+			return -1, &tcpip.ErrNotConnected{}
+		}
+		// The route's MTU excludes the network header that the path MTU counts.
+		headerSize := header.IPv4MinimumSize
+		if e.connectedRoute.NetProto() == header.IPv6ProtocolNumber {
+			headerSize = header.IPv6MinimumSize
+		}
+		return int(mtu) + headerSize, nil
+
 	default:
 		return -1, &tcpip.ErrUnknownProtocolOption{}
 	}

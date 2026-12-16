@@ -360,6 +360,98 @@ func TestBindNICID(t *testing.T) {
 	}
 }
 
+func TestPathMTUOption(t *testing.T) {
+	const nicID = 1
+
+	tests := []struct {
+		name       string
+		netProto   tcpip.NetworkProtocolNumber
+		nicMTU     uint32
+		remoteAddr netip.Addr
+		wantMTU    int
+		wantErr    tcpip.Error
+	}{
+		{
+			name:       "IPv4",
+			netProto:   ipv4.ProtocolNumber,
+			nicMTU:     1500,
+			remoteAddr: ipv4RemoteAddr,
+			wantMTU:    1500,
+		},
+		{
+			name:       "IPv4 NIC MTU at minimum",
+			netProto:   ipv4.ProtocolNumber,
+			nicMTU:     header.IPv4MinimumMTU,
+			remoteAddr: ipv4RemoteAddr,
+			wantMTU:    header.IPv4MinimumMTU,
+		},
+		{
+			name:       "IPv6 NIC MTU at minimum",
+			netProto:   ipv6.ProtocolNumber,
+			nicMTU:     header.IPv6MinimumMTU,
+			remoteAddr: ipv6RemoteAddr,
+			wantMTU:    header.IPv6MinimumMTU,
+		},
+		{
+			name:       "IPv4 NIC MTU below minimum",
+			netProto:   ipv4.ProtocolNumber,
+			nicMTU:     header.IPv4MinimumMTU - 1,
+			remoteAddr: ipv4RemoteAddr,
+			wantMTU:    -1,
+			wantErr:    &tcpip.ErrNotConnected{},
+		},
+		{
+			name:       "IPv6 NIC MTU below minimum",
+			netProto:   ipv6.ProtocolNumber,
+			nicMTU:     header.IPv6MinimumMTU - 1,
+			remoteAddr: ipv6RemoteAddr,
+			wantMTU:    -1,
+			wantErr:    &tcpip.ErrNotConnected{},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
+				Clock:              &faketime.NullClock{},
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(nicID, channel.New(1, test.nicMTU, "")); err != nil {
+				t.Fatalf("s.CreateNIC(%d, _): %s", nicID, err)
+			}
+			for _, addr := range []tcpip.ProtocolAddress{
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(ipv4NICAddr)},
+				{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(ipv6NICAddr)},
+			} {
+				if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("s.AddProtocolAddress(%d, %+v, {}): %s", nicID, addr, err)
+				}
+			}
+			s.SetRouteTable([]tcpip.Route{
+				{Destination: tcpip.FullPrefix(ipv4RemoteAddr).Masked(), NIC: nicID},
+				{Destination: tcpip.FullPrefix(ipv6RemoteAddr).Masked(), NIC: nicID},
+			})
+
+			var ops tcpip.SocketOptions
+			var ep network.Endpoint
+			var wq waiter.Queue
+			ep.Init(s, test.netProto, udp.ProtocolNumber, &ops, &wq)
+			defer ep.Close()
+			connectAddr := tcpip.FullAddress{Addr: test.remoteAddr}
+			if err := ep.Connect(connectAddr); err != nil {
+				t.Fatalf("ep.Connect(%#v): %s", connectAddr, err)
+			}
+
+			mtu, err := ep.GetSockOptInt(tcpip.PathMTUOption)
+			if mtu != test.wantMTU || !cmp.Equal(err, test.wantErr) {
+				t.Errorf("got ep.GetSockOptInt(PathMTUOption) = (%d, %v), want = (%d, %v)", mtu, err, test.wantMTU, test.wantErr)
+			}
+		})
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
