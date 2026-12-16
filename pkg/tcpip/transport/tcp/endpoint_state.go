@@ -264,16 +264,33 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 		}
 		e.state.Store(e.origEndpointState)
 		log.Infof("connect success: %+v", e.TransportEndpointInfo.ID)
-		// For FIN-WAIT-2 and TIME-WAIT we need to start the appropriate timers so
-		// that the socket is closed correctly.
+		// Close an orphaned FIN-WAIT-2 endpoint or start the timer of the
+		// endpoint's state so that the socket is closed correctly.
 		switch epState {
 		case StateFinWait2:
-			e.maybeStartFinWait2TimerLocked()
+			if e.closed && !e.peerInStack() && e.segmentQueue.empty() && e.rcv.RcvNxt == e.snd.MaxSentAck {
+				// The application has closed the endpoint, so nothing waits
+				// on it, the peer has acknowledged everything the endpoint sent
+				// and is owed no ACK, so all that is left is the peer's FIN.
+				// After a restore the host at the peer's address may not hold
+				// this connection, and a new SYN it sends for the same address
+				// pair would get a challenge ACK until the FIN-WAIT-2 timer
+				// fires. Close the endpoint now, as that timer would.
+				e.transitionToStateCloseLocked()
+			} else {
+				// The application still holds the endpoint, the peer is an
+				// endpoint of this stack that is restored with it, a segment
+				// from the peer queued at save is still to be processed, or
+				// the peer is owed an ACK. A closed endpoint runs its
+				// FIN-WAIT-2 timer.
+				e.maybeStartFinWait2TimerLocked()
+			}
 		case StateTimeWait:
 			e.timeWaitTimer = e.stack.Clock().AfterFunc(e.getTimeWaitDuration(), e.timeWaitTimerExpired)
 		}
 
-		if e.ops.GetCorkOption() {
+		// The timers of an endpoint closed above are gone.
+		if e.ops.GetCorkOption() && e.EndpointState() != StateClose {
 			// Rearm the timer if TCP_CORK is enabled which will
 			// drain all the segments in the queue after restore.
 			e.snd.corkTimer.enable(MinRTO)
@@ -388,6 +405,19 @@ func (e *Endpoint) Restore(_ *stack.Stack) {
 		e.stack.CompleteTransportEndpointCleanup(e)
 		tcpip.DeleteDanglingEndpoint(e)
 	}
+}
+
+// peerInStack returns whether the endpoint's route keeps its packets within
+// its stack, through a loopback NIC or by looping them back on another NIC,
+// so that both ends of the connection are endpoints of the stack.
+//
+// +checklocks:e.mu
+func (e *Endpoint) peerInStack() bool {
+	if e.route.Loop() == stack.PacketLoop {
+		return true
+	}
+	info, ok := e.stack.SingleNICInfo(e.route.OutgoingNIC())
+	return ok && info.Flags.Loopback
 }
 
 // Resume implements tcpip.ResumableEndpoint.Resume.
