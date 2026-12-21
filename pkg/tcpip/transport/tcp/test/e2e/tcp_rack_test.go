@@ -460,68 +460,245 @@ func TestRACKRecoveryAfterRTOKeepsSsthresh(t *testing.T) {
 	}
 }
 
+// TestRACKLostFlightRecovery tests that a sender that lost its whole initial
+// flight repairs it from ACKs once the RTO has retransmitted its head, without
+// waiting for another RTO.
+func TestRACKLostFlightRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		gso  bool
+		// dropAgain is the number of retransmissions after the head that are
+		// lost too.
+		dropAgain int
+	}{
+		{"whole flight lost", false, 0},
+		{"whole flight lost with GSO", true, 0},
+		{"retransmissions lost too", false, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := context.New(t, uint32(mtu))
+			defer c.Cleanup()
+			c.SetGSOEnabled(tc.gso)
+			e2e.SetStackSACKPermitted(t, c, true)
+			c.CreateConnectedWithOptions(header.TCPSynOptions{SACKPermitted: true, TS: true}, 800*time.Millisecond /* delay */)
+
+			data := make([]byte, tcp.InitialCwnd*maxPayload)
+			for i := range data {
+				data[i] = byte(i)
+			}
+			var r bytes.Reader
+			r.Reset(data)
+			if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+				t.Fatalf("Write failed: %s", err)
+			}
+
+			// next returns the data offset and length of the next packet.
+			var tsEcr uint32
+			next := func(timeout time.Duration) (int, int, bool) {
+				v := c.GetPacketWithTimeout(timeout)
+				if v == nil {
+					return 0, 0, false
+				}
+				defer v.Release()
+				ip := header.IPv4(v.AsSlice())
+				tcpHdr := header.TCP(ip[ip.HeaderLength():])
+				tsEcr = header.ParseTCPOptions(tcpHdr.Options()).TSVal
+				off := int(c.IRS.Add(1).Size(seqnum.Value(tcpHdr.SequenceNumber())))
+				return off, len(tcpHdr) - int(tcpHdr.DataOffset()), true
+			}
+			// ack acknowledges bytes in order and the SACK blocks, echoing the
+			// timestamp of the last packet received as a receiver does.
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			var tsVal uint32
+			ack := func(received int, blocks []header.SACKBlock) {
+				tsVal++
+				opts := make([]byte, 40)
+				off := header.EncodeNOP(opts)
+				off += header.EncodeNOP(opts[off:])
+				off += header.EncodeTSOption(tsVal, tsEcr, opts[off:])
+				if len(blocks) > 0 {
+					off += header.EncodeNOP(opts[off:])
+					off += header.EncodeNOP(opts[off:])
+					off += header.EncodeSACKBlocks(blocks, opts[off:])
+				}
+				c.SendPacket(nil, &context.Headers{
+					SrcPort: context.TestPort,
+					DstPort: c.Port,
+					Flags:   header.TCPFlagAck,
+					SeqNum:  seq,
+					AckNum:  c.IRS.Add(1 + seqnum.Size(received)),
+					RcvWnd:  30000,
+					TCPOpts: opts[:off],
+				})
+			}
+
+			// The whole initial flight is lost.
+			for sent := 0; sent < len(data); {
+				off, n, ok := next(5 * time.Second)
+				if !ok {
+					t.Fatalf("got %d of the %d bytes of the initial flight", sent, len(data))
+				}
+				if off == sent {
+					sent += n
+				}
+			}
+
+			// The RTO retransmits the head.
+			timeouts := c.Stack().Stats().TCP.Timeouts
+			acked := 0
+			for deadline := time.Now().Add(10 * time.Second); acked == 0; {
+				off, n, ok := next(100 * time.Millisecond)
+				if ok && off == 0 && timeouts.Value() == 1 {
+					acked = n
+				} else if time.Now().After(deadline) {
+					t.Fatalf("no retransmission of the head after the RTO")
+				}
+			}
+			ack(acked, nil)
+
+			// Acknowledge every retransmission that arrives, with a SACK block
+			// for data received above a hole, until the flight is repaired.
+			var sackStart, sackEnd int
+			dropped := 0
+			for deadline := time.Now().Add(10 * time.Second); acked < len(data); {
+				off, n, ok := next(100 * time.Millisecond)
+				if !ok {
+					if time.Now().After(deadline) {
+						t.Fatalf("repaired %d of %d bytes, timeouts=%d", acked, len(data), timeouts.Value())
+					}
+					continue
+				}
+				if dropped < tc.dropAgain {
+					dropped++
+					continue
+				}
+				switch {
+				case off <= acked && off+n > acked:
+					acked = off + n
+					if sackEnd > 0 && acked >= sackStart {
+						acked = max(acked, sackEnd)
+						sackStart, sackEnd = 0, 0
+					}
+				case off > acked && sackEnd == 0:
+					sackStart, sackEnd = off, off+n
+				case off > acked && off <= sackEnd:
+					sackEnd = max(sackEnd, off+n)
+				}
+				var blocks []header.SACKBlock
+				if sackEnd > 0 {
+					blocks = []header.SACKBlock{{Start: c.IRS.Add(seqnum.Size(1 + sackStart)), End: c.IRS.Add(seqnum.Size(1 + sackEnd))}}
+				}
+				// RACK ignores the RTT sample of a retransmission that is below
+				// the connection's minimum RTT. Hold each ACK above it, so
+				// that the SACKed retransmissions let RACK find the lost ones.
+				time.Sleep(time.Millisecond)
+				ack(acked, blocks)
+			}
+			if got := timeouts.Value(); got != 1 {
+				t.Errorf("retransmission timeouts = %d, want 1", got)
+			}
+		})
+	}
+}
+
 // TestNoTLPRecoveryOnDSACK tests the scenario where the sender speculates a
 // tail loss and sends a TLP. Everything is received and acked. The probe
 // segment is DSACKed. No fast recovery should be triggered in this case.
 func TestNoTLPRecoveryOnDSACK(t *testing.T) {
-	c := context.New(t, uint32(mtu))
-	defer c.Cleanup()
+	// With GSO the tail is one segment, and the probe is its first SMSS.
+	for _, gso := range []bool{false, true} {
+		t.Run(fmt.Sprintf("gso=%t", gso), func(t *testing.T) {
+			c := context.New(t, uint32(mtu))
+			defer c.Cleanup()
+			c.SetGSOEnabled(gso)
+			e2e.SetStackSACKPermitted(t, c, true)
+			c.CreateConnectedWithOptions(header.TCPSynOptions{SACKPermitted: true, TS: true}, 800*time.Millisecond /* delay */)
 
-	// Send 8 packets.
-	numPackets := 8
-	data := e2e.SendAndReceiveWithSACK(t, c, maxPayload, numPackets, true /* enableRACK */)
-
-	// Packets [1-5] are received first. [6-8] took a detour and will take a
-	// while to arrive. Ack [1-5].
-	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
-	bytesRead := 5 * maxPayload
-	c.SendAck(seq, bytesRead)
-
-	// The tail loss probe (#8 packet) is received.
-	c.ReceiveAndCheckPacketWithOptions(data, 7*maxPayload, maxPayload, e2e.TSOptionSize)
-
-	// Now that all 8 packets are received + duplicate 8th packet, send ack.
-	bytesRead += 3 * maxPayload
-	eighthPStart := c.IRS.Add(1 + seqnum.Size(7*maxPayload))
-	eighthPEnd := eighthPStart.Add(maxPayload)
-	c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{{eighthPStart, eighthPEnd}})
-
-	// Wait for RTO and make sure that nothing else is received.
-	var info tcpip.TCPInfoOption
-	if err := c.EP.GetSockOpt(&info); err != nil {
-		t.Fatalf("GetSockOpt failed: %v", err)
-	}
-	var p *buffer.View
-	if p = c.GetPacketWithTimeout(info.RTO); p != nil {
-		t.Errorf("received an unexpected packet: %v", p)
-		p.Release()
-	}
-
-	metricPollFn := func() error {
-		tcpStats := c.Stack().Stats().TCP
-		stats := []struct {
-			stat *tcpip.StatCounter
-			name string
-			want uint64
-		}{
-			// Make sure no recovery was entered.
-			{tcpStats.FastRetransmit, "stats.TCP.FastRetransmit", 0},
-			{tcpStats.SACKRecovery, "stats.TCP.SACKRecovery", 0},
-			{tcpStats.TLPRecovery, "stats.TCP.TLPRecovery", 0},
-			// RTO should not have fired.
-			{tcpStats.Timeouts, "stats.TCP.Timeouts", 0},
-			// Only #8 was retransmitted.
-			{tcpStats.Retransmits, "stats.TCP.Retransmits", 1},
-		}
-		for _, s := range stats {
-			if got, want := s.stat.Value(), s.want; got != want {
-				return fmt.Errorf("got %s.Value() = %d, want = %d", s.name, got, want)
+			// next returns the data offset and length of the next packet.
+			next := func() (int, int) {
+				v := c.GetPacket()
+				defer v.Release()
+				ip := header.IPv4(v.AsSlice())
+				tcpHdr := header.TCP(ip[ip.HeaderLength():])
+				return int(c.IRS.Add(1).Size(seqnum.Value(tcpHdr.SequenceNumber()))), len(tcpHdr) - int(tcpHdr.DataOffset())
 			}
-		}
-		return nil
-	}
-	if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
-		t.Error(err)
+			// Send 8 packets, the last 3 written separately so that they are
+			// not part of the same segment as the first 5.
+			for _, n := range []int{5, 3} {
+				var r bytes.Reader
+				r.Reset(make([]byte, n*maxPayload))
+				if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
+					t.Fatalf("Write failed: %s", err)
+				}
+				for got := 0; got < n*maxPayload; {
+					_, l := next()
+					got += l
+				}
+			}
+
+			// Packets [1-5] are received first. [6-8] took a detour and will
+			// take a while to arrive. Ack [1-5] 20ms after they were sent, so
+			// that the probe's ACK, sent at once, comes back faster than the
+			// minimum RTT and RACK takes it for an ACK of the original.
+			time.Sleep(20 * time.Millisecond)
+			seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+			bytesRead := 5 * maxPayload
+			c.SendAck(seq, bytesRead)
+
+			// The tail loss probe is received and acknowledged.
+			off, n := next()
+			if n != maxPayload || off < bytesRead {
+				t.Fatalf("got a probe of %d bytes at %d, want %d bytes in [%d, %d)", n, off, maxPayload, bytesRead, 8*maxPayload)
+			}
+			probeStart := c.IRS.Add(seqnum.Size(1 + off))
+			probe := header.SACKBlock{Start: probeStart, End: probeStart.Add(maxPayload)}
+			if off == bytesRead {
+				c.SendAck(seq, off+n)
+			} else {
+				c.SendAckWithSACK(seq, bytesRead, []header.SACKBlock{probe})
+			}
+
+			// Now that all 8 packets are received + the duplicate probe, send ack.
+			c.SendAckWithSACK(seq, 8*maxPayload, []header.SACKBlock{probe})
+
+			// Wait for RTO and make sure that nothing else is received.
+			var info tcpip.TCPInfoOption
+			if err := c.EP.GetSockOpt(&info); err != nil {
+				t.Fatalf("GetSockOpt failed: %v", err)
+			}
+			var p *buffer.View
+			if p = c.GetPacketWithTimeout(info.RTO); p != nil {
+				t.Errorf("received an unexpected packet: %v", p)
+				p.Release()
+			}
+
+			metricPollFn := func() error {
+				tcpStats := c.Stack().Stats().TCP
+				stats := []struct {
+					stat *tcpip.StatCounter
+					name string
+					want uint64
+				}{
+					// Make sure no recovery was entered.
+					{tcpStats.FastRetransmit, "stats.TCP.FastRetransmit", 0},
+					{tcpStats.SACKRecovery, "stats.TCP.SACKRecovery", 0},
+					{tcpStats.TLPRecovery, "stats.TCP.TLPRecovery", 0},
+					// RTO should not have fired.
+					{tcpStats.Timeouts, "stats.TCP.Timeouts", 0},
+					// Only the probe was retransmitted.
+					{tcpStats.Retransmits, "stats.TCP.Retransmits", 1},
+				}
+				for _, s := range stats {
+					if got, want := s.stat.Value(), s.want; got != want {
+						return fmt.Errorf("got %s.Value() = %d, want = %d", s.name, got, want)
+					}
+				}
+				return nil
+			}
+			if err := testutil.Poll(metricPollFn, 1*time.Second); err != nil {
+				t.Error(err)
+			}
+		})
 	}
 }
 
@@ -1332,14 +1509,11 @@ func TestRACKWithWindowFull(t *testing.T) {
 	// Wait for RTT to trigger recovery.
 	time.Sleep(info.RTT)
 
-	// Expect retransmission of #2 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 2*maxPayload, maxPayload, e2e.TSOptionSize)
-
-	// Send ACK for #2 packet.
-	c.SendAck(seq, 3*maxPayload)
-
-	// Expect retransmission of #3 packet.
-	c.ReceiveAndCheckPacketWithOptions(data, 3*maxPayload, maxPayload, e2e.TSOptionSize)
+	// RACK marks #2 to #8 lost. Expect the retransmissions of #2 to #7, which
+	// recovery sends without waiting for an ACK.
+	for i := 2; i < 8; i++ {
+		c.ReceiveAndCheckPacketWithOptions(data, i*maxPayload, maxPayload, e2e.TSOptionSize)
+	}
 
 	// Send ACK with zero window size.
 	c.SendPacket(nil, &context.Headers{

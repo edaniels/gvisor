@@ -136,7 +136,7 @@ go_test(
 
 go_test(
     name = "tcp_rack_test",
-    size = "small",
+    size = "medium",
     srcs = ["tcp_rack_test.go"],
     deps = [
         ":e2e",
